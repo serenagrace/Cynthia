@@ -3,7 +3,7 @@ requires = ["setuptools >= 84.2.1"]
 build-backend = "setuptools.build_meta"
 [project]
 name="cynthia"
-version="1.9.1"
+version="1.10.0"
 description="Discord bot with wired and Bluetooth Nintendo Switch automation, capture, and streaming"
 readme="README.md"
 license="GPL-3.0-or-later"
@@ -64,6 +64,7 @@ include-package-data = false
     "scenes/roamer.png",
     "scenes/switch_boot_screen.png",
     "scenes/switch_change_grip_order.png",
+    "scenes/switch_change_grip_order_afk.png",
     "scenes/switch_home_screen.png",
     "scenes/switch_home_screen_afk.png",
 ]

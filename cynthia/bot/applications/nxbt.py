@@ -1,24 +1,23 @@
 """Discord commands for Nintendo Switch control and macro playback."""
 
-import asyncio
-import io
-
 import discord
 import nxbt
 from discord import app_commands
 
 from cynthia.daemons.dman import daemon_running
+from cynthia.daemons.nxbt import cynx_request
 from cynthia.utils.auth import (
     is_owner,
     nonglobal_command,
     nxbt_permission,
     privileged_only,
 )
-from cynthia.utils.cypi import CyPiError
+from cynthia.utils.cynx import CyNXError
 from cynthia.utils.embeds import make_embed
 from cynthia.utils.encounters import encounter_log_name
-from cynthia.utils.nxbt_utils import Input, Macro
+from cynthia.utils.nxbt_utils import Input, Macro, submit_macro
 from cynthia.utils.onmessage import OnMessage
+from cynthia.utils.preview import preview_file
 
 
 async def connect_controller(interaction, backend=None):
@@ -31,30 +30,25 @@ async def connect_controller(interaction, backend=None):
         await interaction.followup.send("Already connected to Nintendo Switch!")
         return
 
-    success = (
-        await nxbt_daemon.connect()
-        if backend is None
-        else await nxbt_daemon.connect(backend=backend)
+    success = await interaction.client.dman.request(
+        "NXBTDaemon", "connect", backend=backend, timeout=40
     )
     if not success:
-        name = "CYNX" if backend == "cypi" else "controller"
+        name = "CyNX" if backend == "cynx" else "controller"
         await interaction.followup.send(
             f"Could not connect the {name} to Nintendo Switch."
         )
         return
     name = getattr(nxbt_daemon, "backend", "")
-    via = {"cypi": " via CYNX USB", "nxbt": " via Bluetooth"}.get(name, "")
+    via = {"cynx": " via CyNX USB", "nxbt": " via Bluetooth"}.get(name, "")
     await interaction.followup.send(f"Connected to Nintendo Switch{via}!")
 
 
 async def disconnect_controller(interaction, backend=None):
     """Disconnect the selected transport, or an explicitly named backend."""
     await interaction.response.defer(thinking=False, ephemeral=True)
-    nxbt_daemon = interaction.client.dman.running_daemons["NXBTDaemon"]
-    success = (
-        await nxbt_daemon.disconnect()
-        if backend is None
-        else await nxbt_daemon.disconnect(backend=backend)
+    success = await interaction.client.dman.request(
+        "NXBTDaemon", "disconnect", backend=backend, timeout=70
     )
     if not success:
         await interaction.followup.send("Controller disconnect failed.")
@@ -67,7 +61,7 @@ async def disconnect_controller(interaction, backend=None):
 @privileged_only()
 @app_commands.default_permissions(administrator=True)
 async def connect(interaction: discord.Interaction):
-    """Connect using CYNX when available, retaining an active Bluetooth controller."""
+    """Connect using CyNX when available, retaining an active Bluetooth controller."""
     await connect_controller(interaction)
 
 
@@ -84,7 +78,7 @@ nxbt_group = app_commands.Group(
     name="nxbt", description="Bluetooth controller control."
 )
 cynx_group = app_commands.Group(
-    name="cynx", description="CYNX wired controller control."
+    name="cynx", description="CyNX wired controller control."
 )
 
 
@@ -108,34 +102,34 @@ async def nxbt_disconnect_command(interaction: discord.Interaction):
 @daemon_running("NXBTDaemon")
 @privileged_only()
 async def cynx_connect_command(interaction: discord.Interaction):
-    """Connect explicitly using the discovered CYNX USB controller."""
-    await connect_controller(interaction, "cypi")
+    """Connect explicitly using the discovered CyNX USB controller."""
+    await connect_controller(interaction, "cynx")
 
 
 @cynx_group.command(name="disconnect")
 @daemon_running("NXBTDaemon")
 @nxbt_permission()
 async def cynx_disconnect_command(interaction: discord.Interaction):
-    """Return to Change Grip/Order and disconnect CYNX USB."""
-    await disconnect_controller(interaction, "cypi")
+    """Return to Change Grip/Order and disconnect CyNX USB."""
+    await disconnect_controller(interaction, "cynx")
 
 
 @cynx_group.command(name="status")
-@daemon_running("CyPiDaemon")
+@daemon_running("CyNXDaemon")
 @nxbt_permission()
 async def cynx_status_command(interaction: discord.Interaction):
-    """Show CYNX version, uptime, network, and wired-controller state."""
+    """Show CyNX version, uptime, network, and wired-controller state."""
     await interaction.response.defer()
-    daemon = interaction.client.dman.running_daemons["CyPiDaemon"]
+    daemon = interaction.client.dman.running_daemons["CyNXDaemon"]
     if daemon.ns.available:
         try:
-            state = await daemon.command("status")
-        except (OSError, CyPiError) as error:
-            raise app_commands.CheckFailure(f"CYNX status failed: {error}") from error
+            state = await cynx_request(interaction.client.dman, "status", timeout=30)
+        except (OSError, CyNXError) as error:
+            raise app_commands.CheckFailure(f"CyNX status failed: {error}") from error
     else:
-        state = getattr(interaction.client.dman.uns, "cypi_status", {})
+        state = getattr(interaction.client.dman.uns, "cynx_status", {})
     embed = make_embed(
-        "CYNX status",
+        "CyNX status",
         fields=[
             ("Network", "Connected" if daemon.ns.available else "Disconnected"),
             ("Version", state.get("version", "Unknown")),
@@ -150,16 +144,15 @@ async def cynx_status_command(interaction: discord.Interaction):
 
 async def cynx_lifecycle(interaction, command):
     await interaction.response.defer(ephemeral=True)
-    daemon = interaction.client.dman.running_daemons["CyPiDaemon"]
     try:
-        await daemon.command(command)
-    except (OSError, CyPiError) as error:
-        raise app_commands.CheckFailure(f"CYNX {command} failed: {error}") from error
-    await interaction.followup.send(f"CYNX {command} requested.", ephemeral=True)
+        await cynx_request(interaction.client.dman, command, timeout=30)
+    except (OSError, CyNXError) as error:
+        raise app_commands.CheckFailure(f"CyNX {command} failed: {error}") from error
+    await interaction.followup.send(f"CyNX {command} requested.", ephemeral=True)
 
 
 @cynx_group.command(name="reboot")
-@daemon_running("CyPiDaemon")
+@daemon_running("CyNXDaemon")
 @is_owner()
 async def cynx_reboot_command(interaction: discord.Interaction):
     """Reboot the Pi."""
@@ -167,7 +160,7 @@ async def cynx_reboot_command(interaction: discord.Interaction):
 
 
 @cynx_group.command(name="restart")
-@daemon_running("CyPiDaemon")
+@daemon_running("CyNXDaemon")
 @is_owner()
 async def cynx_restart_command(interaction: discord.Interaction):
     """Restart the cynx service on the Pi."""
@@ -209,8 +202,9 @@ async def switch(interaction: discord.Interaction, action: app_commands.Choice[s
             "Not connected to Nintendo Switch. Use /connect to connect."
         )
         return
-    nxbt_daemon.queue(Macro(Input([getattr(nxbt.Buttons, action.value, None)])))
-    nxbt_daemon.unpause()
+    macro = Macro(Input([getattr(nxbt.Buttons, action.value, None)]))
+    await interaction.client.dman.request("NXBTDaemon", "queue", macro=str(macro))
+    await interaction.client.dman.request("NXBTDaemon", "unpause")
     await interaction.followup.send("Input received.")
 
 
@@ -237,8 +231,7 @@ async def use_channel_as_input(interaction: discord.Interaction):
             persist=False,
         )
     )
-    nxbt_daemon = interaction.client.dman.running_daemons["NXBTDaemon"]
-    nxbt_daemon.unpause()
+    await interaction.client.dman.request("NXBTDaemon", "unpause")
 
     await interaction.followup.send(
         "Now using this channel as input. Send button commands here."
@@ -267,7 +260,7 @@ async def define_macro(interaction: discord.Interaction, message: discord.Messag
     """Define a macro from the selected message."""
     await interaction.response.defer(thinking=False, ephemeral=True)
     content = message.content
-    macro = Macro(content, force=True)
+    macro = await submit_macro(interaction.client.dman, content, force=True)
     if macro.name is None:
         await interaction.followup.send(
             "No macro name detected. Please include a name in the macro definition."
@@ -287,13 +280,13 @@ async def queue_macro_context(
     await interaction.response.defer(thinking=False, ephemeral=True)
     nxbt_daemon = interaction.client.dman.running_daemons["NXBTDaemon"]
     content = message.content
-    macro = Macro(content)
     if not nxbt_daemon.connected:
         await interaction.followup.send(
             "Not connected to Nintendo Switch. Use /connect to connect."
         )
         return
-    nxbt_daemon.queue(macro)
+    macro = await submit_macro(interaction.client.dman, content)
+    await interaction.client.dman.request("NXBTDaemon", "queue", macro=str(macro))
     await interaction.followup.send("Macro Queued.")
 
 
@@ -314,7 +307,7 @@ async def queue_macro(interaction: discord.Interaction, macro: str):
     if macro_str is None:
         await interaction.followup.send(f"No macro found with name '{macro}'.")
         return
-    nxbt_daemon.queue(macro_str)
+    await interaction.client.dman.request("NXBTDaemon", "queue", macro=macro_str)
     await interaction.followup.send(f"Macro '{macro.lower()}' Queued.")
 
 
@@ -338,30 +331,14 @@ async def show(interaction: discord.Interaction):
     """Send the latest frame captured by the computer-vision daemon."""
     await interaction.response.defer()
 
-    # Try to get the CVDaemon memory
-    def tryload(interaction):
-        """Return the computer-vision daemon namespace when available."""
-        ns = None
-        cv = interaction.client.dman.running_daemons.get("CVDaemon", None)
-        if cv is not None:
-            ns = getattr(cv, "ns", None)
-        return ns
-
-    ns = tryload(interaction)
-    async with asyncio.timeout(10):
-        while ns is None:
-            await asyncio.sleep(0.05)
-            ns = tryload(interaction)
-    if ns is not None:
-        embed, buffer = ns.embed, ns.png
-        io_buf = io.BytesIO(buffer)
-        io_buf.seek(0)
-        png = discord.File(fp=io_buf, filename="frame.png")
-        if png is not None:
+    preview = await interaction.client.dman.request("CVDaemon", "preview", timeout=10)
+    async with preview_file(interaction.client.dman, preview) as stream:
+        embed = discord.Embed.from_dict(preview["embed"])
+        png = discord.File(fp=stream, filename="frame.png")
+        try:
             await interaction.followup.send(embed=embed, file=png)
-            return
-
-    await interaction.followup.send("Failed to read frame from UVC device.")
+        finally:
+            png.close()
 
 
 @app_commands.command()
@@ -370,9 +347,9 @@ async def show(interaction: discord.Interaction):
 @daemon_running("NXBTDaemon")
 async def pause(interaction: discord.Interaction):
     """Pause Nintendo Switch macro playback."""
-    nxbt_daemon = interaction.client.dman.running_daemons["NXBTDaemon"]
-    nxbt_daemon.pause()
-    await interaction.response.send_message("Macro Playback paused.")
+    await interaction.response.defer(thinking=False, ephemeral=True)
+    await interaction.client.dman.request("NXBTDaemon", "pause")
+    await interaction.followup.send("Macro Playback paused.")
 
 
 @app_commands.command()
@@ -381,9 +358,9 @@ async def pause(interaction: discord.Interaction):
 @daemon_running("NXBTDaemon")
 async def unpause(interaction: discord.Interaction):
     """Resume Nintendo Switch macro playback."""
-    nxbt_daemon = interaction.client.dman.running_daemons["NXBTDaemon"]
-    nxbt_daemon.unpause()
-    await interaction.response.send_message("Macro Playback resumed.")
+    await interaction.response.defer(thinking=False, ephemeral=True)
+    await interaction.client.dman.request("NXBTDaemon", "unpause")
+    await interaction.followup.send("Macro Playback resumed.")
 
 
 @app_commands.command()
@@ -392,9 +369,9 @@ async def unpause(interaction: discord.Interaction):
 @daemon_running("NXBTDaemon")
 async def loop(interaction: discord.Interaction, value: bool):
     """Enable or disable repeating queued macro playback."""
-    nxbt_daemon = interaction.client.dman.running_daemons["NXBTDaemon"]
-    nxbt_daemon.set_loop(loop=value)
-    await interaction.response.send_message("Loop Behavior updated.")
+    await interaction.response.defer(thinking=False, ephemeral=True)
+    await interaction.client.dman.request("NXBTDaemon", "set_loop", loop=value)
+    await interaction.followup.send("Loop Behavior updated.")
 
 
 @app_commands.command()
@@ -403,9 +380,9 @@ async def loop(interaction: discord.Interaction, value: bool):
 @daemon_running("NXBTDaemon")
 async def stop(interaction: discord.Interaction):
     """Stop macro playback and clear the playback queue."""
-    nxbt_daemon = interaction.client.dman.running_daemons["NXBTDaemon"]
-    nxbt_daemon.stop()
-    await interaction.response.send_message("Macro Playback stopped, queue cleared.")
+    await interaction.response.defer(thinking=False, ephemeral=True)
+    await interaction.client.dman.request("NXBTDaemon", "stop", timeout=15)
+    await interaction.followup.send("Macro Playback stopped, queue cleared.")
 
 
 @app_commands.command()
@@ -415,8 +392,9 @@ async def stop(interaction: discord.Interaction):
 async def macro_clear(interaction: discord.Interaction):
     """Clear the daemon's queued macros."""
     await interaction.response.defer()
-    nxbt_daemon = interaction.client.dman.running_daemons["NXBTDaemon"]
-    success = await nxbt_daemon.clear_queue()
+    success = await interaction.client.dman.request(
+        "NXBTDaemon", "clear_queue", timeout=45
+    )
     if success:
         await interaction.followup.send("Macro queue cleared.")
     else:
@@ -444,12 +422,12 @@ async def set_hunt(
     """Set the active hunt and configure encounter logging and looping."""
     await interaction.response.defer()
     interaction.client.args.hunt = hunt
-    cv_daemon = interaction.client.dman.running_daemons["CVDaemon"]
-    cv_daemon.set_hunt(hunt)
+    await interaction.client.dman.request("CVDaemon", "set_hunt", hunt=hunt)
     if hunt:
-        nxbt_daemon = interaction.client.dman.running_daemons["NXBTDaemon"]
-        nxbt_daemon.set_loop(loop=True)
-        cv_daemon.set_self_encounter(self_encounter=self_encounter)
+        await interaction.client.dman.request("NXBTDaemon", "set_loop", loop=True)
+        await interaction.client.dman.request(
+            "CVDaemon", "set_self_encounter", self_encounter=self_encounter
+        )
     await interaction.followup.send(
         f"Hunt set to '{hunt}'. Logging to `{encounter_log_name(hunt)}`."
     )
@@ -462,7 +440,7 @@ async def clear_hunt(interaction: discord.Interaction):
     """Clear the active hunt from the bot and computer-vision daemon."""
     await interaction.response.defer()
     interaction.client.args.hunt = None
-    interaction.client.dman.running_daemons["CVDaemon"].set_hunt(None)
+    await interaction.client.dman.request("CVDaemon", "set_hunt", hunt=None)
     await interaction.followup.send("Hunt cleared.")
 
 

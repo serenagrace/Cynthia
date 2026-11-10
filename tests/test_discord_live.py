@@ -1,5 +1,7 @@
 import asyncio
 import inspect
+import json
+import multiprocessing
 import os
 import struct
 import zlib
@@ -20,17 +22,20 @@ from cynthia.bot.applications import guild as guild_app
 from cynthia.bot.applications import shell as shell_app
 from cynthia.bot.bot import Bot
 from cynthia.context.perms import PermsLoader
+from cynthia.utils.config import Config
+from cynthia.utils.guardian import Guardian, publish_heartbeats
+from cynthia.utils.ipc import Client, DaemonUnavailable, Server
 from cynthia.utils.namespace import Namespace
 from cynthia.utils.onmessage import OnMessage
 from cynthia.views import InsightView
 
 
-def _png_fixture():
+def _png_fixture(color=b"\x40\x80\xc0\xff"):
     def chunk(name, data):
         body = name.encode("ascii") + data
         return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
 
-    pixels = (b"\x00" + b"\x40\x80\xc0\xff" * 32) * 32
+    pixels = (b"\x00" + color * 32) * 32
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk("IHDR", struct.pack(">2I5B", 32, 32, 8, 6, 0, 0, 0))
@@ -51,6 +56,7 @@ def _interaction(bot, guild, channel, member):
             send_message=AsyncMock(),
             defer=AsyncMock(),
             send=AsyncMock(),
+            is_done=lambda: False,
         ),
         followup=SimpleNamespace(
             send=AsyncMock(),
@@ -69,6 +75,212 @@ async def _run_checks(command, interaction):
 
 async def _probe_callback(interaction: discord.Interaction):
     return None
+
+
+def _fake_ipc_child(paths, ready):
+    """Isolate live Discord checks from all real controllers and services."""
+
+    async def run():
+        forwarding = False
+
+        async def status():
+            return {"worker_running": True, "connected": True}
+
+        async def preview():
+            return {
+                "png": _png_fixture(),
+                "embed": {
+                    "title": "Test capture",
+                    "image": {"url": "attachment://frame.png"},
+                },
+            }
+
+        async def sync_forwarding(on):
+            nonlocal forwarding
+            forwarding = on
+            return {"forwarding": forwarding}
+
+        async def forwarding_state():
+            return forwarding
+
+        async def pause():
+            return {"paused": True}
+
+        operations = {
+            "CVDaemon": {"status": status, "preview": preview},
+            "NXBTDaemon": {"status": status, "pause": pause},
+            "TwitchDaemon": {
+                "status": status,
+                "sync_forwarding": sync_forwarding,
+                "forwarding_state": forwarding_state,
+            },
+            "OBSDaemon": {"status": status},
+        }
+        servers = [
+            Server(paths[name], handlers) for name, handlers in operations.items()
+        ]
+        try:
+            for server in servers:
+                await server.start()
+            ready.set()
+            await asyncio.Event().wait()
+        finally:
+            for server in servers:
+                await server.close()
+
+    asyncio.run(run())
+
+
+async def _exercise_live_daemon_commands(bot, guild, channel, owner, user, tmp_path):
+    """Test registered callbacks over real local IPC, with only fake hardware."""
+    paths = {
+        name: str(tmp_path / f"{name}.sock")
+        for name in ("CVDaemon", "NXBTDaemon", "TwitchDaemon", "OBSDaemon")
+    }
+    ready = multiprocessing.Event()
+    child = multiprocessing.Process(target=_fake_ipc_child, args=(paths, ready))
+    child.start()
+    original_dman, original_config, original_env = bot.dman, bot.config, bot.env
+    posted = []
+    try:
+        assert await asyncio.to_thread(ready.wait, 10), "Fake IPC child did not start."
+        client = Client(paths, backoff=0)
+        fake_cls = SimpleNamespace(IPC_SERVICE=True, REQUIRES=())
+        twitch_cls = SimpleNamespace(IPC_SERVICE=True, REQUIRES=("OBSDaemon",))
+        loaded = dict.fromkeys(paths, fake_cls)
+        loaded["TwitchDaemon"] = twitch_cls
+        instance = SimpleNamespace(process=child, connected=True)
+        bot.dman = SimpleNamespace(
+            running_daemons=dict.fromkeys(paths, instance),
+            loaded_daemons=loaded,
+            endpoints=paths,
+            request=client.request,
+            uns=original_dman.uns,
+        )
+        bot.config = Config({"owner": str(owner.id), "twitch": {"forward_chat": False}})
+        bot.env = Namespace({"TWITCH_CHANNEL": "isolated-test"})
+        owner_i = _interaction(bot, guild, channel, owner)
+        user_i = _interaction(bot, guild, channel, user)
+        group = bot.tree.get_command("daemon")
+        assert group is not None
+        for name in ("status", "loaded"):
+            command = group.get_command(name)
+            assert command is not None
+            await _run_checks(command, owner_i)
+            with pytest.raises(app_commands.CheckFailure, match="owner"):
+                await _run_checks(command, user_i)
+            await command.callback(owner_i)
+            sent = (
+                owner_i.followup.send.await_args.kwargs
+                if name == "status"
+                else owner_i.response.send_message.await_args.kwargs
+            )
+            embed = sent["embeds"][0]
+            assert embed.title == (
+                "Daemon Status" if name == "status" else "Loaded Daemons"
+            )
+            message = await channel.send(embed=embed)
+            posted.append(message)
+            assert (await channel.fetch_message(message.id)).embeds[
+                0
+            ].title == embed.title
+
+        show = bot.tree.get_command("show")
+        await _run_checks(show, owner_i)
+        await show.callback(owner_i)
+        sent = owner_i.followup.send.await_args.kwargs
+        assert sent["embed"].title == "Test capture"
+        # Send an independent fixture because show closes its attachment after callback.
+        import io
+
+        attachment = discord.File(io.BytesIO(_png_fixture()), filename="frame.png")
+        message = await channel.send(embed=sent["embed"], file=attachment)
+        posted.append(message)
+        fetched = await channel.fetch_message(message.id)
+        assert fetched.embeds[0].title == "Test capture"
+        assert fetched.embeds[0].image.url.startswith("https://")
+
+        pause = bot.tree.get_command("pause")
+        await _run_checks(pause, owner_i)
+        await pause.callback(owner_i)
+        assert "paused" in owner_i.followup.send.await_args.args[0]
+
+        twitch = bot.tree.get_command("twitch")
+        notify = twitch.get_command("notifychat")
+        assert await twitch.interaction_check(owner_i)
+        with pytest.raises(app_commands.CheckFailure, match="owner"):
+            await twitch.interaction_check(user_i)
+        for on in (True, False):
+            await notify.callback(owner_i, on)
+            assert await client.request("TwitchDaemon", "forwarding_state") is on
+            assert bot.config.get("twitch_forward_chat", None) is on
+            assert ("on" if on else "off") in owner_i.followup.send.await_args.args[0]
+        child.terminate()
+        await asyncio.to_thread(child.join, 5)
+        await bot.tree.on_error(owner_i, DaemonUnavailable("test peer unavailable"))
+        assert "unavailable" in owner_i.response.send_message.await_args.args[0]
+    finally:
+        bot.dman, bot.config, bot.env = original_dman, original_config, original_env
+        for message in posted:
+            await message.delete()
+        if child.is_alive():
+            child.terminate()
+            await asyncio.to_thread(child.join, 5)
+        if child.is_alive():
+            child.kill()
+            await asyncio.to_thread(child.join, 5)
+
+
+async def _exercise_live_guardian_notice(channel, tmp_path):
+    """Deliver a fake guardian incident over Discord before acknowledging it."""
+    acknowledged = asyncio.Event()
+    posted = []
+    path = str(tmp_path / "guardian.sock")
+
+    async def handle(reader, writer):
+        message = json.loads(await reader.readline())
+        if message["type"] == "heartbeat":
+            result = {
+                "ok": True,
+                "notices": (
+                    []
+                    if acknowledged.is_set()
+                    else [
+                        {
+                            "id": "test-incident",
+                            "text": "Cynthia guardian test incident",
+                        }
+                    ]
+                ),
+            }
+        else:
+            assert message == {"type": "ack_notice", "id": "test-incident"}
+            assert posted
+            acknowledged.set()
+            result = {"ok": True}
+        writer.write(json.dumps(result).encode() + b"\n")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async def deliver(text):
+        message = await channel.send(text)
+        posted.append(message)
+        assert (await channel.fetch_message(message.id)).content == text
+
+    server = await asyncio.start_unix_server(handle, path)
+    task = asyncio.create_task(
+        publish_heartbeats(Guardian(path), SimpleNamespace(), deliver)
+    )
+    try:
+        await asyncio.wait_for(acknowledged.wait(), timeout=30)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        server.close()
+        await server.wait_closed()
+        for message in posted:
+            await message.delete()
 
 
 @pytest.mark.discord_live
@@ -120,6 +332,7 @@ def test_test_bot_exercises_live_guild_and_safe_command_callbacks(tmp_path):
         test_role = None
         added_role = False
         original_nick = None
+        nickname_changed = False
         original_avatar = None
         original_avatar_key = None
         avatar_changed = False
@@ -161,6 +374,13 @@ def test_test_bot_exercises_live_guild_and_safe_command_callbacks(tmp_path):
             assert local_names <= names
             assert {"perms_view", "get_log_channels", "loaded_commands"} <= names
             assert len(names) == len(set(names))
+            remote_daemon = next(
+                command for command in commands if command.name == "daemon"
+            )
+            assert {option.name for option in remote_daemon.options} >= {
+                "status",
+                "loaded",
+            }
 
             owner_interaction = _interaction(bot, guild, channel, owner)
             user_interaction = _interaction(bot, guild, channel, test_user)
@@ -292,6 +512,7 @@ def test_test_bot_exercises_live_guild_and_safe_command_callbacks(tmp_path):
             await guild_app.set_server_nickname.callback(
                 owner_interaction, "Cynthia-test-suite"
             )
+            nickname_changed = True
             assert (await guild.fetch_member(bot.user.id)).nick == "Cynthia-test-suite"
 
             previous_avatar = guild.me.guild_avatar
@@ -299,7 +520,7 @@ def test_test_bot_exercises_live_guild_and_safe_command_callbacks(tmp_path):
             original_avatar = await previous_avatar.read() if previous_avatar else None
             avatar_file = SimpleNamespace(
                 content_type="image/png",
-                read=AsyncMock(return_value=_png_fixture()),
+                read=AsyncMock(return_value=_png_fixture(os.urandom(3) + b"\xff")),
             )
             owner_interaction.followup.send.reset_mock()
             await guild_app.set_server_avatar.callback(
@@ -316,7 +537,7 @@ def test_test_bot_exercises_live_guild_and_safe_command_callbacks(tmp_path):
             if "avatar too fast" in avatar_reply:
                 assert not avatar_changed
             else:
-                assert avatar_changed
+                assert avatar_changed, avatar_reply
                 assert (
                     avatar_reply
                     == "Successfully changed my profile picture for this server!"
@@ -364,6 +585,10 @@ def test_test_bot_exercises_live_guild_and_safe_command_callbacks(tmp_path):
                 "Reloaded `auth`" in owner_interaction.followup.send.await_args.args[0]
             )
             assert bot.tree.sync.await_count == 2
+            await _exercise_live_daemon_commands(
+                bot, guild, channel, owner, test_user, tmp_path
+            )
+            await _exercise_live_guardian_notice(channel, tmp_path)
         finally:
             if insight_message is not None:
                 await insight_message.delete()
@@ -371,7 +596,7 @@ def test_test_bot_exercises_live_guild_and_safe_command_callbacks(tmp_path):
                 await test_user.remove_roles(
                     test_role, reason="Restore role after temporary live test"
                 )
-            if guild is not None and original_nick is not None:
+            if guild is not None and nickname_changed:
                 await guild.me.edit(
                     nick=original_nick, reason="Restore nickname after live test"
                 )

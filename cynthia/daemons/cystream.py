@@ -19,10 +19,12 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 
+from cynthia.daemons.obs.layout import OBS_SYNC_MAX_DELAY_MS, overlay_delay_ms
+from cynthia.daemons.twitch.chat import PUBLIC_FIELDS, pane_messages
 from cynthia.site.homepage import register_homepage_api
-from cynthia.utils.obslayout import OBS_SYNC_MAX_DELAY_MS, overlay_delay_ms
-from cynthia.utils.streamcfg import CV_FPS, setting, size_for
-from cynthia.utils.twitchchat import PUBLIC_FIELDS, TwitchChat, pane_messages
+from cynthia.utils.config import Config
+from cynthia.utils.ipc import IPCError
+from cynthia.utils.streamcfg import CV_FPS, parse_fps, parse_height, setting, size_for
 from cynthia.utils.version import display_version
 
 from .daemon import Daemon
@@ -175,10 +177,11 @@ def create_app(
     video_delay_ms=DEFAULT_VIDEO_DELAY_MS,
     twitch_channel=None,
     obs_delay_ms=0,
+    web_settings=None,
+    peer_request=None,
 ):
     """Build the FastAPI app that streams frames and serves status endpoints."""
     viewers = {"count": 0}
-    chat = TwitchChat(twitch_channel) if twitch_channel else None
     latest = {"seq": 0, "chunk": None, "ns": 0}
     last_status = {}
     last_stats = {}
@@ -198,6 +201,11 @@ def create_app(
     # Cumulative counters; clients difference successive polls to get rates
     stream_stats = {"encoded": 0, "sent": 0, "encode_ms": 0.0, "jpeg_bytes": 0.0}
 
+    def stream_setting(key):
+        if web_settings is not None and key in web_settings:
+            return web_settings[key]
+        return setting(uns, key)
+
     def encode_next(after_seq, last_ns):
         """Block for a newer frame within the fps budget and encode (or reuse) it."""
         claim = ring.wait_frame(after_seq, 0.25)
@@ -205,9 +213,9 @@ def create_app(
             return after_seq, last_ns, None
         try:
             # Capture timestamps jitter, so allow frames slightly early
-            if claim.time_ns - last_ns < 0.8e9 / setting(uns, "web_fps"):
+            if claim.time_ns - last_ns < 0.8e9 / stream_setting("web_fps"):
                 return claim.seq, last_ns, None
-            height = setting(uns, "web_height")
+            height = stream_setting("web_height")
             key = (claim.hash, height)
             jpeg = cache.get(key)
             if jpeg is None:
@@ -294,8 +302,6 @@ def create_app(
         wake["viewers"] = asyncio.Event()
         wake["frame"] = asyncio.Condition()
         tasks = [asyncio.create_task(encoder()), asyncio.create_task(sampler())]
-        if chat is not None:
-            tasks.append(asyncio.create_task(chat.run()))
         try:
             yield
         finally:
@@ -490,8 +496,17 @@ def create_app(
         """Report whether WebRTC is available and ask for its feed to be running."""
         ready = bool(getattr(uns, "webrtc_ready", False))
         if ready:
-            uns.webrtc_requested = time.time()
+            ready = await request_webrtc_feed()
         return {"enabled": ready}
+
+    async def request_webrtc_feed():
+        if peer_request is None:
+            return False
+        try:
+            await peer_request("WebRTCDaemon", "request_feed", timeout=2)
+            return True
+        except (IPCError, TimeoutError, OSError):
+            return False
 
     def whep_exchange(offer):
         """Forward a WHEP offer to MediaMTX; returns (status, answer, location)."""
@@ -515,7 +530,8 @@ def create_app(
         """Exchange a browser's WebRTC offer for MediaMTX's answer."""
         if not getattr(uns, "webrtc_ready", False):
             raise HTTPException(status_code=503, detail="WebRTC is unavailable")
-        uns.webrtc_requested = time.time()
+        if not await request_webrtc_feed():
+            raise HTTPException(status_code=503, detail="WebRTC is unavailable")
         offer = await request.body()
         status, answer, _ = await asyncio.to_thread(whep_exchange, offer)
         return Response(
@@ -554,8 +570,8 @@ def create_app(
             "mjpeg_viewers": viewers["count"],
             "webrtc_viewers": getattr(uns, "webrtc_viewers", 0),
             "capture_mode": getattr(uns, "capture_mode", None),
-            "web_fps": setting(uns, "web_fps"),
-            "web_height": setting(uns, "web_height"),
+            "web_fps": stream_setting("web_fps"),
+            "web_height": stream_setting("web_height"),
             "obs_fps": setting(uns, "obs_fps"),
             "obs_height": setting(uns, "obs_height"),
             "cv_fps": CV_FPS,
@@ -591,7 +607,6 @@ def create_app(
     @app.get("/api/twitch_chat")
     async def twitch_chat():
         """Return the latest chat, honoring owner-only local pane removals."""
-        uns.twitch_chat_messages = list(chat.messages) if chat else []
         return {
             "messages": [
                 {key: message[key] for key in PUBLIC_FIELDS}
@@ -632,8 +647,17 @@ class GzipLogHandler(logging.StreamHandler):
 class CYStream(Daemon):
     """Run the local FastAPI video and status service in a process."""
 
+    IPC_SERVICE = True
+    WORKER_IPC = True
+    CONFIG_SECTION = "cystream"
+    OPTIONAL_PEERS = ("WebRTCDaemon",)
+
     def __init__(self, dman):
         """Create the web worker and attach compressed access logging."""
+        self._web_settings = {
+            "web_fps": setting(dman.uns, "web_fps"),
+            "web_height": setting(dman.uns, "web_height"),
+        }
 
         def loop(
             ns,
@@ -655,8 +679,9 @@ class CYStream(Daemon):
                 video_delay_ms,
                 twitch_channel,
                 obs_delay_ms,
+                self._web_settings,
+                self.context.request,
             )
-            ns.done = True
             config = uvicorn.Config(
                 app,
                 host="127.0.0.1",
@@ -670,9 +695,33 @@ class CYStream(Daemon):
             access.setLevel(logging.INFO)
             access.propagate = False
             access_path = drive.path("uvicorn_access.log.gz")
-            if access_path is not None:
-                access.addHandler(GzipLogHandler(access_path))
-            uvicorn.Server(config).run()
+            handler = GzipLogHandler(access_path) if access_path is not None else None
+            if handler:
+                access.addHandler(handler)
+
+            async def serve():
+                server = uvicorn.Server(config)
+                self._web_server = server
+
+                async def watch():
+                    while ns.run and not server.should_exit:
+                        await asyncio.sleep(0.1)
+                    server.should_exit = True
+
+                watcher = asyncio.create_task(watch())
+                try:
+                    await server.serve()
+                finally:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+
+            try:
+                asyncio.run(serve())
+            finally:
+                self._web_server = None
+                if handler:
+                    access.removeHandler(handler)
+                    handler.close()
 
         super().__init__(
             dman,
@@ -693,3 +742,57 @@ class CYStream(Daemon):
         self.ns.done = False
         self.loop = loop
         self.start()
+
+    def worker_arguments(self):
+        config = self.context.config
+        return (
+            self.context.drive,
+            max(0, int(config.get("stream_delay_ms", DEFAULT_VIDEO_DELAY_MS))),
+            self.context.env.get("TWITCH_CHANNEL", None) or None,
+            max(
+                0,
+                int(config.get("obs_feed_delay_ms", 0))
+                + int(config.get("obs_overlay_lag_ms", 0)),
+            ),
+        )
+
+    @property
+    def operations(self):
+        return {
+            "settings": self.settings,
+            "status": self.status,
+            "recover": self.recover,
+        }
+
+    async def settings(self, web_fps=None, web_height=None):
+        updates = {}
+        if web_fps is not None:
+            updates["web_fps"] = parse_fps(web_fps)
+        if web_height is not None:
+            updates["web_height"] = parse_height(web_height)
+        self._web_settings.update(updates)
+        for key, value in updates.items():
+            setattr(self.uns, key, value)
+        return dict(self._web_settings)
+
+    async def status(self):
+        server = getattr(self, "_web_server", None)
+        return {"serving": bool(server and server.started), **self._web_settings}
+
+    async def recover(self):
+        await self.restart_worker()
+        return await self.status()
+
+    async def configured(self, previous):
+        config = self.context.config
+        previous = Config(previous)
+        fps = parse_fps(config.get("web_fps", self._web_settings["web_fps"]))
+        height = parse_height(
+            config.get("web_height", self._web_settings["web_height"])
+        )
+        if any(
+            previous.get(key) != config.get(key)
+            for key in ("stream_delay_ms", "obs_feed_delay_ms", "obs_overlay_lag_ms")
+        ):
+            await self.restart_worker()
+        await self.settings(web_fps=fps, web_height=height)

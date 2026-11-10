@@ -11,6 +11,9 @@ build
 cynthia/dist/
 config.yaml
 config.yaml.bak
+/config.yaml.pre-isolation.bak
+/.cynthia-llm-audio/
+/.cynthia-voice/
 message.log.gz
 dist/
 .github/*

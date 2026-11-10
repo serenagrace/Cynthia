@@ -6,7 +6,8 @@ from pathlib import Path
 
 import yaml
 
-from cynthia.utils.snowflake import UserFlake
+from cynthia.utils.atomic import atomic_write
+from cynthia.utils.config import merge_config, normalize_config
 
 from .defaults import Defaults
 
@@ -22,19 +23,12 @@ class ConfigLoader:
 
     def _load(self):
         """Merge file settings over defaults and normalize the owner ID."""
-        config = None
         with open(self.filename, "r") as f:
-            self._file_config = yaml.load(f, Loader=yaml.Loader)
-            self._default_config = Defaults().config
-            config = {**self._default_config, **self._file_config}
-            config["owner"] = (
-                UserFlake(uid=config["owner"]).uid if config.get("owner") else None
-            )
-
-        if config is None:
-            raise ValueError("Config file is empty or invalid.")
-
-        return config
+            self._file_config = yaml.safe_load(f)
+        overrides = normalize_config(
+            {} if self._file_config is None else self._file_config
+        )
+        return merge_config(Defaults.config.dict(), overrides)
 
     def __call__(self):
         """Return the cached configuration, loading it on first access."""
@@ -44,6 +38,13 @@ class ConfigLoader:
 
     def save(self, updated_config):
         """Write updated configuration when it differs from the loaded file."""
+        updated_config = normalize_config(updated_config)
+        if not hasattr(self, "_file_config"):
+            self()
         if self._file_config != updated_config:
-            with open(self.filename, "w") as f:
-                yaml.dump(updated_config, f)
+            atomic_write(
+                self.filename,
+                lambda file: yaml.safe_dump(updated_config, file, sort_keys=False),
+            )
+            self._file_config = updated_config
+            self._config = updated_config

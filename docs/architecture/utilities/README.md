@@ -26,11 +26,14 @@ files, never on the Drive.
 | Source | Role |
 | --- | --- |
 | `cynthia/utils/nxbt_utils.py` | Controller setup/cleanup, macro parsing and input execution support. |
-| `cynthia/utils/cypi.py` | CyPi discovery, authenticated clients, and step protocol. |
+| `cynthia/utils/cynx.py` | CyNX discovery, authenticated clients, and step protocol. |
 | `cynthia/utils/streamcfg.py` | Shared capture/stream configuration and no-signal checks. |
-| `cynthia/utils/obs.py`, `obslayout.py` | OBS websocket state and layout helpers. |
+| `cynthia/utils/ipc.py` | Bounded asynchronous local requests/replies and peer failure handling. |
 | `cynthia/utils/music.py` | Per-guild music manager/player access. |
-| `cynthia/utils/twitchapi.py`, `twitchchat.py` | Twitch API and chat clients. |
+
+OBS and Twitch clients/layout code now live with their owners under
+`cynthia/daemons/obs/` and `cynthia/daemons/twitch/`. The complete local model
+system lives under `cynthia/daemons/llm/`.
 | `cynthia/utils/encounters.py` | Encounter timing/logging used by Switch hunting. |
 | `cynthia/utils/strings.py`, `snowflake.py`, `types.py`, `embeds.py` | Shared formatting, Discord types/IDs, and embed helpers. |
 | `cynthia/utils/log.py`, `logger.py` | Logging setup and shared log helpers. |
@@ -47,6 +50,6 @@ Prefer the established manager/service accessor for stateful integrations
 (such as `get_manager(client)` for music). Keep authorization at command or
 service boundaries, and do not add live credentials to tests. Focused tests
 are grouped by behavior: `test_context_storage.py`, `test_core.py`,
-`test_frames.py`, `test_cypi.py`, `test_nxbt_macros.py`, `test_streaming.py`,
+`test_frames.py`, `test_cynx.py`, `test_nxbt_macros.py`, `test_streaming.py`,
 `test_twitchinfo.py`, `test_music.py`, `test_insights.py`, and
 `test_cyclient.py`.

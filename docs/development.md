@@ -20,7 +20,7 @@ The `Bot` is the integration root. It creates:
 - Health monitoring and cleanup handlers.
 
 The capture pipeline and integrations are daemons, including UVC capture, CV,
-OBS/video streaming, Bluetooth control, and optional CyPi communication.
+OBS/video streaming, Bluetooth control, and optional CyNX communication.
 Daemons communicate through shared buffers/namespaces and must stop when their
 manager namespace's `run` flag is cleared. `Bot.close()` signals daemons and
 waits for cleanup.
@@ -60,13 +60,22 @@ does not belong in a slash-command module.
 
 ### Daemons
 
-Put a `Daemon` subclass in a direct module under `cynthia/daemons/`. The
-manager discovers direct `.py` modules and starts each discovered daemon
+Put a `Daemon` subclass in a module or package under `cynthia/daemons/`. The
+manager discovers nested modules and starts each discovered daemon
 during bot construction. A daemon should use the manager's namespace and
 respect its `run` flag, release shared resources, and honor stop/close
 lifecycle methods so `Bot.close()` can shut it down. Add configuration
 defaults through `cynthia/context/defaults.py` and document any public setting
 in the appropriate guide and example configuration.
+
+For request-driven services, use `ServiceDaemon` from
+`cynthia/daemons/service.py`. Initialize clients in the child, expose an
+explicit operation registry, declare `REQUIRES`, and use direct async peer
+requests through its context. Keep control traffic separate from shared media
+rings; see [daemon IPC](architecture/daemons/ipc.md).
+
+Outside explicitly enabled autopilot mode, obtain explicit approval before
+creating any cog/daemon or adding substantially new bot-process functionality.
 
 ## Tests and formatting
 
@@ -174,6 +183,11 @@ Install the optional dependencies:
 ```bash
 python -m pip install -e ".[cyclient]"
 ```
+
+That extra adds `pypresence` and `requests`, but installing the project also
+installs the full bot and enforces Python 3.11. On a separate desktop, install
+only `pypresence requests` in a virtual environment and run the standalone
+script instead; see [optional package installation](getting-started.md#optional-python-packages).
 
 Set `CYNTHIA_HOSTNAME` to the reachable hostname or IP and `CYNTHIA_PROTOCOL`
 to `https://` or `http://`. The same values are used to build video links.

@@ -1,8 +1,8 @@
 """Retain the legacy setuptools entry point with the shared package version."""
 
-from setuptools import find_packages, setup
+from setuptools import setup
 
 setup(
     name="cynthia",
-    version="1.9.1",
+    version="1.10.0",
 )

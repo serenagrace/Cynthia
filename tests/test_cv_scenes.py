@@ -2,17 +2,19 @@ import numpy
 import pytest
 
 
-def test_change_grip_order_is_scored_without_matching_other_screens():
+@pytest.mark.parametrize("name", ["change_grip_order", "afk_change_grip_order"])
+def test_change_grip_order_is_scored_without_matching_other_screens(monkeypatch, name):
     from cynthia.daemons.cv import CV, _score_scenes
 
-    scene = CV.change_grip_order_scene
+    scene = getattr(CV, f"{name}_scene")
+    monkeypatch.setattr(scene, "_last", None, raising=False)
     frame = numpy.zeros((1080, 1920, 3), dtype=numpy.uint8)
     frame[scene.y : scene.y + scene.h, scene.x : scene.x + scene.w] = scene.buffer
     scores, _ = _score_scenes(frame, 0)
-    assert scores["change_grip_order"] > 0.98
+    assert scores[name] > 0.98
     frame[:] = 0
     scores, _ = _score_scenes(frame, 1_000_000_000)
-    assert scores["change_grip_order"] < 0.98
+    assert scores[name] < 0.98
 
 
 @pytest.mark.parametrize("name", ["home", "afk_home"])
@@ -97,7 +99,9 @@ def test_cv_worker_preserves_encounter_state_and_releases_frames(
     monkeypatch.setattr(cv.CVDaemon, "start", lambda self: None)
     monkeypatch.setattr(cv, "get_ocr", lambda: None)
     monkeypatch.setattr(cv.os, "nice", lambda value: None)
-    monkeypatch.setattr(cv.UVC, "frame_to_buffer", lambda frame: io.BytesIO(b"png"))
+    monkeypatch.setattr(
+        cv.UVC, "frame_to_buffer", lambda frame: io.BytesIO(cv.PNG_SIGNATURE + b"png")
+    )
     monkeypatch.setattr(cv.CV, "scrape_text", lambda *a, **k: "Pokémon Shining Pearl")
     scores = iter(("home", "home", "bdsp_tbox", "bdsp_tbox", final_scene))
     texts = iter(("A wild Pokémon appeared!", ""))
@@ -119,14 +123,25 @@ def test_cv_worker_preserves_encounter_state_and_releases_frames(
         context=SimpleNamespace(args=SimpleNamespace(hunt="Cresselia")),
     )
     daemon = cv.CVDaemon(dman)
+    events = []
+
+    async def request(peer, operation, **kwargs):
+        events.append((peer, operation, kwargs))
+
+    daemon.context = SimpleNamespace(request=request)
     claims = []
 
     class Ring:
         """Supply five accepted frames and then end the worker."""
 
+        seq = 0
+
         def wait_frame(self, last_seq, timeout):
             """Return the next timestamped frame or request shutdown."""
             if last_seq == 5:
+                import time
+
+                time.sleep(0.2)
                 daemon.ns.run = False
                 return None
             claim = SimpleNamespace(
@@ -144,8 +159,12 @@ def test_cv_worker_preserves_encounter_state_and_releases_frames(
     assert all(claim.released for claim in claims)
     assert daemon.ns.game == "Pokémon Shining Pearl"
     assert not daemon.ns.home and not daemon.ns.playing
-    assert daemon.uns.nxbt_daemon_stop
+    encounter = [event for event in events if event[0] == "NXBTDaemon"]
+    assert len(encounter) == 1
+    peer, operation, event = encounter[0]
+    assert (peer, operation, event["active"]) == ("NXBTDaemon", "encounter", True)
+    assert event["event_id"]
     assert daemon.uns.last_encounter_time is not None
-    assert daemon.ns.png == b"png"
+    assert daemon._cv_state["preview"]["png"] == cv.PNG_SIGNATURE + b"png"
     log = drive.path(daemon.ns.encounter_log).read_text()
     assert ",Pokémon Shining Pearl,3000.000000" in log

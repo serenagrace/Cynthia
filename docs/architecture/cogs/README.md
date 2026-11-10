@@ -6,7 +6,7 @@ and calls its `async def setup(bot)` function. A cog's `cog_load`/`cog_unload`
 hooks own its background tasks and listeners; unload should cancel and await
 tasks so reload and bot shutdown do not leave duplicate workers.
 
-The seven discovered cog modules are listed below. Command registration is
+The three discovered cog modules are listed below. Command registration is
 separate: slash-command modules live in
 [`applications/`](../applications/README.md). Shared command and cog
 conventions are in the [development guide](../../development.md).
@@ -14,12 +14,13 @@ conventions are in the [development guide](../../development.md).
 | Module / cog | Responsibility |
 | --- | --- |
 | [`bouncer.py` — `BouncerCog`](bouncer.md) | Member screening and moderation decisions. |
-| [`llmchat.py` — `LLMChatCog`](llmchat.md) | Queued Twitch chat, model, memory, and voice integration. |
 | [`music.py` — `MusicCog`](music.md) | Discord voice-player housekeeping. |
-| [`obs.py` — `OBSCog`](obs.md) | OBS state, safeguards, layouts, and stream lifecycle. |
-| [`overlaysync.py` — `OverlaySyncCog`](overlaysync.md) | Capture-to-OBS delay measurement for overlays. |
 | [`status.py` — `StatusCog`](status.md) | Presence, drive status files, and owner alerts. |
-| [`twitchinfo.py` — `TwitchInfoCog`](twitchinfo.md) | Confirmed Twitch game/hunt metadata and live status. |
+
+OBS, Twitch and LLM work is owned by [daemon packages](../daemons/README.md).
+The bot retains Discord authorization, interaction formatting, owner-message
+delivery and a bounded owner-conversation adapter. It does not execute those
+subsystems or sample the capture ring in bot-owned workers.
 
 When adding a cog, keep one owner for each long-running task, cancel it during
 unload, and use `interaction.client`/`bot` services instead of constructing

@@ -12,7 +12,11 @@ from cynthia.bot.applications import cogs as cogs_app
 from cynthia.bot.applications import config as config_app
 from cynthia.bot.applications import control
 from cynthia.bot.applications import nxbt as nxbt_app
+from cynthia.bot.applications import twitch as twitch_app
+from cynthia.context.config import ConfigLoader
 from cynthia.context.perms import PermsLoader
+from cynthia.utils.config import Config
+from cynthia.utils.ipc import DaemonUnavailable
 from cynthia.utils.namespace import Namespace
 
 
@@ -32,7 +36,7 @@ def make_interaction(tmp_path, *, user_id=10, guild_id=20):
         tree=tree,
     )
     user = SimpleNamespace(id=user_id, roles=[])
-    response = SimpleNamespace(send_message=AsyncMock())
+    response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock())
     return (
         SimpleNamespace(
             client=client,
@@ -40,9 +44,67 @@ def make_interaction(tmp_path, *, user_id=10, guild_id=20):
             guild_id=guild_id,
             guild=SimpleNamespace(name="Test Guild", id=guild_id),
             response=response,
+            followup=SimpleNamespace(send=AsyncMock()),
         ),
         perms_file,
     )
+
+
+def test_twitch_chat_toggle_is_owner_only_and_persists(tmp_path):
+    async def run():
+        interaction, _ = make_interaction(tmp_path)
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text("owner: '10'\n")
+        loader = ConfigLoader(config_path)
+        interaction.client.config = Config(loader())
+        interaction.client.env = {"TWITCH_CHANNEL": "streamer"}
+        interaction.client.dman = SimpleNamespace(request=AsyncMock())
+        for on in (False, True):
+            await twitch_app.notifychat.callback(interaction, on)
+            assert interaction.client.config["twitch_forward_chat"] is on
+            loader.save(interaction.client.config.dict())
+            assert Config(ConfigLoader(config_path)())["twitch_forward_chat"] is on
+        calls = interaction.client.dman.request.await_args_list
+        assert [call.args for call in calls] == [
+            ("TwitchDaemon", "sync_forwarding"),
+            ("TwitchDaemon", "sync_forwarding"),
+        ]
+        assert [call.kwargs for call in calls] == [
+            {"timeout": 30, "on": False},
+            {"timeout": 30, "on": True},
+        ]
+        assert await twitch_app.twitch.interaction_check(interaction)
+        interaction.user.id = 99
+        with pytest.raises(app_commands.CheckFailure, match="Only the bot owner"):
+            await twitch_app.twitch.interaction_check(interaction)
+        assert not twitch_app.twitch.allowed_contexts.guild
+        assert twitch_app.twitch.allowed_contexts.dm_channel
+
+    asyncio.run(run())
+
+
+def test_twitch_chat_toggle_requires_a_channel_and_available_daemon(tmp_path):
+    async def run():
+        interaction, _ = make_interaction(tmp_path)
+        interaction.client.config = Namespace({})
+        interaction.client.env = {}
+        interaction.client.dman = SimpleNamespace(request=AsyncMock())
+        with pytest.raises(app_commands.CheckFailure, match="TWITCH_CHANNEL"):
+            await twitch_app.notifychat.callback(interaction, True)
+        assert "twitch_forward_chat" not in interaction.client.config
+        interaction.client.dman.request.assert_not_awaited()
+        await twitch_app.notifychat.callback(interaction, False)
+        interaction.client.dman.request.assert_awaited_once_with(
+            "TwitchDaemon", "sync_forwarding", timeout=30, on=False
+        )
+        interaction.client.env = {"TWITCH_CHANNEL": "streamer"}
+        interaction.client.dman.request.side_effect = DaemonUnavailable(
+            "Daemon TwitchDaemon is unavailable."
+        )
+        with pytest.raises(DaemonUnavailable, match="TwitchDaemon"):
+            await twitch_app.notifychat.callback(interaction, True)
+
+    asyncio.run(run())
 
 
 def test_simulated_command_allow_disallow_and_persistence(tmp_path):
@@ -165,12 +227,17 @@ def test_simulated_config_get_and_set_commands():
         )
 
         await config_app.cget.callback(interaction, "silent")
-        interaction.response.send_message.assert_awaited_once_with(False)
+        assert interaction.response.send_message.await_args.args[0].startswith("false")
+        assert interaction.response.send_message.await_args.kwargs["ephemeral"]
 
         interaction.response.send_message.reset_mock()
         await config_app.cset.callback(interaction, "silent", "true")
-        assert config.silent == "true"
-        interaction.response.send_message.assert_awaited_once_with("Config updated.")
+        assert config.silent is True
+        assert (
+            "Desired configuration updated"
+            in interaction.response.send_message.await_args.args[0]
+        )
+        assert interaction.response.send_message.await_args.kwargs["ephemeral"]
 
         interaction.response.send_message.reset_mock()
         await config_app.cset.callback(interaction, "unknown", "value")
@@ -254,21 +321,28 @@ def test_simulated_switch_connect_and_disconnect_only_call_daemon():
         )
         interaction = SimpleNamespace(
             client=SimpleNamespace(
-                dman=SimpleNamespace(running_daemons={"NXBTDaemon": daemon})
+                dman=SimpleNamespace(
+                    running_daemons={"NXBTDaemon": daemon},
+                    request=AsyncMock(return_value=True),
+                )
             ),
             response=SimpleNamespace(defer=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()),
         )
 
         await nxbt_app.connect.callback(interaction)
-        daemon.connect.assert_awaited_once()
+        interaction.client.dman.request.assert_awaited_once_with(
+            "NXBTDaemon", "connect", backend=None, timeout=40
+        )
         assert "Connected" in interaction.followup.send.await_args.args[0]
 
         interaction.response.defer.reset_mock()
         interaction.followup.send.reset_mock()
         daemon.connected = True
         await nxbt_app.disconnect.callback(interaction)
-        daemon.disconnect.assert_awaited_once()
+        interaction.client.dman.request.assert_awaited_with(
+            "NXBTDaemon", "disconnect", backend=None, timeout=70
+        )
         assert "Disconnected" in interaction.followup.send.await_args.args[0]
 
     asyncio.run(run())
@@ -288,7 +362,9 @@ def test_simulated_switch_and_queue_macro_only_queue_mocked_daemon():
             )
             interaction = SimpleNamespace(
                 client=SimpleNamespace(
-                    dman=SimpleNamespace(running_daemons={"NXBTDaemon": daemon})
+                    dman=SimpleNamespace(
+                        running_daemons={"NXBTDaemon": daemon}, request=AsyncMock()
+                    )
                 ),
                 response=SimpleNamespace(defer=AsyncMock()),
                 followup=SimpleNamespace(send=AsyncMock()),
@@ -298,16 +374,52 @@ def test_simulated_switch_and_queue_macro_only_queue_mocked_daemon():
                 interaction,
                 app_commands.Choice(name="A", value="A"),
             )
-            daemon.queue.assert_called_once()
-            daemon.unpause.assert_called_once()
+            request = interaction.client.dman.request
+            assert request.await_args_list[0].args == ("NXBTDaemon", "queue")
+            assert request.await_args_list[1].args == ("NXBTDaemon", "unpause")
 
-            daemon.queue.reset_mock()
+            request.reset_mock()
             interaction.followup.send.reset_mock()
             await nxbt_app.queue_macro.callback(interaction, "zoom")
-            daemon.queue.assert_called_once_with("A")
+            request.assert_awaited_once_with("NXBTDaemon", "queue", macro="A")
             assert "Queued" in interaction.followup.send.await_args.args[0]
         finally:
             Macro._macro_tree = old_tree
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "name,arguments,operation,fields",
+    [
+        ("pause", (), "pause", {}),
+        ("unpause", (), "unpause", {}),
+        ("loop", (True,), "set_loop", {"loop": True}),
+        ("stop", (), "stop", {"timeout": 15}),
+    ],
+)
+def test_controller_commands_defer_before_ipc(name, arguments, operation, fields):
+    async def run():
+        events = []
+
+        async def defer(**kwargs):
+            assert kwargs == {"thinking": False, "ephemeral": True}
+            events.append("defer")
+
+        async def request(peer, op, **kwargs):
+            assert (peer, op, kwargs) == ("NXBTDaemon", operation, fields)
+            events.append("ipc")
+
+        async def send(*args, **kwargs):
+            events.append("followup")
+
+        interaction = SimpleNamespace(
+            client=SimpleNamespace(dman=SimpleNamespace(request=request)),
+            response=SimpleNamespace(defer=defer),
+            followup=SimpleNamespace(send=send),
+        )
+        await getattr(nxbt_app, name).callback(interaction, *arguments)
+        assert events == ["defer", "ipc", "followup"]
 
     asyncio.run(run())
 
@@ -316,30 +428,26 @@ def test_simulated_shutdown_says_goodbye_then_ends_the_stream(monkeypatch):
     async def run():
         events = []
 
-        class Chat:
-            async def announce(self, key):
-                events.append(("chat", key))
-                return True
-
-        class OBS:
-            async def end_stream(self):
-                events.append(("end", None))
-                return True
+        async def request(peer, operation, *, timeout, **kwargs):
+            events.append((peer, operation, timeout, kwargs))
+            return True
 
         async def sleep(seconds):
             events.append(("delay", seconds))
 
-        cogs = {"LLMChatCog": Chat(), "OBSCog": OBS()}
+        client = SimpleNamespace(
+            dman=SimpleNamespace(request=AsyncMock(side_effect=request))
+        )
         monkeypatch.setattr(control.asyncio, "sleep", sleep)
 
-        await control.end_stream(SimpleNamespace(get_cog=cogs.get))
-        await control.announce_reboot(SimpleNamespace(get_cog=cogs.get))
+        await control.end_stream(client)
+        await control.announce_reboot(client)
 
         assert events == [
-            ("chat", "twitch_goodbye_message"),
+            ("TwitchDaemon", "announce", 5, {"key": "twitch_goodbye_message"}),
             ("delay", control.GOODBYE_SECONDS),
-            ("end", None),
-            ("chat", "twitch_reboot_message"),
+            ("OBSDaemon", "end_stream", 30, {}),
+            ("TwitchDaemon", "announce", 5, {"key": "twitch_reboot_message"}),
         ]
 
     asyncio.run(run())

@@ -106,12 +106,19 @@ def test_nxbt_worker_preserves_connection_queue_and_cleanup(monkeypatch, tmp_pat
     async def connect(nx):
         """Report a connected controller and allow playback."""
         calls.append("connect")
-        daemon.ns.pause = False
+        daemon._control.pause = False
         return True, 0
 
     monkeypatch.setattr(worker.Daemon, "__init__", initialize)
     monkeypatch.setattr(worker.NXBTDaemon, "start", lambda self, **k: None)
-    monkeypatch.setattr(worker.multiprocessing, "Queue", Queue)
+
+    class PlaybackQueue(Queue):
+        def __init__(self):
+            super().__init__()
+            self.put((-1, "B"))
+            self.put((0, "(0,0) A"))
+
+    monkeypatch.setattr(worker, "Queue", PlaybackQueue)
     monkeypatch.setattr(worker.nxbt, "Nxbt", Controller)
     monkeypatch.setattr(worker.os, "setpriority", lambda *a: None)
     monkeypatch.setattr(worker, "nxbt_connect", connect)
@@ -127,10 +134,10 @@ def test_nxbt_worker_preserves_connection_queue_and_cleanup(monkeypatch, tmp_pat
     try:
         daemon = worker.NXBTDaemon(dman)
         daemon.ns.connect = True
-        # An input queued before clear must be discarded before the current epoch runs.
-        daemon.tqueue.put((-1, "B"))
-        daemon.queue("(0,0) A")
-        daemon.loop(daemon.ns, daemon.uns, daemon.tqueue, Macro._macro_tree, dman.drive)
+        daemon.context = SimpleNamespace()
+        daemon._encounter_active = False
+        daemon._encounter_reset = True
+        daemon.loop(daemon.ns, daemon.uns, dman.drive)
         assert calls == ["connect", "input", "cleanup"]
         assert daemon.ns.done
         disconnect.assert_awaited_once()
@@ -152,19 +159,21 @@ def test_home_tap_closes_quick_settings_and_retries(monkeypatch):
     menu_opens = [True, False]
     menu = {"open": False}
 
-    class FakeUns:
-        quick_settings_watch = False
+    from types import SimpleNamespace
 
-        @property
-        def quick_settings_open(self):
-            # CVDaemon only reports while watching
-            return self.quick_settings_watch and menu["open"]
+    uns = SimpleNamespace()
 
-        @quick_settings_open.setter
-        def quick_settings_open(self, value):
-            pass
+    class FakePeer:
+        async def request(self, name, operation, **kwargs):
+            assert name == "CVDaemon"
+            if operation == "quick_settings_watch":
+                return {"open": menu["open"], "session": "generation", "frame": 7}
+            assert operation == "quick_settings_recovered"
+            assert kwargs["session"] == "generation" and kwargs["frame"] == 7
+            recoveries.append(True)
+            return {"accepted": True}
 
-    uns = FakeUns()
+    recoveries = []
 
     class FakeNx:
         def press_buttons(self, controller, buttons, down, up, block):
@@ -174,11 +183,10 @@ def test_home_tap_closes_quick_settings_and_retries(monkeypatch):
             elif buttons[0] == nxbt.Buttons.B:
                 menu["open"] = False
 
-    asyncio.run(nxbt_utils.tap_home.play(FakeNx(), 0, uns=uns))
+    asyncio.run(nxbt_utils.tap_home.play(FakeNx(), 0, uns=uns, peer=FakePeer()))
 
     assert presses == [nxbt.Buttons.HOME, nxbt.Buttons.B, nxbt.Buttons.HOME]
-    assert uns.quick_settings_recovered == 1
-    assert not uns.quick_settings_watch
+    assert recoveries == [True]
 
 
 def test_home_tap_without_menu_presses_once(monkeypatch):

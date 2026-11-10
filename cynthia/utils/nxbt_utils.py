@@ -8,6 +8,7 @@ import time
 
 import nxbt
 
+from cynthia.utils.ipc import IPCError
 from cynthia.utils.strings import shift, unshift
 
 logger = logging.getLogger(__name__)
@@ -55,7 +56,7 @@ QUICK_SETTINGS_WINDOW = 1.0
 QUICK_SETTINGS_POLL = 0.1
 QUICK_SETTINGS_RETRIES = 3
 HOME_TAP_MAX_DOWN = 0.5
-CYPI_CONNECT_CV_TIMEOUT = 10
+CYNX_CONNECT_CV_TIMEOUT = 10
 
 
 class Input:
@@ -80,7 +81,7 @@ class Input:
         self.up_duration = up_duration
         self.block = block
 
-    async def play(self, nx, controller, uns=None):
+    async def play(self, nx, controller, uns=None, peer=None):
         """Press the configured buttons on a controller."""
         if hasattr(nx, "play_input"):
             self._publish_pressed(uns)
@@ -109,7 +110,7 @@ class Input:
             and nxbt.Buttons.HOME in self.input_list
             and self.down_duration < HOME_TAP_MAX_DOWN
         ):
-            await self._recover_from_quick_settings(nx, controller, uns)
+            await self._recover_from_quick_settings(nx, controller, uns, peer)
         return None
 
     def _publish_pressed(self, uns):
@@ -127,30 +128,25 @@ class Input:
 
         asyncio.get_running_loop().call_later(self.down_duration, release)
 
-    async def _quick_settings_open(self, uns):
+    async def _quick_settings_open(self, uns, peer):
         """Watch CVDaemon frames briefly and report whether quick settings is open."""
-        uns.quick_settings_open = False
-        uns.quick_settings_watch = True
-        try:
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + QUICK_SETTINGS_WINDOW
-            while loop.time() < deadline:
-                if uns.quick_settings_open:
-                    return True
-                await asyncio.sleep(QUICK_SETTINGS_POLL)
-            return bool(uns.quick_settings_open)
-        finally:
-            uns.quick_settings_watch = False
+        if peer is None:
+            return {"open": False}
+        result = await peer.request(
+            "CVDaemon",
+            "quick_settings_watch",
+            wait=QUICK_SETTINGS_WINDOW,
+            timeout=QUICK_SETTINGS_WINDOW + 2,
+        )
+        return result
 
-    async def _recover_from_quick_settings(self, nx, controller, uns):
+    async def _recover_from_quick_settings(self, nx, controller, uns, peer):
         """Close the quick settings menu with B and repeat the HOME tap."""
         for _ in range(QUICK_SETTINGS_RETRIES):
-            if not await self._quick_settings_open(uns):
+            watch = await self._quick_settings_open(uns, peer)
+            if not watch["open"]:
                 return
             logger.warning("Quick settings menu opened, closing it and retrying HOME.")
-            uns.quick_settings_recovered = (
-                getattr(uns, "quick_settings_recovered", 0) or 0
-            ) + 1
             for buttons in ([nxbt.Buttons.B], self.input_list):
                 await asyncio.to_thread(
                     nx.press_buttons,
@@ -160,7 +156,17 @@ class Input:
                     up=0.5,
                     block=True,
                 )
-        if await self._quick_settings_open(uns):
+            try:
+                await peer.request(
+                    "CVDaemon",
+                    "quick_settings_recovered",
+                    session=watch["session"],
+                    frame=watch["frame"],
+                    timeout=2,
+                )
+            except (IPCError, TimeoutError, OSError):
+                logger.warning("Could not report quick settings recovery.")
+        if (await self._quick_settings_open(uns, peer))["open"]:
             # Never let a later A press land on Sleep Mode
             logger.error("Quick settings menu still open after retries.")
             await asyncio.to_thread(
@@ -355,14 +361,14 @@ class Macro:
         """Remove every input from the macro."""
         self.input_list = list()
 
-    async def play(self, nx, controller, *, uns=None):
+    async def play(self, nx, controller, *, uns=None, peer=None):
         """Play each input when the controller is connected."""
         if nx is None or controller is None:
             return
         if nx.state[controller]["state"] != "connected":
             return
         for _input in self.input_list:
-            await _input.play(nx, controller, uns=uns)
+            await _input.play(nx, controller, uns=uns, peer=peer)
 
     def walk(self):
         """Yield macro inputs in playback order."""
@@ -386,10 +392,14 @@ class Ternary:
         self.true_macro = true_macro.replace("-", "_")
         self.false_macro = false_macro.replace("-", "_")
 
-    async def play(self, nx, controller, uns=None):
+    async def play(self, nx, controller, uns=None, peer=None):
         """Play the true or false macro based on the SSIM match."""
-        branch = self.true_macro if await self._evaluate(uns=uns) else self.false_macro
-        if uns is not None and branch in (getattr(uns, "failsafe_macros", None) or ()):
+        branch = (
+            self.true_macro
+            if await self._evaluate(uns=uns, peer=peer)
+            else self.false_macro
+        )
+        if uns is not None and branch in (getattr(peer, "failsafe_macros", None) or ()):
             uns.failsafe_count = getattr(uns, "failsafe_count", 0) + 1
             uns.failsafe_at = time.time()
             uns.failsafe_macro = branch
@@ -408,7 +418,7 @@ class Ternary:
         frame_time = getattr(uns, "cv_frame_time", None)
         return frame_time is not None and time.time() - frame_time > Ternary.CV_MAX_AGE
 
-    async def _evaluate(self, uns=None):
+    async def _evaluate(self, uns=None, peer=None):
         """Return whether ssim match succeeds on CVDaemon within one second.
 
         Never answers from stale CV data: waits for the daemon to recover and
@@ -423,11 +433,22 @@ class Ternary:
                     raise TimeoutError("CV data stale; ternary not evaluated.")
                 logger.warning("CV data is stale; waiting to evaluate ternary.")
                 await asyncio.sleep(1)
-            uns.match_scene_id = self.scene_id
-            uns.scene_matched = False
-            await asyncio.sleep(1)
-            uns.match_scene_id = None
-            if uns.scene_matched:
+            if peer is None:
+                return False
+            try:
+                result = await peer.request(
+                    "CVDaemon",
+                    "scene_request",
+                    scene_id=self.scene_id,
+                    wait=2,
+                    timeout=4,
+                )
+            except (IPCError, TimeoutError):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("CV unavailable; ternary not evaluated.")
+                await asyncio.sleep(1)
+                continue
+            if result["matched"]:
                 return True
             if not self._cv_stale(uns):
                 return False
@@ -449,6 +470,24 @@ def save_macros(drive):
         with drive.open(JSON_PATH, "w") as f:
             dump = {key: str(val) for key, val in Macro._macro_tree.items()}
             json.dump(dump, f)
+
+
+async def submit_macro(dman, text, *, force=False):
+    """Commit parsed definitions locally only after the child persists them."""
+    tree = Macro._macro_tree
+    staged = dict(tree)
+    Macro._macro_tree = staged
+    try:
+        macro = Macro(text, force=force)
+    finally:
+        Macro._macro_tree = tree
+    if macro.name and staged.get(macro.name.lower()) != tree.get(macro.name.lower()):
+        definition = staged[macro.name.lower()]
+        await dman.request(
+            "NXBTDaemon", "define_macro", name=macro.name, macro=definition
+        )
+        tree[macro.name.lower()] = definition
+    return macro
 
 
 async def nxbt_connect(nx, timeout=30):
@@ -476,29 +515,32 @@ def shows_change_grip_order(uns):
     if not frame_time or not 0 <= time.time() - frame_time <= 2:
         return False
     scores = dict(getattr(uns, "ssim_scores", None) or [])
-    return scores.get("change_grip_order", 0) > 0.98
+    return (
+        max(scores.get("change_grip_order", 0), scores.get("afk_change_grip_order", 0))
+        > 0.98
+    )
 
 
-async def cypi_connect_setup(nx, controller, uns):
+async def cynx_connect_setup(nx, controller, uns):
     """Leave Change Grip/Order only when fresh CV data identifies that screen."""
     await asyncio.sleep(2)
-    deadline = time.monotonic() + CYPI_CONNECT_CV_TIMEOUT
+    deadline = time.monotonic() + CYNX_CONNECT_CV_TIMEOUT
     while True:
         scores = dict(getattr(uns, "ssim_scores", None) or [])
         frame_time = getattr(uns, "cv_frame_time", 0)
         if scores and frame_time and 0 <= time.time() - frame_time <= 2:
             if shows_change_grip_order(uns):
                 logger.info(
-                    "CYNX Change Grip/Order detected; running connection setup."
+                    "CyNX Change Grip/Order detected; running connection setup."
                 )
                 await Macro("A\nwait\nA\nwait\nB\nwait\nh").play(
                     nx, controller, uns=uns
                 )
                 return True
-            logger.info("CYNX setup skipped: CV is not on Change Grip/Order.")
+            logger.info("CyNX setup skipped: CV is not on Change Grip/Order.")
             return False
         if time.monotonic() >= deadline:
-            logger.warning("CV unavailable; skipping CYNX connection inputs.")
+            logger.warning("CV unavailable; skipping CyNX connection inputs.")
             return False
         await asyncio.sleep(0.1)
 

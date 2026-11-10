@@ -1,6 +1,9 @@
 """Load and expose the bot's runtime configuration and metadata."""
 
+import threading
+
 from cynthia.utils import Namespace
+from cynthia.utils.config import Config
 
 from .app_info import get_app_info
 from .config import ConfigLoader
@@ -13,10 +16,11 @@ class Context:
 
     def __init__(self, args):
         """Load runtime state using paths and options from parsed arguments."""
+        self._save_lock = threading.Lock()
         self.configloader = ConfigLoader(args.config)
         self.permsloader = PermsLoader(args.perms)
         self.env = Namespace(EnvLoader(".env")())
-        self.config = Namespace(self.configloader())
+        self.config = Config(self.configloader())
         # DRIVE_PATH from the environment wins over `drive_path` in config.yaml
         self.drive_path = self.env.get("DRIVE_PATH", None) or self.config.get(
             "drive_path", None
@@ -28,5 +32,6 @@ class Context:
 
     def update_config(self, updated_config, updated_perms):
         """Persist the bot's updated configuration and permissions."""
-        self.configloader.save(updated_config)
-        self.permsloader.save(updated_perms)
+        with self._save_lock:
+            self.configloader.save(updated_config)
+            self.permsloader.save(updated_perms)

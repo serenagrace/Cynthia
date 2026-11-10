@@ -8,8 +8,11 @@ import discord
 import pytest
 
 from cynthia.bot.applications.status import clear_status, set_status
+from cynthia.bot.bot import Bot
 from cynthia.bot.cogs.status import StatusCog, game_image_asset
+from cynthia.daemons.dman import DMan
 from cynthia.utils.drive import Drive
+from cynthia.utils.embeds import error_embed
 from cynthia.utils.encounters import encounter_log_name
 from cynthia.utils.namespace import Namespace
 
@@ -53,70 +56,97 @@ def make_status_cog(
     return StatusCog(bot), log_name
 
 
-def test_cypi_errors_are_forwarded_to_owner_once(tmp_path):
-    from queue import Queue
+def _controller_notice_bot():
+    embed = error_embed("USB host disconnected.", title="CyNX Controller Error")
+    embed.set_footer(text="Use /cynx status to check the controller.")
+    event = {
+        "kind": "owner_notice",
+        "source": "CyNXDaemon",
+        "text": embed.to_dict(),
+        "alert": True,
+    }
 
-    cog, _ = make_status_cog(tmp_path, hunt=None)
-    cog.bot.dman.cypi_alerts = Queue()
-    cog.bot.dman.cypi_alerts.put({"message": "USB host disconnected."})
+    async def events():
+        yield event
 
-    async def run():
-        await cog.get_status()
-        await cog.get_status()
+    return (
+        SimpleNamespace(
+            wait_until_ready=AsyncMock(),
+            dman=SimpleNamespace(events=events),
+            messenger=SimpleNamespace(msg_owner=AsyncMock()),
+        ),
+        event,
+    )
 
-    asyncio.run(run())
-    cog.bot.messenger.msg_owner.assert_awaited_once()
-    call = cog.bot.messenger.msg_owner.await_args
+
+def test_cynx_errors_are_forwarded_to_owner_once():
+    bot, _ = _controller_notice_bot()
+    asyncio.run(Bot.deliver_daemon_events(bot))
+    bot.messenger.msg_owner.assert_awaited_once()
+    call = bot.messenger.msg_owner.await_args
     embed = call.args[0]
     assert isinstance(embed, discord.Embed)
-    assert embed.title == "CYNX Controller Error"
+    assert embed.title == "CyNX Controller Error"
     assert embed.description == "USB host disconnected."
     assert "/cynx status" in embed.footer.text
     assert call.kwargs == {"alert": True}
 
 
-def test_cypi_error_waits_for_discord_connection(tmp_path):
-    from queue import Queue
+def test_cynx_error_waits_for_discord_connection():
+    async def run():
+        bot, _ = _controller_notice_bot()
+        ready = asyncio.Event()
+        bot.wait_until_ready = ready.wait
+        task = asyncio.create_task(Bot.deliver_daemon_events(bot))
+        await asyncio.sleep(0)
+        bot.messenger.msg_owner.assert_not_awaited()
+        ready.set()
+        await asyncio.wait_for(task, 1)
+        bot.messenger.msg_owner.assert_awaited_once()
 
-    cog, _ = make_status_cog(tmp_path, hunt=None)
-    cog.bot.dman.cypi_alerts = Queue()
-    cog.bot.dman.cypi_alerts.put({"message": "USB host disconnected."})
-    cog.bot.is_ready = lambda: False
-    asyncio.run(cog.get_status())
-    cog.bot.messenger.msg_owner.assert_not_awaited()
-    assert cog.bot.dman.cypi_alerts.qsize() == 1
-    cog.bot.is_ready = lambda: True
-    asyncio.run(cog.get_status())
-    cog.bot.messenger.msg_owner.assert_awaited_once()
+    asyncio.run(run())
 
 
-def test_cypi_errors_do_not_require_computer_vision(tmp_path):
-    from queue import Queue
-
-    cog, _ = make_status_cog(tmp_path, hunt=None)
-    cog.bot.dman.running_daemons = {}
-    cog.bot.dman.cypi_alerts = Queue()
-    cog.bot.dman.cypi_alerts.put({"message": "Controller failed."})
-    asyncio.run(cog.get_status())
-    cog.bot.messenger.msg_owner.assert_awaited_once()
-    embed = cog.bot.messenger.msg_owner.await_args.args[0]
+def test_cynx_errors_do_not_require_computer_vision():
+    bot, event = _controller_notice_bot()
+    bot.dman.running_daemons = {}
+    event["text"]["description"] = "Controller failed."
+    asyncio.run(Bot.deliver_daemon_events(bot))
+    bot.messenger.msg_owner.assert_awaited_once()
+    embed = bot.messenger.msg_owner.await_args.args[0]
     assert isinstance(embed, discord.Embed)
     assert embed.description == "Controller failed."
 
 
-def test_cypi_error_embed_is_requeued_when_discord_delivery_fails(tmp_path):
-    from queue import Queue
+def test_cynx_error_embed_is_requeued_when_discord_delivery_fails():
+    async def run():
+        bot, event = _controller_notice_bot()
+        dman = DMan.__new__(DMan)
+        dman._events = asyncio.Queue(maxsize=100)
+        dman._events.put_nowait(event)
+        bot.dman = dman
+        delivered = asyncio.Event()
+        attempts = 0
 
-    cog, _ = make_status_cog(tmp_path, hunt=None)
-    cog.bot.dman.cypi_alerts = Queue()
-    cog.bot.dman.cypi_alerts.put({"message": "Controller failed."})
-    cog.bot.messenger.msg_owner.side_effect = discord.ClientException("Disconnected")
-    asyncio.run(cog.report_controller_events())
-    assert cog.bot.dman.cypi_alerts.qsize() == 1
-    cog.bot.messenger.msg_owner.side_effect = None
-    asyncio.run(cog.report_controller_events())
-    assert cog.bot.dman.cypi_alerts.empty()
-    assert isinstance(cog.bot.messenger.msg_owner.await_args.args[0], discord.Embed)
+        async def send(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise discord.ClientException("Disconnected")
+            delivered.set()
+
+        bot.messenger.msg_owner.side_effect = send
+        task = asyncio.create_task(Bot.deliver_daemon_events(bot))
+        try:
+            await asyncio.wait_for(delivered.wait(), 2)
+            assert attempts == 2
+            assert dman._events.empty()
+            assert isinstance(bot.messenger.msg_owner.await_args.args[0], discord.Embed)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
 
 
 def test_controller_status_is_safe_with_the_disabled_test_daemon_manager(tmp_path):

@@ -69,12 +69,18 @@ def test_setup_loads_commands_then_starts_the_daemon_monitor():
             calls.append("monitor")
             monitor.set()
 
-        bot.dman = SimpleNamespace(monitor_daemons=monitor_daemons)
+        bot.dman = SimpleNamespace(
+            monitor_daemons=monitor_daemons,
+            start_services=AsyncMock(side_effect=lambda: calls.append("services")),
+        )
+        bot.deliver_daemon_events = AsyncMock()
+        bot.owner_conversations = AsyncMock()
+        bot.publish_bot_state = AsyncMock()
 
         await Bot.setup_hook(bot)
         await asyncio.wait_for(monitor.wait(), 1)
 
-        assert calls == ["cogs", "tree", "monitor"]
+        assert calls == ["cogs", "tree", "services", "monitor"]
         await bot.dman.notify("frozen", alert=True)
         bot.messenger.msg_owner.assert_awaited_once_with("frozen", alert=True)
 
@@ -104,6 +110,31 @@ def test_shutdown_unloads_shared_state_readers_before_destroying_the_manager():
         await bot.add_cog(Reader())
         await bot.close()
         assert events == ["unload", "manager"]
+        assert bot.is_closed()
+
+    asyncio.run(run())
+
+
+def test_shutdown_keeps_cleanup_running_after_notice_and_task_failures(monkeypatch):
+    async def run():
+        bot = Bot.__new__(Bot)
+        commands.Bot.__init__(bot, command_prefix="!", intents=discord.Intents.none())
+        bot._dman_monitor_task = None
+        bot.messenger = SimpleNamespace(msg_owner=AsyncMock(side_effect=RuntimeError()))
+        events = []
+
+        async def failed(_):
+            raise RuntimeError("failed")
+
+        async def dman(_):
+            await asyncio.sleep(0.06)
+            events.append("dman")
+
+        bot.onexit = {"other": failed, "dman": dman}
+        monkeypatch.setattr("cynthia.bot.bot.EXIT_TASK_SECONDS", 0.02)
+        monkeypatch.setattr("cynthia.bot.bot.EXIT_CLEANUP_SECONDS", 0.5)
+        await bot.close()
+        assert events == ["dman"]
         assert bot.is_closed()
 
     asyncio.run(run())

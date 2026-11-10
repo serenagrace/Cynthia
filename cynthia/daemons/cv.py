@@ -4,8 +4,11 @@ import asyncio
 import logging
 import os
 import re
+import threading
 import time
 import unicodedata
+import uuid
+from collections import deque
 from datetime import datetime
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -22,6 +25,7 @@ from rapidfuzz import fuzz, process
 from skimage.metrics import structural_similarity as ssim
 
 from cynthia.utils.encounters import encounter_log_name
+from cynthia.utils.ipc import DaemonUnavailable
 from cynthia.utils.streamcfg import CV_FPS
 
 from .daemon import Daemon
@@ -33,6 +37,11 @@ SCENE_SCALE = 0.5  # scenes are compared on a half-size frame
 THUMB_SIZE = (32, 18)  # thumbnail used to rule out hopeless matches
 SSIM_WINDOW = 7  # skimage's default window, kept so scores stay comparable
 PREVIEW_INTERVAL = 1.0  # seconds between PNG/embed refreshes for the bot
+MAX_PREVIEW_BYTES = 2_900_000
+MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
+MAX_PREVIEW_ARTIFACTS = 8
+PREVIEW_ARTIFACT_TTL = 600
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 # CV yields CPU to NXBT, which needs the highest priority for Bluetooth
 CV_NICE = 10
 CV_THREADS = 2
@@ -258,6 +267,9 @@ def _score_scenes(frame, uns_time, *, check_quick_settings=False):
     scores["change_grip_order"] = CV.change_grip_order_scene.ssim_match(
         small, SCENE_SCALE, frame, uns_time
     )
+    scores["afk_change_grip_order"] = CV.afk_change_grip_order_scene.ssim_match(
+        small, SCENE_SCALE, frame, uns_time
+    )
     scores["elgato_no_signal"] = CV.elgato_no_signal_scene.ssim_match(
         small, SCENE_SCALE, frame, uns_time
     )
@@ -392,12 +404,41 @@ class CVDaemon(Daemon):
     """Analyze captured frames and publish game and encounter state."""
 
     PERSISTED_STATE = ("encounter_log", "self_encounter", "game", "home", "playing")
+    IPC_SERVICE = True
+    WORKER_IPC = True
+    CONFIG_SECTION = "cv"
+    OPTIONAL_PEERS = ("NXBTDaemon",)
 
     def __init__(self, dman):
         """Create shared state and start the computer-vision worker."""
+        self._cv_lock = threading.Lock()
+        self._cv_state = {
+            "session": uuid.uuid4().hex,
+            "frame": 0,
+            "scores": {},
+            "quick": None,
+            "watchers": 0,
+            "preview": None,
+            "at": 0.0,
+            "issued": {},
+        }
+        self._events = deque(maxlen=128)
+        self._notices = deque(maxlen=128)
+        self._artifact_lock = threading.Lock()
+        self._artifacts = {}
 
         def loop(ns, uns, ring, drive):
             """Read shared frames and process them until shutdown."""
+            with self._cv_lock:
+                self._cv_state.update(
+                    session=uuid.uuid4().hex,
+                    frame=0,
+                    scores={},
+                    quick=None,
+                    preview=None,
+                    at=0.0,
+                    issued={},
+                )
             os.nice(CV_NICE)
             cv2.setNumThreads(CV_THREADS)
             get_ocr()  # load the models now rather than during a hunt
@@ -422,17 +463,95 @@ class CVDaemon(Daemon):
 
                 timer = -1
                 timing_encounter = False
-                last_seq = 0
+                # Never reuse the previous generation's last captured frame.
+                last_seq = ring.seq
                 last_preview = 0.0
                 last_cv_ns = 0
                 home_title = HomeGameTitle()
+                events = self._events
+                notices = self._notices
+
+                async def deliver_events():
+                    while ns.run:
+                        if not events:
+                            await asyncio.sleep(0.1)
+                            continue
+                        event = events[0]
+                        if time.monotonic() - event["created"] > 30:
+                            logger.warning(
+                                "Encounter event delivery expired: %s", event["id"]
+                            )
+                            events.popleft()
+                            continue
+                        try:
+                            await self.context.request(
+                                "NXBTDaemon",
+                                "encounter",
+                                timeout=1,
+                                event_id=event["id"],
+                                active=event["active"],
+                            )
+                            if event["active"]:
+                                if len(notices) == notices.maxlen:
+                                    logger.error(
+                                        "Shiny notice queue is full; notice lost."
+                                    )
+                                else:
+                                    notices.append(event)
+                            events.popleft()
+                        except Exception:
+                            await asyncio.sleep(0.5)
+
+                async def deliver_notices():
+                    while ns.run:
+                        if not notices:
+                            await asyncio.sleep(0.1)
+                            continue
+                        event = notices[0]
+                        if time.monotonic() - event["created"] > 30:
+                            logger.warning(
+                                "Shiny notice delivery expired: %s", event["id"]
+                            )
+                            notices.popleft()
+                            continue
+                        try:
+                            if "notice" not in event:
+                                preview = await self.preview()
+                                event["notice"] = {
+                                    "kind": "cv.shiny",
+                                    "event_id": event["id"],
+                                    "text": "Possible shiny found!",
+                                    **preview,
+                                }
+                            await self.context.request(
+                                "Bot",
+                                "notify",
+                                timeout=2,
+                                source="CVDaemon",
+                                text=event["notice"],
+                                alert=True,
+                            )
+                            notices.popleft()
+                        except Exception:
+                            await asyncio.sleep(0.5)
+
+                delivery = asyncio.create_task(deliver_events())
+                notice_delivery = asyncio.create_task(deliver_notices())
 
                 def finish_encounter(uns_time):
                     """Complete a pending encounter and publish its shiny-stop signal."""
                     nonlocal timing_encounter
-                    self.uns.nxbt_daemon_stop = encounter_timer(
-                        uns_time, timer, ns.game
-                    )
+                    active = encounter_timer(uns_time, timer, ns.game)
+                    if len(events) == events.maxlen:
+                        logger.error("Encounter event queue is full; event lost.")
+                    else:
+                        events.append(
+                            {
+                                "id": uuid.uuid4().hex,
+                                "active": active,
+                                "created": time.monotonic(),
+                            }
+                        )
                     timing_encounter = False
 
                 def update_scene(scene, frame, uns_time, embed):
@@ -452,7 +571,11 @@ class CVDaemon(Daemon):
                         ns.playing = False
                     else:
                         home_title.title, home_title.pending = "", None
-                    if scene in ("elgato_no_signal", "change_grip_order"):
+                    if scene in (
+                        "elgato_no_signal",
+                        "change_grip_order",
+                        "afk_change_grip_order",
+                    ):
                         ns.home = False
                         ns.playing = False
                     if scene in ("boot", "boot2"):
@@ -482,13 +605,20 @@ class CVDaemon(Daemon):
 
                 def analyze_frame(frame, uns_time):
                     """Score scenes, update shared state, and build the preview embed."""
+                    with self._cv_lock:
+                        watching = self._cv_state["watchers"] > 0
                     scores, quick_settings_open = _score_scenes(
                         frame,
                         uns_time,
-                        check_quick_settings=uns.quick_settings_watch,
+                        check_quick_settings=watching,
                     )
-                    if quick_settings_open is not None:
-                        uns.quick_settings_open = quick_settings_open
+                    with self._cv_lock:
+                        self._cv_state.update(
+                            frame=self._cv_state["frame"] + 1,
+                            scores=scores,
+                            quick=quick_settings_open,
+                            at=time.monotonic(),
+                        )
                     perf_time = time.perf_counter()
                     # Only compared while a HOME tap is being checked
                     filename = "frame.png"
@@ -502,10 +632,6 @@ class CVDaemon(Daemon):
                     if sorted_scores[0][1] > 0.9:
                         score_text[0] = f"**{score_text[0]}**"
                     embed.add_field(name="Scenes:", value="\n".join(score_text))
-                    # Read once: the macro process may clear it between proxy reads
-                    match_scene_id = uns.match_scene_id
-                    if scores.get(match_scene_id, 0) > 0.98:
-                        uns.scene_matched = True
                     if sorted_scores[0][1] > 0.9:
                         update_scene(sorted_scores[0][0], frame, uns_time, embed)
                     else:
@@ -522,7 +648,16 @@ class CVDaemon(Daemon):
                     if time.time() - last_preview >= PREVIEW_INTERVAL:
                         last_preview = time.time()
                         buffer = await asyncio.to_thread(UVC.frame_to_buffer, frame)
-                        ns.embed, ns.png = embed, buffer.getvalue()
+                        png = buffer.getvalue() if buffer is not None else b""
+                        if (
+                            png.startswith(PNG_SIGNATURE)
+                            and len(png) <= MAX_ARTIFACT_BYTES
+                        ):
+                            with self._cv_lock:
+                                self._cv_state["preview"] = {
+                                    "png": png,
+                                    "embed": embed.to_dict(),
+                                }
                     uns.cv_frame_time = time.time()
 
                 while ns.run:
@@ -554,22 +689,18 @@ class CVDaemon(Daemon):
                         await publish_preview(embed)
                     except Exception:
                         logger.exception("CV frame processing failed; skipping frame.")
+                delivery.cancel()
+                notice_delivery.cancel()
+                await asyncio.gather(delivery, notice_delivery, return_exceptions=True)
 
             asyncio.run(main_task())
 
         super().__init__(dman, dman.drive, ring=True)
         self.ns.heartbeat = time.time()
-        self.uns.cv_frame_time = time.time()
-        self.uns.nxbt_daemon_stop = False
-        self.uns.quick_settings_watch = False
-        self.uns.quick_settings_open = False
-        self.uns.match_scene_id = None
-        self.uns.scene_matched = False
+        self.uns.cv_frame_time = 0
         self.uns.ssim_scores = []
-        self.ns.png = None
         self.ns.home = False
         self.ns.game = None
-        self.ns.embed = None
         self.ns.playing = False
         self.ns.self_encounter = False
         self.ns.encounter_log = encounter_log_name(dman.context.args.hunt)
@@ -583,14 +714,225 @@ class CVDaemon(Daemon):
         if "encounter_log" in state:
             self.uns.encounter_log = state["encounter_log"]
 
-    def set_hunt(self, hunt):
+    def worker_arguments(self):
+        return (self.context.drive,)
+
+    async def initialize_control(self):
+        folder = Path(self._endpoints["CVDaemon"]).parent / "cv-previews"
+        if folder.is_symlink():
+            raise DaemonUnavailable("CV preview directory is invalid.")
+        if folder.is_dir():
+            for path in folder.iterdir():
+                if (
+                    not re.fullmatch(r"[0-9a-f]{32}\.png", path.name)
+                    or path.is_symlink()
+                ):
+                    continue
+                try:
+                    age = max(0, time.time() - path.stat().st_mtime)
+                    if age >= PREVIEW_ARTIFACT_TTL:
+                        path.unlink(missing_ok=True)
+                    elif path.is_file():
+                        self._artifacts[path.stem] = (
+                            path,
+                            time.monotonic() + PREVIEW_ARTIFACT_TTL - age,
+                        )
+                except FileNotFoundError:
+                    continue
+        self._artifact_pruner = asyncio.create_task(self._prune_preview_loop())
+
+    async def _prune_preview_loop(self):
+        while True:
+            await asyncio.sleep(min(30, PREVIEW_ARTIFACT_TTL))
+            with self._artifact_lock:
+                self._prune_previews()
+
+    @property
+    def operations(self):
+        return {
+            "set_hunt": self.set_hunt,
+            "set_self_encounter": self.set_self_encounter,
+            "preview": self.preview,
+            "release_preview": self.release_preview,
+            "scene_request": self.scene_request,
+            "quick_settings_watch": self.quick_settings_watch,
+            "quick_settings_recovered": self.quick_settings_recovered,
+            "status": self.status,
+        }
+
+    async def set_hunt(self, hunt):
         """Update the encounter log path for the active hunt."""
+        if hunt is not None and not isinstance(hunt, str):
+            raise ValueError("Hunt must be text or null.")
         self.ns.encounter_log = encounter_log_name(hunt)
         self.uns.encounter_log = self.ns.encounter_log
+        return {"encounter_log": self.ns.encounter_log}
 
-    def set_self_encounter(self, *, self_encounter=True):
+    async def set_self_encounter(self, *, self_encounter=True):
         """Set whether encounter detection uses the self-encounter flow."""
+        if not isinstance(self_encounter, bool):
+            raise ValueError("self_encounter must be a boolean.")
         self.ns.self_encounter = self_encounter
+        return {"self_encounter": self_encounter}
+
+    async def preview(self):
+        with self._cv_lock:
+            preview = self._cv_state["preview"]
+        if not preview or not isinstance(preview["png"], bytes):
+            raise DaemonUnavailable("No CV preview frame is available yet.")
+        if len(preview["png"]) <= MAX_PREVIEW_BYTES:
+            return preview
+        artifact = await asyncio.to_thread(self._store_preview, preview["png"])
+        return {"embed": preview["embed"], "artifact": artifact}
+
+    def _store_preview(self, png):
+        with self._artifact_lock:
+            self._prune_previews()
+            if len(self._artifacts) >= MAX_PREVIEW_ARTIFACTS:
+                raise DaemonUnavailable("Too many CV previews await release.")
+            folder = Path(self._endpoints["CVDaemon"]).parent / "cv-previews"
+            if folder.is_symlink():
+                raise DaemonUnavailable("CV preview directory is invalid.")
+            folder.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(folder, 0o700)
+            token = uuid.uuid4().hex
+            path = folder / f"{token}.png"
+            fd = os.open(
+                path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+            )
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(png)
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
+            self._artifacts[token] = (path, time.monotonic() + PREVIEW_ARTIFACT_TTL)
+            return {"id": token, "path": str(path)}
+
+    def _prune_previews(self):
+        now = time.monotonic()
+        for token, (path, expires) in list(self._artifacts.items()):
+            if now >= expires:
+                path.unlink(missing_ok=True)
+                del self._artifacts[token]
+
+    async def release_preview(self, artifact_id):
+        if not isinstance(artifact_id, str) or not re.fullmatch(
+            r"[0-9a-f]{32}", artifact_id
+        ):
+            raise ValueError("Invalid CV preview artifact ID.")
+        with self._artifact_lock:
+            self._prune_previews()
+            artifact = self._artifacts.pop(artifact_id, None)
+            if artifact is None:
+                return {"released": False}
+            artifact[0].unlink(missing_ok=True)
+            return {"released": True}
+
+    async def shutdown_control(self):
+        self._artifact_pruner.cancel()
+        await asyncio.gather(self._artifact_pruner, return_exceptions=True)
+        with self._artifact_lock:
+            for path, _ in self._artifacts.values():
+                path.unlink(missing_ok=True)
+            self._artifacts.clear()
+            folder = Path(self._endpoints["CVDaemon"]).parent / "cv-previews"
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
+
+    async def status(self):
+        with self._cv_lock:
+            return {key: self._cv_state[key] for key in ("session", "frame")}
+
+    async def _wait_frame(self, wait, scene_id=None, quick=False):
+        if (
+            isinstance(wait, bool)
+            or not isinstance(wait, (int, float))
+            or not 0 < wait <= 10
+        ):
+            raise ValueError("wait must be between 0 and 10 seconds.")
+        with self._cv_lock:
+            session = self._cv_state["session"]
+            first = self._cv_state["frame"]
+            if quick:
+                self._cv_state["watchers"] += 1
+        deadline = time.monotonic() + wait
+        seen = False
+        try:
+            while True:
+                with self._cv_lock:
+                    state = self._cv_state.copy()
+                if state["session"] != session:
+                    raise DaemonUnavailable("CV worker restarted during request.")
+                if (
+                    state["frame"] > first
+                    and time.monotonic() - state["at"] <= 2
+                    and (not quick or state["quick"] is not None)
+                ):
+                    seen = True
+                    matched = (
+                        bool(state["quick"])
+                        if quick
+                        else state["scores"].get(scene_id, 0) > 0.98
+                    )
+                    if matched:
+                        if quick:
+                            with self._cv_lock:
+                                if self._cv_state["session"] != session:
+                                    raise DaemonUnavailable(
+                                        "CV worker restarted during request."
+                                    )
+                                issued = self._cv_state["issued"]
+                                issued.setdefault(state["frame"], False)
+                                if len(issued) > 128:
+                                    del issued[next(iter(issued))]
+                        return {
+                            "open" if quick else "matched": matched,
+                            "session": session,
+                            "frame": state["frame"],
+                        }
+                if time.monotonic() >= deadline:
+                    if not seen or time.monotonic() - state["at"] > 2:
+                        raise DaemonUnavailable("No fresh CV frame is available.")
+                    return {
+                        "open" if quick else "matched": False,
+                        "session": session,
+                        "frame": state["frame"],
+                    }
+                await asyncio.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        finally:
+            if quick:
+                with self._cv_lock:
+                    self._cv_state["watchers"] -= 1
+
+    async def scene_request(self, scene_id, wait=2):
+        if not isinstance(scene_id, str) or not scene_id:
+            raise ValueError("scene_id must be nonempty text.")
+        return await self._wait_frame(wait, scene_id=scene_id)
+
+    async def quick_settings_watch(self, wait=2):
+        return await self._wait_frame(wait, quick=True)
+
+    async def quick_settings_recovered(self, session, frame):
+        if not isinstance(session, str) or type(frame) is not int or frame < 1:
+            raise ValueError("Invalid quick-settings recovery acknowledgement.")
+        with self._cv_lock:
+            issued = self._cv_state["issued"]
+            if (
+                session != self._cv_state["session"]
+                or frame not in issued
+                or issued[frame]
+            ):
+                return {"accepted": False}
+            issued[frame] = True
+        await self.context.notify(
+            "Quick settings menu opened by a stretched HOME press; "
+            "closed it and retried.",
+            alert=True,
+        )
+        return {"accepted": True}
 
 
 class CV:
@@ -630,6 +972,16 @@ class CV:
     )
     change_grip_order_scene = Scene(
         cv2.imread(str(SCENES_DIR / "switch_change_grip_order.png")),
+        x=480,
+        y=300,
+        w=1000,
+        h=80,
+        grayscale=True,
+        interval=0.5,
+    )
+    # The same prompt after the Switch dims the idle screen.
+    afk_change_grip_order_scene = Scene(
+        cv2.imread(str(SCENES_DIR / "switch_change_grip_order_afk.png")),
         x=480,
         y=300,
         w=1000,

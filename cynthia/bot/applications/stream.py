@@ -1,6 +1,5 @@
 """Owner commands for the web stream and OBS: frame rate, resolution, recording, show."""
 
-import asyncio
 import io
 from typing import Optional
 
@@ -9,8 +8,7 @@ from discord import app_commands
 
 from cynthia.utils.auth import OwnerGroup
 from cynthia.utils.embeds import LIVE, OFFLINE, image_embed
-from cynthia.utils.obs import OBSError
-from cynthia.utils.obslayout import LayoutError
+from cynthia.utils.ipc import DaemonUnavailable, IPCError
 from cynthia.utils.streamcfg import (
     CV_FPS,
     FPS_CHOICES,
@@ -32,12 +30,14 @@ obs = OwnerGroup(
 )
 
 
-def obs_cog(interaction):
-    """Return the OBS cog or explain that it isn't loaded."""
-    cog = interaction.client.get_cog("OBSCog")
-    if cog is None:
-        raise app_commands.CheckFailure("The OBS cog isn't loaded.")
-    return cog
+async def obs_request(interaction, operation, **arguments):
+    """Request OBS work from its child service."""
+    try:
+        return await interaction.client.dman.request(
+            "OBSDaemon", operation, **arguments
+        )
+    except DaemonUnavailable as error:
+        raise app_commands.CheckFailure("The OBS service isn't ready.") from error
 
 
 def capture_note(interaction):
@@ -47,9 +47,19 @@ def capture_note(interaction):
 
 
 def store(interaction, key, value):
-    """Apply a stream setting live and persist it in the config."""
-    setattr(interaction.client.dman.uns, key, value)
+    """Persist a stream setting in the config."""
     interaction.client.config.set(key, value)
+
+
+async def apply_stream_setting(interaction, daemon, key, value):
+    """Apply a setting in its owner process before persisting it."""
+    try:
+        await interaction.client.dman.request(daemon, "settings", **{key: value})
+    except IPCError as error:
+        raise app_commands.CheckFailure(
+            f"The stream service isn't ready: {error}"
+        ) from error
+    store(interaction, key, value)
 
 
 async def change(interaction, key, value, label, names):
@@ -71,8 +81,9 @@ async def change(interaction, key, value, label, names):
 async def web_framerate(interaction: discord.Interaction, fps: Optional[int] = None):
     """Show or set the web stream frame rate."""
     if await change(interaction, "web_fps", fps, "Web frame rate", fps_names()):
-        store(interaction, "web_fps", fps)
-        await interaction.response.send_message(
+        await interaction.response.defer(thinking=True)
+        await apply_stream_setting(interaction, "CYStream", "web_fps", fps)
+        await interaction.followup.send(
             f"Web stream is now {fps} fps. {capture_note(interaction)}"
         )
 
@@ -89,8 +100,9 @@ async def web_resolution(
     if await change(
         interaction, "web_height", height, "Web resolution", height_names()
     ):
-        store(interaction, "web_height", height)
-        await interaction.response.send_message(
+        await interaction.response.defer(thinking=True)
+        await apply_stream_setting(interaction, "CYStream", "web_height", height)
+        await interaction.followup.send(
             f"Web stream is now {height}p. {capture_note(interaction)}"
         )
 
@@ -105,11 +117,21 @@ async def change_obs_video(interaction, key, value):
         )
         return
     await interaction.response.defer(thinking=True)
-    store(interaction, key, value)
     try:
-        await obs_cog(interaction).prepare()
+        await apply_stream_setting(interaction, "OBSFeedDaemon", key, value)
+    except app_commands.CheckFailure as error:
+        await interaction.followup.send(str(error))
+        return
+    try:
+        config = interaction.client.config
+        await obs_request(
+            interaction,
+            "prepare",
+            height=config.get("obs_height", setting(uns, "obs_height")),
+            fps=config.get("obs_fps", setting(uns, "obs_fps")),
+        )
         applied = "Applied to OBS."
-    except (OBSError, LayoutError) as e:
+    except IPCError as e:
         applied = f"Saved, but OBS wasn't updated: {e}"
     await interaction.followup.send(
         f"OBS is now {setting(uns, 'obs_height')}p{setting(uns, 'obs_fps')}. "
@@ -143,16 +165,15 @@ async def obs_resolution(
 async def obs_record(interaction: discord.Interaction):
     """Prepare OBS's video mode and layout, then start recording."""
     await interaction.response.defer(thinking=True)
-    cog = obs_cog(interaction)
     try:
-        status = await asyncio.to_thread(cog.obs.status)
+        status = await obs_request(interaction, "status")
         if status["recording"]:
             await interaction.followup.send("OBS is already recording.")
             return
         if not status["streaming"]:
-            await cog.prepare()
-        await asyncio.to_thread(cog.obs.start_record)
-    except (OBSError, LayoutError) as e:
+            await obs_request(interaction, "prepare")
+        await obs_request(interaction, "start_record")
+    except IPCError as e:
         await interaction.followup.send(f"❌ {e}")
         return
     uns = interaction.client.dman.uns
@@ -165,10 +186,9 @@ async def obs_record(interaction: discord.Interaction):
 async def obs_stop(interaction: discord.Interaction):
     """Stop the OBS recording."""
     await interaction.response.defer(thinking=True)
-    cog = obs_cog(interaction)
     try:
-        path = await asyncio.to_thread(cog.obs.stop_record)
-    except OBSError as e:
+        path = await obs_request(interaction, "stop_record")
+    except IPCError as e:
         await interaction.followup.send(f"❌ {e}")
         return
     await interaction.followup.send(
@@ -181,8 +201,8 @@ async def obs_layout(interaction: discord.Interaction):
     """Re-apply the pane layout to OBS."""
     await interaction.response.defer(thinking=True)
     try:
-        count = await obs_cog(interaction).apply_layout()
-    except (OBSError, LayoutError) as e:
+        count = await obs_request(interaction, "apply_layout")
+    except IPCError as e:
         await interaction.followup.send(f"❌ {e}")
         return
     await interaction.followup.send(f"Applied the layout: {count} panes.")
@@ -192,11 +212,10 @@ async def obs_layout(interaction: discord.Interaction):
 async def obs_show(interaction: discord.Interaction):
     """Send a screenshot of what OBS is currently showing."""
     await interaction.response.defer(thinking=True)
-    control = obs_cog(interaction).obs
     try:
-        png = await asyncio.to_thread(control.screenshot)
-        status = await asyncio.to_thread(control.status)
-    except OBSError as e:
+        png = await obs_request(interaction, "screenshot")
+        status = await obs_request(interaction, "status")
+    except IPCError as e:
         await interaction.followup.send(f"❌ {e}")
         return
     uns = interaction.client.dman.uns
