@@ -145,10 +145,10 @@ async def restart(interaction: discord.Interaction):
 @is_owner()
 @app_commands.dm_only()
 @app_commands.describe(
-    graceful="Shut Cynthia down cleanly, then reboot normally (default: force reboot)"
+    graceful="Wait for Cynthia cleanup before rebooting (default: true)"
 )
-async def reboot(interaction: discord.Interaction, graceful: bool = False):
-    """Reboot the host immediately or after a graceful bot shutdown."""
+async def reboot(interaction: discord.Interaction, graceful: bool = True):
+    """Request a normal host reboot, optionally waiting for bot cleanup."""
     status = await guardian_intent(interaction, "reboot", force=not graceful)
     if status is False or status is GUARDIAN_BUSY:
         return
@@ -168,9 +168,33 @@ async def reboot(interaction: discord.Interaction, graceful: bool = False):
     await announce_reboot(interaction.client)
     if status:
         return
-    # Let the reply go out before the system is killed
+    # Let the reply go out before shutdown begins.
     await asyncio.sleep(1)
-    await asyncio.create_subprocess_exec("sudo", "-n", "reboot", "-f", "now")
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "sudo", "-n", "systemctl", "--no-block", "reboot"
+        )
+        async with asyncio.timeout(10):
+            result = await process.wait()
+    except TimeoutError:
+        logger.error("Host reboot request timed out; its outcome is unknown.")
+        await interaction.followup.send(
+            "Reboot request timed out; its outcome is unknown. Check the host before retrying.",
+            ephemeral=True,
+        )
+    except OSError:
+        logger.exception("Could not start the host reboot request.")
+        await interaction.followup.send(
+            "Could not start the host reboot request. Check the bot logs.",
+            ephemeral=True,
+        )
+    else:
+        if result:
+            logger.error("Host reboot request failed with exit status %s.", result)
+            await interaction.followup.send(
+                f"Host reboot request failed (exit status {result}). Check the bot logs.",
+                ephemeral=True,
+            )
 
 
 @app_commands.command()

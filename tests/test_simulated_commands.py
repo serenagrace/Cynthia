@@ -297,6 +297,7 @@ def test_simulated_forced_reboot_never_calls_host_command(monkeypatch):
 
         async def subprocess(*args):
             events.append(("subprocess", args))
+            return SimpleNamespace(wait=AsyncMock(return_value=0))
 
         monkeypatch.setattr(control.asyncio, "sleep", sleep)
         monkeypatch.setattr(control.asyncio, "create_subprocess_exec", subprocess)
@@ -307,7 +308,38 @@ def test_simulated_forced_reboot_never_calls_host_command(monkeypatch):
         await control.reboot.callback(interaction, graceful=False)
 
         assert [event[0] for event in events] == ["reply", "delay", "subprocess"]
-        assert events[-1][1] == ("sudo", "-n", "reboot", "-f", "now")
+        assert events[-1][1] == ("sudo", "-n", "systemctl", "--no-block", "reboot")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["exit", "launch", "timeout"])
+def test_non_graceful_reboot_reports_request_failure(monkeypatch, failure):
+    async def run():
+        process = SimpleNamespace(wait=AsyncMock(return_value=1))
+        spawn = AsyncMock(return_value=process)
+        if failure == "launch":
+            spawn.side_effect = OSError("unavailable")
+        elif failure == "timeout":
+            process.wait.side_effect = TimeoutError()
+        monkeypatch.setattr(control.asyncio, "create_subprocess_exec", spawn)
+        monkeypatch.setattr(control, "announce_reboot", AsyncMock())
+        monkeypatch.setattr(control.asyncio, "sleep", AsyncMock())
+        interaction = SimpleNamespace(
+            response=SimpleNamespace(send_message=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+            client=None,
+        )
+
+        await control.reboot.callback(interaction, graceful=False)
+
+        message = interaction.followup.send.await_args.args[0]
+        expected = {
+            "timeout": "outcome is unknown",
+            "exit": "failed",
+            "launch": "Could not start",
+        }
+        assert expected[failure] in message
 
     asyncio.run(run())
 

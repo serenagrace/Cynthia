@@ -517,7 +517,7 @@ def test_exhausted_daemon_requests_reboot_but_honors_hourly_limit(
     asyncio.run(run())
 
 
-def test_interrupted_force_request_retries_only_on_same_boot(tmp_path):
+def test_non_graceful_request_uses_normal_reboot_without_force_fallback(tmp_path):
     async def run():
         clock = Clock()
         state = GuardianState(tmp_path / "state.json")
@@ -525,16 +525,16 @@ def test_interrupted_force_request_retries_only_on_same_boot(tmp_path):
         guardian = Supervisor(state, services, Stream(), "boot-one", monotonic=clock)
         guardian.handle({"type": "intent", "action": "reboot", "force": True})
         await guardian._tick_bot(clock.now, "active")
-        assert services.calls == ["force"]
+        assert services.calls == ["reboot"]
         clock.now += REBOOT_FORCE_SECONDS
         restored = GuardianState(state.path)
         guardian = Supervisor(restored, services, Stream(), "boot-one", monotonic=clock)
         await guardian._tick_bot(clock.now, "active")
-        assert services.calls == ["force", "force"]
+        assert services.calls == ["reboot"]
         restored = GuardianState(state.path)
         guardian = Supervisor(restored, services, Stream(), "boot-two", monotonic=clock)
         await guardian._tick_bot(clock.now, "active")
-        assert services.calls == ["force", "force"]
+        assert services.calls == ["reboot"]
 
     asyncio.run(run())
 
