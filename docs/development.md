@@ -60,13 +60,22 @@ does not belong in a slash-command module.
 
 ### Daemons
 
-Put a `Daemon` subclass in a direct module under `cynthia/daemons/`. The
-manager discovers direct `.py` modules and starts each discovered daemon
+Put a `Daemon` subclass in a module or package under `cynthia/daemons/`. The
+manager discovers nested modules and starts each discovered daemon
 during bot construction. A daemon should use the manager's namespace and
 respect its `run` flag, release shared resources, and honor stop/close
 lifecycle methods so `Bot.close()` can shut it down. Add configuration
 defaults through `cynthia/context/defaults.py` and document any public setting
 in the appropriate guide and example configuration.
+
+For request-driven services, use `ServiceDaemon` from
+`cynthia/daemons/service.py`. Initialize clients in the child, expose an
+explicit operation registry, declare `REQUIRES`, and use direct async peer
+requests through its context. Keep control traffic separate from shared media
+rings; see [daemon IPC](architecture/daemons/ipc.md).
+
+Outside explicitly enabled autopilot mode, obtain explicit approval before
+creating any cog/daemon or adding substantially new bot-process functionality.
 
 ## Tests and formatting
 

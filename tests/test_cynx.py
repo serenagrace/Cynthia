@@ -442,27 +442,38 @@ def test_explicit_and_generic_connect_commands_select_the_right_backend():
         )
         interaction = SimpleNamespace(
             client=SimpleNamespace(
-                dman=SimpleNamespace(running_daemons={"NXBTDaemon": daemon})
+                dman=SimpleNamespace(
+                    running_daemons={"NXBTDaemon": daemon},
+                    request=AsyncMock(return_value=True),
+                )
             ),
             response=SimpleNamespace(defer=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()),
         )
         daemon.backend = "cynx"
         await commands.cynx_connect_command.callback(interaction)
-        daemon.connect.assert_awaited_with(backend="cynx")
+        interaction.client.dman.request.assert_awaited_with(
+            "NXBTDaemon", "connect", backend="cynx", timeout=40
+        )
         interaction.followup.send.assert_awaited_with(
             "Connected to Nintendo Switch via CyNX USB!"
         )
         await commands.nxbt_connect_command.callback(interaction)
-        daemon.connect.assert_awaited_with(backend="nxbt")
+        interaction.client.dman.request.assert_awaited_with(
+            "NXBTDaemon", "connect", backend="nxbt", timeout=40
+        )
         daemon.connected, daemon.backend = True, "nxbt"
-        daemon.connect.reset_mock()
+        interaction.client.dman.request.reset_mock()
         await commands.connect.callback(interaction)
-        daemon.connect.assert_not_awaited()
+        interaction.client.dman.request.assert_not_awaited()
         await commands.cynx_disconnect_command.callback(interaction)
-        daemon.disconnect.assert_awaited_with(backend="cynx")
+        interaction.client.dman.request.assert_awaited_with(
+            "NXBTDaemon", "disconnect", backend="cynx", timeout=70
+        )
         await commands.nxbt_disconnect_command.callback(interaction)
-        daemon.disconnect.assert_awaited_with(backend="nxbt")
+        interaction.client.dman.request.assert_awaited_with(
+            "NXBTDaemon", "disconnect", backend="nxbt", timeout=70
+        )
 
     asyncio.run(run())
 
@@ -474,7 +485,10 @@ def test_cynx_lifecycle_commands_are_owner_only_and_forward_requests():
         daemon = SimpleNamespace(command=AsyncMock(return_value={}))
         interaction = SimpleNamespace(
             client=SimpleNamespace(
-                dman=SimpleNamespace(running_daemons={"CyNXDaemon": daemon})
+                dman=SimpleNamespace(
+                    running_daemons={"CyNXDaemon": daemon},
+                    request=AsyncMock(return_value={"ok": True, "result": {}}),
+                )
             ),
             response=SimpleNamespace(defer=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()),
@@ -485,7 +499,9 @@ def test_cynx_lifecycle_commands_are_owner_only_and_forward_requests():
         ):
             assert len(command.checks) >= 2
             await command.callback(interaction)
-            daemon.command.assert_awaited_with(name)
+            interaction.client.dman.request.assert_awaited_with(
+                "CyNXDaemon", "command", timeout=30, command=name
+            )
             interaction.followup.send.assert_awaited_with(
                 f"CyNX {name} requested.", ephemeral=True
             )
@@ -507,6 +523,7 @@ def test_cynx_status_uses_current_brand_for_live_and_cached_state(available):
             dman=SimpleNamespace(
                 running_daemons={"CyNXDaemon": daemon},
                 uns=SimpleNamespace(cynx_status=state),
+                request=AsyncMock(return_value={"ok": True, "result": state}),
             )
         ),
         response=SimpleNamespace(defer=AsyncMock()),
@@ -533,7 +550,10 @@ def test_cynx_command_failures_use_current_brand(name):
     )
     interaction = SimpleNamespace(
         client=SimpleNamespace(
-            dman=SimpleNamespace(running_daemons={"CyNXDaemon": daemon})
+            dman=SimpleNamespace(
+                running_daemons={"CyNXDaemon": daemon},
+                request=AsyncMock(side_effect=CyNXError("Controller unavailable.")),
+            )
         ),
         response=SimpleNamespace(defer=AsyncMock()),
     )
@@ -545,22 +565,23 @@ def test_cynx_command_failures_use_current_brand(name):
 
 @pytest.mark.parametrize("backend", ["none", "nxbt", "cynx"])
 def test_generic_disconnect_disables_pi_autoconnection_even_when_not_selected(backend):
-    from queue import Queue
-
     from cynthia.daemons.nxbt import NXBTDaemon
 
     daemon = NXBTDaemon.__new__(NXBTDaemon)
     daemon.ns = SimpleNamespace(
         backend=backend, connected=False, epoch=0, allow_auto_cynx=True
     )
-    daemon.cynx_requests = Queue()
+    daemon._control = daemon.ns
+    daemon._queue = object()
+    daemon._worker_restarting = False
+    daemon._worker = SimpleNamespace(done=lambda: False)
+    daemon.context = SimpleNamespace(
+        request=AsyncMock(return_value={"ok": True, "result": {}})
+    )
     assert asyncio.run(daemon.disconnect())
     assert not daemon.ns.allow_auto_cynx
-    requests = [
-        daemon.cynx_requests.get_nowait(),
-        daemon.cynx_requests.get_nowait(),
-    ]
-    assert [item["command"] for item in requests] == ["stop", "disconnect"]
+    requests = daemon.context.request.await_args_list
+    assert [item.kwargs["command"] for item in requests] == ["stop", "disconnect"]
 
 
 def test_generic_disconnect_command_reaches_daemon_when_already_disconnected():
@@ -572,13 +593,18 @@ def test_generic_disconnect_command_reaches_daemon_when_already_disconnected():
         )
         interaction = SimpleNamespace(
             client=SimpleNamespace(
-                dman=SimpleNamespace(running_daemons={"NXBTDaemon": daemon})
+                dman=SimpleNamespace(
+                    running_daemons={"NXBTDaemon": daemon},
+                    request=AsyncMock(return_value=True),
+                )
             ),
             response=SimpleNamespace(defer=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()),
         )
         await commands.disconnect_controller(interaction)
-        daemon.disconnect.assert_awaited_once_with()
+        interaction.client.dman.request.assert_awaited_once_with(
+            "NXBTDaemon", "disconnect", backend=None, timeout=70
+        )
         interaction.followup.send.assert_awaited_once_with(
             "Disconnected from Nintendo Switch."
         )
@@ -642,8 +668,14 @@ def test_worker_bluetooth_fallback_preserves_the_uncompleted_step(
 
     monkeypatch.setattr(worker.Daemon, "__init__", initialize)
     monkeypatch.setattr(worker.NXBTDaemon, "start", lambda *args, **kwargs: None)
-    monkeypatch.setattr(worker.multiprocessing, "Queue", Queue)
-    monkeypatch.setattr(worker, "CyNXController", Pi)
+
+    class PlaybackQueue(Queue):
+        def __init__(self):
+            super().__init__()
+            self.put((0, "A\nB\nX"))
+
+    monkeypatch.setattr(worker, "Queue", PlaybackQueue)
+    monkeypatch.setattr(worker, "PeerController", Pi)
     monkeypatch.setattr(worker.nxbt, "Nxbt", Bluetooth)
     monkeypatch.setattr(worker, "nxbt_connect", connect)
     monkeypatch.setattr(worker, "nxbt_disconnect", AsyncMock(return_value=True))
@@ -659,8 +691,10 @@ def test_worker_bluetooth_fallback_preserves_the_uncompleted_step(
     try:
         daemon = worker.NXBTDaemon(dman)
         daemon.ns.pause = False
-        daemon.queue("A\nB\nX")
-        daemon.loop(daemon.ns, uns, daemon.tqueue, Macro._macro_tree, dman.drive)
+        daemon.context = SimpleNamespace(notify=AsyncMock())
+        daemon._encounter_active = False
+        daemon._encounter_reset = True
+        daemon.loop(daemon.ns, uns, dman.drive)
         expected = [("pi", nxbt.Buttons.A), ("pi", nxbt.Buttons.B), ("connect", None)]
         if not completed:
             expected.append(("bt", nxbt.Buttons.B))
@@ -673,12 +707,11 @@ def test_worker_bluetooth_fallback_preserves_the_uncompleted_step(
 
 @pytest.mark.parametrize("repeat_event", [True, False])
 def test_network_daemon_keeps_heartbeat_alive_during_a_step(monkeypatch, repeat_event):
-    from queue import Queue
-
     from cynthia.daemons import cynx as daemon
 
     async def run():
-        queue, replies, alerts = Queue(), {}, Queue()
+        bridge = SimpleNamespace(handle=None)
+        notices = AsyncMock()
         ns = SimpleNamespace(run=True, want_connected=True, available=False)
         uns = SimpleNamespace(controller_backend="none")
         release = asyncio.Event()
@@ -731,26 +764,30 @@ def test_network_daemon_keeps_heartbeat_alive_during_a_step(monkeypatch, repeat_
             daemon.run_client(
                 ns,
                 uns,
-                queue,
-                replies,
                 {"cynx_heartbeat_interval": 0.01},
                 "test-passphrase",
-                alerts,
+                bridge=bridge,
+                notify=notices,
             )
         )
         try:
-            queue.put({"id": "step", "command": "step", "step": "A", "duration": 30})
+            await asyncio.sleep(0)
+            pending = asyncio.create_task(
+                bridge.handle({"command": "step", "step": "A", "duration": 30}, "step")
+            )
             async with asyncio.timeout(1):
                 while statuses.count("status") < 3:
                     await asyncio.sleep(0.01)
-                queue.put({"id": "stop", "command": "stop"})
-                while "step" not in replies or "stop" not in replies:
-                    await asyncio.sleep(0.01)
-            assert replies["step"]["kind"] == "stopped"
-            assert replies["stop"]["ok"]
+                stopped = await bridge.handle({"command": "stop"}, "stop")
+                response = await pending
+            assert response["kind"] == "stopped"
+            assert stopped["ok"]
             assert uns.cynx_network_connected
-            assert alerts.qsize() == 1
-            assert alerts.get_nowait() == {"message": "USB [redacted] failed"}
+            assert notices.await_count == 1
+            embed = notices.await_args.args[0]
+            assert embed["title"] == "CyNX Controller Error"
+            assert embed["description"] == "USB [redacted] failed"
+            assert "/cynx status" in embed["footer"]["text"]
         finally:
             ns.run = False
             await runner
@@ -765,13 +802,12 @@ def test_network_daemon_releases_an_active_session_before_closing(
     monkeypatch, age, skip_cleanup
 ):
     import time
-    from queue import Queue
     from unittest.mock import AsyncMock, Mock
 
     from cynthia.daemons import cynx as daemon
 
     async def run():
-        queue, replies, alerts = Queue(), {}, Queue()
+        bridge = SimpleNamespace(handle=None)
         ns = SimpleNamespace(run=True, want_connected=True, available=False)
         uns = SimpleNamespace(
             controller_backend="none",
@@ -809,18 +845,17 @@ def test_network_daemon_releases_an_active_session_before_closing(
             mark_lost=Mock(),
         )
         monkeypatch.setattr(daemon, "CyNXClient", Mock(return_value=client))
-        runner = asyncio.create_task(
-            daemon.run_client(ns, uns, queue, replies, {}, "", alerts)
+        runner = asyncio.create_task(daemon.run_client(ns, uns, {}, "", bridge=bridge))
+        await asyncio.sleep(0)
+        pending = asyncio.create_task(
+            bridge.handle({"command": "step", "step": "A", "duration": 30}, "step")
         )
-        queue.put({"id": "step", "command": "step", "step": "A", "duration": 30})
         await asyncio.wait_for(started.wait(), 1)
-        queue.put({"id": "disconnect", "command": "disconnect"})
-        async with asyncio.timeout(1):
-            while "disconnect" not in replies:
-                await asyncio.sleep(0.01)
-        assert replies["disconnect"]["ok"]
+        response = await bridge.handle({"command": "disconnect"}, "disconnect")
+        assert response["ok"]
         ns.run = False
         await asyncio.wait_for(runner, 1)
+        assert pending.cancelled()
         client.mark_lost.assert_not_called()
         assert events[-2:] == ["release", "close"]
         assert ns.done
@@ -832,7 +867,6 @@ def test_network_daemon_releases_an_active_session_before_closing(
 def test_autoconnect_toggle_preserves_manual_connect_and_tracks_reconnects(
     monkeypatch, auto_connect
 ):
-    from queue import Queue
     from unittest.mock import AsyncMock, Mock
 
     from cynthia.daemons import cynx as worker
@@ -844,9 +878,6 @@ def test_autoconnect_toggle_preserves_manual_connect_and_tracks_reconnects(
     monkeypatch.setattr(worker.CyNXDaemon, "start", lambda self: None)
     dman = SimpleNamespace(
         uns=SimpleNamespace(controller_backend="none"),
-        cynx_requests=Queue(),
-        cynx_replies={},
-        cynx_alerts=Queue(),
         context=SimpleNamespace(env={}, config={"cynx_auto_connect": auto_connect}),
     )
     daemon = worker.CyNXDaemon(dman)
@@ -885,14 +916,14 @@ def test_autoconnect_toggle_preserves_manual_connect_and_tracks_reconnects(
             return client
 
         monkeypatch.setattr(worker, "CyNXClient", Mock(side_effect=make_client))
+        bridge = SimpleNamespace(handle=None)
         runner = asyncio.create_task(
             worker.run_client(
                 daemon.ns,
                 dman.uns,
-                dman.cynx_requests,
-                dman.cynx_replies,
                 {"cynx_heartbeat_interval": 0.01},
                 "",
+                bridge=bridge,
             )
         )
         try:
@@ -901,10 +932,8 @@ def test_autoconnect_toggle_preserves_manual_connect_and_tracks_reconnects(
                     await asyncio.sleep(0.01)
                 assert bound is auto_connect
                 assert dman.uns.cynx_connect_count == int(auto_connect)
-                dman.cynx_requests.put({"id": "manual", "command": "connect"})
-                while "manual" not in dman.cynx_replies:
-                    await asyncio.sleep(0.01)
-                assert dman.cynx_replies["manual"]["ok"]
+                response = await bridge.handle({"command": "connect"}, "manual")
+                assert response["ok"]
                 assert bound
                 assert dman.uns.cynx_connect_count == 1
                 bound = False
@@ -949,7 +978,6 @@ def test_worker_finishes_each_cynx_connection_once(monkeypatch, tmp_path, mode):
 
     monkeypatch.setattr(worker.Daemon, "__init__", initialize)
     monkeypatch.setattr(worker.NXBTDaemon, "start", lambda *a, **k: None)
-    monkeypatch.setattr(worker.multiprocessing, "Queue", Queue)
     monkeypatch.setattr(worker, "cynx_connect_setup", setup)
     monkeypatch.setattr(
         worker, "cynx_request", AsyncMock(return_value={"switch_connected": True})
@@ -965,20 +993,482 @@ def test_worker_finishes_each_cynx_connection_once(monkeypatch, tmp_path, mode):
     old_tree = Macro._macro_tree
     try:
         daemon = worker.NXBTDaemon(dman)
+        daemon.context = SimpleNamespace()
+        daemon._encounter_active = False
+        daemon._encounter_reset = True
         if mode == "manual":
             daemon.ns.connect = True
             daemon.ns.requested_backend = "cynx"
-        daemon.loop(daemon.ns, uns, daemon.tqueue, Macro._macro_tree, dman.drive)
+        daemon.loop(daemon.ns, uns, dman.drive)
         assert calls == ([1, 2] if mode == "reconnect" else [1])
         assert daemon.ns.done
     finally:
         Macro._macro_tree = old_tree
 
 
+def test_controller_processes_stop_before_release_and_discard_queued_work(
+    monkeypatch, tmp_path
+):
+    """Exercise real IPC processes with fake hardware, including shutdown ordering."""
+    import multiprocessing
+    from unittest.mock import Mock
+
+    from cynthia.daemons import cynx as cynx_worker
+    from cynthia.daemons import nxbt as nxbt_worker
+    from cynthia.utils.drive import Drive
+    from cynthia.utils.ipc import Client, IPCError
+    from cynthia.utils.namespace import Namespace
+
+    with multiprocessing.Manager() as manager:
+        events = manager.list()
+
+        class FakeBluetooth:
+            state = {0: {"state": "connected"}}
+
+            def press_buttons(self, controller, buttons, **kwargs):
+                events.append(("press", buttons[0]))
+
+            def _on_exit(self):
+                events.append(("bluetooth_cleanup",))
+
+        async def connect(nx):
+            return True, 0
+
+        class FakeClient:
+            ready = True
+            generation = 0
+            session = None
+            abandoned = False
+            fallback_ready_at = 0
+            active_step = False
+
+            def __init__(self, settings, *, passphrase, publish):
+                self.publish = publish
+
+            async def command(self, name, **kwargs):
+                if name != "status":
+                    events.append((name,))
+                return {"network_connected": True, "switch_connected": False}
+
+            async def play_step(self, step, duration):
+                events.append(("step_started",))
+                try:
+                    await asyncio.sleep(10)
+                    events.append(("late_step",))
+                finally:
+                    events.append(("step_cancelled",))
+
+            def mark_lost(self, error):
+                events.append(("mark_lost",))
+
+            async def close(self):
+                events.append(("close",))
+
+        monkeypatch.setattr(nxbt_worker.nxbt, "Nxbt", FakeBluetooth)
+        monkeypatch.setattr(nxbt_worker, "nxbt_connect", connect)
+        monkeypatch.setattr(
+            nxbt_worker, "nxbt_disconnect", AsyncMock(return_value=True)
+        )
+        monkeypatch.setattr(nxbt_worker.os, "setpriority", lambda *args: None)
+        monkeypatch.setattr(cynx_worker, "CyNXClient", FakeClient)
+        dman = SimpleNamespace(
+            context=SimpleNamespace(
+                config=Namespace({"cynx_auto_connect": False}),
+                env=Namespace({}),
+                args=Namespace({}),
+                drive_path=str(tmp_path),
+            ),
+            uns=manager.Namespace(),
+            namespaces=manager.dict(),
+            pending_state={},
+            ring=None,
+            native_ring=None,
+            audio_ring=None,
+            drive=Drive(tmp_path),
+            endpoints={
+                "NXBTDaemon": str(tmp_path / "nxbt.sock"),
+                "CyNXDaemon": str(tmp_path / "cynx.sock"),
+            },
+        )
+        cynx = cynx_worker.CyNXDaemon(dman)
+        nx = nxbt_worker.NXBTDaemon(dman)
+
+        async def run():
+            client = Client(dman.endpoints, backoff=0)
+            for name in ("CyNXDaemon", "NXBTDaemon"):
+                async with asyncio.timeout(5):
+                    while True:
+                        try:
+                            await client.request(name, "ready", timeout=0.5)
+                            break
+                        except (IPCError, TimeoutError):
+                            await asyncio.sleep(0.05)
+            assert await client.request(
+                "NXBTDaemon", "connect", backend="nxbt", timeout=35
+            )
+            result = await client.request(
+                "NXBTDaemon",
+                "configure",
+                revision=1,
+                settings={
+                    "cynx": {"auto_connect": False},
+                    "nxbt": {
+                        "encounter_reset": False,
+                        "failsafe_macros": ["recover-mode"],
+                    },
+                },
+            )
+            assert not result["restart_required"]
+            assert dman.uns.encounter_reset is False
+            assert dman.uns.failsafe_macros == ["recover_mode"]
+            await client.request("NXBTDaemon", "encounter", event_id="one", active=True)
+            await client.request(
+                "NXBTDaemon", "encounter", event_id="two", active=False
+            )
+            result = await client.request(
+                "NXBTDaemon", "encounter", event_id="one", active=True
+            )
+            assert result["active"] is False
+            await client.request("NXBTDaemon", "define_macro", name="custom", macro="B")
+            assert '"custom": "B"' in (tmp_path / "macros.json").read_text()
+            await client.request("NXBTDaemon", "queue", macro="A")
+            await client.request("NXBTDaemon", "stop", timeout=15)
+            await client.request("NXBTDaemon", "unpause")
+            await asyncio.sleep(0.7)
+            assert not [event for event in events if event[0] == "press"]
+            result = await client.request(
+                "NXBTDaemon",
+                "configure",
+                revision=2,
+                settings={
+                    "cynx": {"auto_connect": False},
+                    "nxbt": {
+                        "encounter_reset": False,
+                        "failsafe_macros": ["recover-mode"],
+                        "unknown_setting": True,
+                    },
+                },
+            )
+            assert result["restart_required"]
+            result = await client.request("NXBTDaemon", "restart", timeout=8)
+            assert result["restarted"] and result["restart_required"]
+            assert not nx.ns.connected and nx.ns.pause and not nx.ns.loop
+            status = await client.request("NXBTDaemon", "status")
+            assert status["worker_running"] and not status["connected"]
+            assert status["paused"] and not status["playing"]
+            assert status["backend"] == "none"
+            await asyncio.sleep(0.7)
+            assert not [event for event in events if event[0] == "press"]
+
+            pending = asyncio.create_task(
+                client.request(
+                    "CyNXDaemon",
+                    "command",
+                    command="step",
+                    step="A",
+                    duration=0.3,
+                    timeout=20,
+                )
+            )
+            async with asyncio.timeout(5):
+                while ("step_started",) not in events:
+                    await asyncio.sleep(0.02)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            async with asyncio.timeout(5):
+                while ("step_cancelled",) not in events:
+                    await asyncio.sleep(0.02)
+            assert ("late_step",) not in events
+            nx.ns.run = False
+            await asyncio.to_thread(nx.process.join, 5)
+            assert not nx.process.is_alive()
+            cynx.ns.run = False
+            await asyncio.to_thread(cynx.process.join, 5)
+            assert not cynx.process.is_alive()
+            assert list(events).index(("stop",)) < list(events).index(("release",))
+
+        try:
+            asyncio.run(run())
+        finally:
+            for daemon in (nx, cynx):
+                daemon.ns.run = False
+                daemon.process.join(3)
+                if daemon.process.is_alive():
+                    daemon.process.kill()
+                    daemon.process.join(2)
+                daemon.close()
+
+
+def test_missing_cynx_peer_cannot_play_queued_inputs(monkeypatch, tmp_path):
+    import multiprocessing
+
+    from cynthia.daemons import nxbt as worker
+    from cynthia.utils.drive import Drive
+    from cynthia.utils.ipc import Client, IPCError
+    from cynthia.utils.namespace import Namespace
+
+    with multiprocessing.Manager() as manager:
+        calls = manager.list()
+        monkeypatch.setattr(worker.os, "setpriority", lambda *args: None)
+        monkeypatch.setattr(worker.nxbt, "Nxbt", lambda: calls.append("bluetooth"))
+        dman = SimpleNamespace(
+            context=SimpleNamespace(
+                config=Namespace({"cynx_auto_connect": False}),
+                env=Namespace({}),
+                args=Namespace({}),
+                drive_path=str(tmp_path),
+            ),
+            uns=manager.Namespace(),
+            namespaces=manager.dict(),
+            pending_state={},
+            ring=None,
+            native_ring=None,
+            audio_ring=None,
+            drive=Drive(tmp_path),
+            endpoints={
+                "NXBTDaemon": str(tmp_path / "nxbt.sock"),
+                "CyNXDaemon": str(tmp_path / "missing.sock"),
+            },
+        )
+        daemon = worker.NXBTDaemon(dman)
+
+        async def run():
+            client = Client(dman.endpoints, backoff=0)
+            async with asyncio.timeout(5):
+                while True:
+                    try:
+                        await client.request("NXBTDaemon", "queue", macro="A")
+                        break
+                    except (IPCError, TimeoutError):
+                        await asyncio.sleep(0.05)
+            assert not await client.request(
+                "NXBTDaemon", "connect", backend="cynx", timeout=35
+            )
+            await client.request("NXBTDaemon", "stop", timeout=15)
+            await client.request("NXBTDaemon", "unpause")
+            await asyncio.sleep(0.7)
+            assert list(calls) == []
+            assert not daemon.ns.connected
+            status = await client.request("NXBTDaemon", "status")
+            assert status["worker_running"] and status["backend"] == "none"
+
+        try:
+            asyncio.run(run())
+        finally:
+            daemon.ns.run = False
+            daemon.process.join(5)
+            if daemon.process.is_alive():
+                daemon.process.kill()
+                daemon.process.join(2)
+            daemon.close()
+
+
+@pytest.mark.parametrize("operation", ["connect", "disconnect"])
+def test_cancelled_controller_request_clears_unconsumed_flag(operation):
+    from cynthia.daemons.nxbt import NXBTDaemon
+
+    async def run():
+        daemon = NXBTDaemon.__new__(NXBTDaemon)
+        control = SimpleNamespace(
+            connected=operation == "disconnect",
+            backend="cynx",
+            epoch=0,
+            connect=False,
+            disconnect=False,
+            stop=False,
+            pause=False,
+            loop=False,
+        )
+        daemon._ready_control = AsyncMock(return_value=control)
+        daemon._connect_failed = False
+        daemon.uns = SimpleNamespace()
+        daemon.context = SimpleNamespace(
+            request=AsyncMock(return_value={"ok": True, "result": {}})
+        )
+        pending = asyncio.create_task(getattr(daemon, operation)())
+        await asyncio.sleep(0)
+        assert getattr(control, operation)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        assert not getattr(control, operation)
+
+    asyncio.run(run())
+
+
+def test_disabled_cynx_process_status_does_not_construct_hardware(
+    monkeypatch, tmp_path
+):
+    import multiprocessing
+    from unittest.mock import Mock
+
+    from cynthia.daemons import cynx as worker
+    from cynthia.utils.ipc import Client, IPCError
+    from cynthia.utils.namespace import Namespace
+
+    monkeypatch.setattr(
+        worker, "CyNXClient", Mock(side_effect=AssertionError("hardware"))
+    )
+    with multiprocessing.Manager() as manager:
+        dman = SimpleNamespace(
+            context=SimpleNamespace(
+                config=Namespace({"cynx_enabled": False}),
+                env=Namespace({}),
+                args=Namespace({}),
+                drive_path=None,
+            ),
+            uns=manager.Namespace(),
+            namespaces=manager.dict(),
+            pending_state={},
+            ring=None,
+            native_ring=None,
+            audio_ring=None,
+            endpoints={"CyNXDaemon": str(tmp_path / "cynx.sock")},
+        )
+        daemon = worker.CyNXDaemon(dman)
+
+        async def run():
+            client = Client(dman.endpoints, backoff=0)
+            async with asyncio.timeout(5):
+                while True:
+                    try:
+                        status = await client.request("CyNXDaemon", "status")
+                        break
+                    except (IPCError, TimeoutError):
+                        await asyncio.sleep(0.05)
+            assert status["worker_running"]
+            assert not status["connected"] and not status["reconnecting"]
+
+        try:
+            asyncio.run(run())
+        finally:
+            daemon.ns.run = False
+            daemon.process.join(5)
+            if daemon.process.is_alive():
+                daemon.process.kill()
+                daemon.process.join(2)
+            daemon.close()
+
+
+@pytest.mark.parametrize(
+    "mode,expected",
+    [
+        ("fallback", "CyNX disconnected; resumed controller playback over Bluetooth."),
+        ("fallback_failed", "CyNX disconnected and Bluetooth fallback failed."),
+        ("playback_error", "Controller playback stopped: broken input"),
+    ],
+)
+def test_actual_controller_child_notifies_bot_on_playback_transitions(
+    monkeypatch, tmp_path, mode, expected
+):
+    import multiprocessing
+
+    from cynthia.daemons import nxbt as worker
+    from cynthia.utils.drive import Drive
+    from cynthia.utils.ipc import Client, IPCError, Server
+    from cynthia.utils.namespace import Namespace
+
+    class Pi:
+        def __init__(self, peer, uns):
+            self.uns = uns
+
+        @property
+        def state(self):
+            return {0: {"state": "connected"}}
+
+        async def play_input(self, step):
+            if mode == "playback_error":
+                raise RuntimeError("broken input")
+            self.uns.cynx_network_connected = False
+            raise CyNXUnavailable("lost")
+
+    class Bluetooth:
+        state = {0: {"state": "connected"}}
+
+        def press_buttons(self, *args, **kwargs):
+            pass
+
+        def _on_exit(self):
+            pass
+
+    async def connect(nx):
+        return mode != "fallback_failed", 0
+
+    monkeypatch.setattr(worker, "PeerController", Pi)
+    monkeypatch.setattr(worker, "cynx_connect_setup", AsyncMock())
+    monkeypatch.setattr(worker, "nxbt_connect", connect)
+    monkeypatch.setattr(worker, "nxbt_disconnect", AsyncMock(return_value=True))
+    monkeypatch.setattr(worker.nxbt, "Nxbt", Bluetooth)
+    monkeypatch.setattr(worker.os, "setpriority", lambda *args: None)
+    with multiprocessing.Manager() as manager:
+        uns = manager.Namespace()
+        uns.cynx_network_connected = True
+        uns.cynx_switch_connected = True
+        dman = SimpleNamespace(
+            context=SimpleNamespace(
+                config=Namespace({}),
+                env=Namespace({}),
+                args=Namespace({}),
+                drive_path=str(tmp_path),
+            ),
+            uns=uns,
+            namespaces=manager.dict(),
+            pending_state={},
+            ring=None,
+            native_ring=None,
+            audio_ring=None,
+            drive=Drive(tmp_path),
+            endpoints={
+                "NXBTDaemon": str(tmp_path / "nxbt.sock"),
+                "Bot": str(tmp_path / "bot.sock"),
+            },
+        )
+        daemon = worker.NXBTDaemon(dman)
+
+        async def run():
+            notices = []
+
+            async def notify(source, text, alert):
+                notices.append((source, text, alert))
+
+            server = Server(dman.endpoints["Bot"], {"notify": notify})
+            await server.start()
+            client = Client(dman.endpoints, backoff=0)
+            try:
+                async with asyncio.timeout(5):
+                    while True:
+                        try:
+                            await client.request("NXBTDaemon", "queue", macro="A")
+                            break
+                        except (IPCError, TimeoutError):
+                            await asyncio.sleep(0.05)
+                await client.request("NXBTDaemon", "unpause")
+                async with asyncio.timeout(5):
+                    while not notices:
+                        await asyncio.sleep(0.05)
+                await asyncio.sleep(0.6)
+                assert notices == [("NXBTDaemon", expected, True)]
+            finally:
+                await server.close()
+
+        try:
+            asyncio.run(run())
+        finally:
+            daemon.ns.run = False
+            daemon.process.join(5)
+            if daemon.process.is_alive():
+                daemon.process.kill()
+                daemon.process.join(2)
+            daemon.close()
+
+
 @pytest.mark.parametrize(
     "scores,age,expected",
     [
         ([("change_grip_order", 1.0)], 0, True),
+        ([("afk_change_grip_order", 1.0)], 0, True),
+        ([("afk_change_grip_order", 1.0)], 5, False),
         ([("home", 1.0)], 0, False),
         ([("change_grip_order", 0.97)], 0, False),
         ([("change_grip_order", 1.0)], 5, False),

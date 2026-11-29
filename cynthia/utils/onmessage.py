@@ -1,6 +1,6 @@
 """Define and persist handlers for selected incoming Discord messages."""
 
-from cynthia.utils.nxbt_utils import Macro
+from cynthia.utils.nxbt_utils import submit_macro
 
 
 class OnMessage:
@@ -26,8 +26,8 @@ class OnMessage:
             if not NXBTDaemon.connected:
                 return
 
-            macro = Macro(message.content)
-            NXBTDaemon.queue(macro)
+            macro = await submit_macro(client.dman, message.content)
+            await client.dman.request("NXBTDaemon", "queue", macro=str(macro))
 
     def __init__(
         self,

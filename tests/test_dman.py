@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from cynthia.daemons.dman import DMan
+from cynthia.utils.namespace import Namespace
 
 
 def _exit_worker():
@@ -39,6 +40,20 @@ def test_reap_exited_real_process():
         process.join()
 
 
+def test_reap_fails_closed_worker_with_restart_required():
+    dman = DMan.__new__(DMan)
+    process = Mock()
+    process.is_alive.return_value = False
+    process.exitcode = 1
+    daemon = SimpleNamespace(
+        process=process, ns=SimpleNamespace(run=False, restart_required=True)
+    )
+    dman._DMan__running_daemons = {"UVCDaemon": daemon}
+
+    assert dman.reap_exited_daemons() == ["UVCDaemon"]
+    process.join.assert_called_once_with()
+
+
 def test_shutdown_keeps_transport_alive_until_controller_disconnect_finishes():
     import asyncio
 
@@ -72,6 +87,68 @@ def test_shutdown_keeps_transport_alive_until_controller_disconnect_finishes():
 
     assert events == ["stop", "disconnect", "release", "manager"]
     assert not dman.running_daemons
+
+
+def test_shutdown_parallelizes_independent_services_but_orders_dependencies():
+    import asyncio
+
+    class Service:
+        IPC_SERVICE = True
+        WORKER_IPC = False
+        REQUIRES = ()
+
+        def __init__(self):
+            self.ns = SimpleNamespace(run=True, done=False)
+            self.process = SimpleNamespace(is_alive=lambda: self.ns.run)
+
+    class Dependent(Service):
+        REQUIRES = ("Dependency",)
+
+    async def run():
+        dman = DMan.__new__(DMan)
+        # Use the production container type: it differs from dict.
+        dman._DMan__loaded_daemons = Namespace(
+            {
+                "Dependent": Dependent,
+                "Dependency": Service,
+                "Independent": Service,
+            }
+        )
+        dman._DMan__running_daemons = Namespace(
+            {name: cls() for name, cls in dman.loaded_daemons.items()}
+        )
+        dman.ring, dman.native_ring, dman.audio_ring = Mock(), Mock(), Mock()
+        dman.manager = Mock()
+        entered, release = asyncio.Queue(), asyncio.Event()
+        order = []
+
+        async def request(name, operation, **kwargs):
+            assert operation == "shutdown"
+            order.append(name)
+            if name in ("Dependent", "Independent"):
+                entered.put_nowait(name)
+                await release.wait()
+            else:
+                assert "Dependent" not in dman.running_daemons
+            dman.running_daemons[name].ns.run = False
+            return {"accepted": True}
+
+        dman.request = request
+        task = asyncio.create_task(dman.stop_daemons())
+        try:
+            assert {await asyncio.wait_for(entered.get(), 1) for _ in range(2)} == {
+                "Dependent",
+                "Independent",
+            }
+            assert "Dependency" not in order
+            release.set()
+            await asyncio.wait_for(task, 1)
+            assert order[-1] == "Dependency"
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
 
 
 def test_stalled_daemons_detects_stale_frames_and_heartbeat():
@@ -134,19 +211,30 @@ def _freeze_dman(frame_hash=7, scores=None):
     dman.context = SimpleNamespace(config={"capture_freeze_seconds": 120})
     dman.freeze_watch = FreezeWatch()
     dman._last_restart = {}
+    dman._recovery_attempts = {}
+    dman._healthy_since = {}
+    dman._guardian_incidents = {}
+    dman._guardian_snapshot = ()
+    dman._contained = set()
+    dman._intentional_stops = set()
+    dman._shutting_down = False
+    dman._needs_restart = set()
     dman.restart_daemon = AsyncMock(return_value=True)
     dman.notify = AsyncMock()
     return dman
 
 
-def test_frozen_picture_resets_capture_and_notifies_with_backoff():
+def test_frozen_picture_resets_capture_and_notifies_with_backoff(monkeypatch):
     import asyncio
     import time
 
     dman = _freeze_dman()
     now = time.time()
+    clock = SimpleNamespace(monotonic=lambda: clock.now, now=0)
+    monkeypatch.setattr("cynthia.daemons.dman.time", clock)
 
     async def at(offset, frame_hash=None):
+        clock.now = offset
         if frame_hash is not None:
             dman.ring.last_hash = frame_hash
         dman.ring.last_time_ns = int((now + offset) * 1e9)
@@ -208,3 +296,40 @@ def test_frame_ring_publishes_last_hash():
         assert ring.last_hash == 0xDEADBEEF
     finally:
         ring.close(unlink=True)
+
+
+def test_shutdown_grace_covers_worker_cleanup_limit(monkeypatch):
+    import asyncio
+
+    import cynthia.daemons.dman as dman_module
+
+    class Worker:
+        IPC_SERVICE = True
+        WORKER_IPC = True
+        WORKER_STOP_SECONDS = 40
+
+        def __init__(self):
+            self.ns = SimpleNamespace(run=True, done=False)
+            self.process = SimpleNamespace(is_alive=lambda: self.ns.run)
+
+    graces = []
+    timeout = asyncio.timeout
+
+    def record(delay):
+        graces.append(delay)
+        return timeout(delay)
+
+    async def request(name, operation, **kwargs):
+        dman.running_daemons[name].ns.run = False
+
+    dman = DMan.__new__(DMan)
+    dman._DMan__loaded_daemons = Namespace({"Worker": Worker})
+    dman._DMan__running_daemons = Namespace({"Worker": Worker()})
+    dman.ring, dman.native_ring, dman.audio_ring = Mock(), Mock(), Mock()
+    dman.manager = Mock()
+    dman.request = request
+    monkeypatch.setattr(dman_module.asyncio, "timeout", record)
+
+    asyncio.run(dman.stop_daemons(daemons=["Worker"]))
+
+    assert graces and graces[0] > Worker.WORKER_STOP_SECONDS

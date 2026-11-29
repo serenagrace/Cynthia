@@ -49,13 +49,14 @@ specific console and game before unattended automation.
 Add these values to Cynthia's `config.yaml`:
 
 ```yaml
-cynx_enabled: true
-cynx_auto_connect: true
-cynx_command_port: 3140
-cynx_macro_port: 3141
-cynx_heartbeat_interval: 1.0
-cynx_discovery_timeout: 1.0
-cynx_discovery_interval: 2.0
+cynx:
+  enabled: true
+  auto_connect: true
+  command_port: 3140
+  macro_port: 3141
+  heartbeat_interval: 1.0
+  discovery_timeout: 1.0
+  discovery_interval: 2.0
 ```
 
 Configure the same command and macro port numbers in CyNX's `config.yaml`.
@@ -70,8 +71,9 @@ network or a separate secure tunnel when the LAN is not trusted.
 Restart both applications after changing their port or dotenv settings.
 
 Upgrade Cynthia and CyNX together: discovery and handshake responses now use
-`identity: "cynx"`, Cynthia's YAML settings use the `cynx_` prefix, and both
-working-directory dotenv files use `CYNX_PASSPHRASE`. No legacy aliases remain.
+`identity: "cynx"`, Cynthia's YAML settings use the `cynx` section, and both
+working-directory dotenv files use `CYNX_PASSPHRASE`. Flat `cynx_*` YAML aliases
+remain supported.
 Stop both services before renaming configuration keys and updating the
 companion, then restart both. Keep the existing port numbers and passphrase
 values. Hostnames do not need to change. To roll back, restore both previous
@@ -98,14 +100,15 @@ Pi has no independent video feed.
 
 ## Automatic connection and menu setup
 
-`cynx_auto_connect: true` enables startup USB connection. Set it to `false` in
+`cynx.auto_connect: true` enables startup USB connection. Set it to `false` in
 Cynthia's `config.yaml` to leave USB idle until `/cynx connect` or `/connect`
 is requested. Discovery and `/cynx status` still work. An explicitly requested
 connection remains eligible for normal reconnect recovery until disconnected.
 Restart Cynthia after changing the setting.
 
 After each wired connection, including startup and reconnects, the controller
-worker waits for fresh CV results. Only a confident `change_grip_order` scene
+worker waits for fresh CV results. Only a confident `change_grip_order` or
+dimmed idle `afk_change_grip_order` scene
 match runs `A`, wait, `A`, wait, `B`, wait, `HOME`, using the normal NXBT input
 timings. Other screens, stale frames, and unavailable CV never trigger these
 inputs. The sequence finishes before queued macros resume, while the separate

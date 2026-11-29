@@ -6,10 +6,12 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
 
+from cynthia.utils.config import Config
 from cynthia.utils.log import get_logger
 from cynthia.utils.streamcfg import setting
 
@@ -66,6 +68,24 @@ def count_readers(api_port):
 class WebRTCDaemon(Daemon):
     """Encode the frame ring once with NVENC and let MediaMTX fan it out."""
 
+    IPC_SERVICE = True
+    WORKER_IPC = True
+    CONFIG_SECTION = "webrtc"
+
+    @staticmethod
+    def feed_arguments(config):
+        hosts = config.get("webrtc_hosts", [])
+        return (
+            bool(config.get("webrtc", True)),
+            int(config.get("webrtc_port", 8889)),
+            int(config.get("webrtc_media_port", 8189)),
+            int(config.get("webrtc_api_port", 9997)),
+            int(config.get("webrtc_ingest_port", 5100)),
+            str(config.get("webrtc_bitrate", "8M")),
+            max(0, int(config.get("stream_delay_ms", 1000))),
+            [hosts] if isinstance(hosts, str) else list(hosts or []),
+        )
+
     def __init__(self, dman):
         """Read the WebRTC settings and start the daemon process."""
         config = dman.context.config
@@ -97,6 +117,8 @@ class WebRTCDaemon(Daemon):
             if not enabled or binary is None:
                 if enabled:
                     logger.warning("`mediamtx` isn't installed; WebRTC is disabled.")
+                while ns.run:
+                    time.sleep(0.25)
                 return
             workdir = tempfile.mkdtemp(prefix="cynthia-mediamtx-")
             config_path = Path(workdir) / "mediamtx.yml"
@@ -130,7 +152,7 @@ class WebRTCDaemon(Daemon):
                         next_poll = now + POLL_SECONDS
                         readers = count_readers(api_port) if server else None
                         uns.webrtc_viewers = readers or 0
-                    asked = getattr(uns, "webrtc_requested", 0.0)
+                    asked = self._webrtc_requested
                     wanted = server is not None and (
                         uns.webrtc_viewers > 0 or time.time() - asked < IDLE_SECONDS
                     )
@@ -175,7 +197,9 @@ class WebRTCDaemon(Daemon):
                         feed.stop()
                         feed = None
                         uns.webrtc_feeding = False
-                        uns.webrtc_requested = 0.0
+                        with self._request_lock:
+                            if self._webrtc_requested == asked:
+                                self._webrtc_requested = 0.0
                         time.sleep(1)
                         continue
                     claim = (native_ring if feed_mode_now[2] else ring).wait_frame(
@@ -203,20 +227,64 @@ class WebRTCDaemon(Daemon):
                 shutil.rmtree(workdir, ignore_errors=True)
                 uns.webrtc_ready = False
 
-        hosts = config.get("webrtc_hosts", [])
         super().__init__(
             dman,
-            bool(config.get("webrtc", True)),
-            int(config.get("webrtc_port", 8889)),
-            int(config.get("webrtc_media_port", 8189)),
-            int(config.get("webrtc_api_port", 9997)),
-            int(config.get("webrtc_ingest_port", 5100)),
-            str(config.get("webrtc_bitrate", "8M")),
-            max(0, int(config.get("stream_delay_ms", 1000))),
-            [hosts] if isinstance(hosts, str) else list(hosts or []),
+            *self.feed_arguments(config),
             ring=True,
             audio_ring=True,
             native_ring=True,
         )
         self.loop = loop
         self.start()
+
+    def worker_arguments(self):
+        return self.feed_arguments(self.context.config)
+
+    async def initialize_control(self):
+        self._webrtc_requested = 0.0
+        self._request_lock = threading.Lock()
+
+    @property
+    def operations(self):
+        return {
+            "status": self.status,
+            "request_feed": self.request_feed,
+            "restart": self.restart,
+        }
+
+    async def request_feed(self):
+        with self._request_lock:
+            self._webrtc_requested = time.time()
+        return {"requested": True}
+
+    async def status(self):
+        uns = self.context.uns
+        return {
+            "ready": bool(getattr(uns, "webrtc_ready", False)),
+            "port": getattr(uns, "webrtc_port", None),
+            "viewers": getattr(uns, "webrtc_viewers", 0),
+            "feeding": bool(getattr(uns, "webrtc_feeding", False)),
+        }
+
+    async def restart(self):
+        await self.restart_worker()
+        return {"restarted": True}
+
+    async def configured(self, previous):
+        if self.feed_arguments(Config(previous)) != self.worker_arguments():
+            await self.restart_worker()
+        supported = {
+            "enabled",
+            "port",
+            "media_port",
+            "api_port",
+            "ingest_port",
+            "bitrate",
+            "hosts",
+        }
+        before = self._settings.get("webrtc", {})
+        after = self.context.config.dict().get("webrtc", {})
+        return {
+            "restart_required": {k: v for k, v in before.items() if k not in supported}
+            != {k: v for k, v in after.items() if k not in supported}
+        }

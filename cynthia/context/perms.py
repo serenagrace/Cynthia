@@ -6,6 +6,7 @@ from pathlib import Path
 
 import yaml
 
+from cynthia.utils.atomic import atomic_write
 from cynthia.utils.snowflake import GuildFlake, PermFlake
 from cynthia.utils.types import force_obj_is_dict, force_obj_is_list
 
@@ -202,5 +203,4 @@ class PermsLoader:
 
     def save(self, updated_perms):
         """Write the supplied permissions mapping to the configured file."""
-        with open(self.filename, "w") as f:
-            yaml.dump(updated_perms, f)
+        atomic_write(self.filename, lambda file: yaml.dump(updated_perms, file))

@@ -8,7 +8,8 @@ import logging
 import secrets
 import socket
 import time
-import uuid
+
+from cynthia.utils.ipc import IPCError
 
 logger = logging.getLogger(__name__)
 FRAME_LIMIT = 16384
@@ -483,20 +484,14 @@ class CyNXClient:
                 self.active_step = False
 
 
-async def request(queue, replies, command, *, timeout=90, **fields):
-    """Send an IPC request to the network daemon without sharing socket ownership."""
-    if queue is None or replies is None:
-        raise CyNXUnavailable("CyNX daemon is not available.")
-    request_id = uuid.uuid4().hex
-    queue.put({"id": request_id, "command": command, **fields})
+async def request(peer, command, *, timeout=90, **fields):
+    """Send a checked direct request to the network daemon."""
     try:
-        async with asyncio.timeout(timeout):
-            while request_id not in replies:
-                await asyncio.sleep(0.025)
-        response = replies.pop(request_id)
-    except BaseException:
-        queue.put({"id": None, "command": "cancel_request", "request_id": request_id})
-        raise
+        response = await peer.request(
+            "CyNXDaemon", "command", timeout=timeout, command=command, **fields
+        )
+    except IPCError as error:
+        raise CyNXUnavailable(str(error)) from error
     if not response.get("ok"):
         kind = response.get("kind")
         if kind == "unavailable":
@@ -514,8 +509,8 @@ async def request(queue, replies, command, *, timeout=90, **fields):
 class CyNXController:
     """Adapt existing macro playback to the CyNX daemon's checked step transport."""
 
-    def __init__(self, queue, replies, uns):
-        self.queue, self.replies, self.uns = queue, replies, uns
+    def __init__(self, peer, uns):
+        self.peer, self.uns = peer, uns
 
     @property
     def state(self):
@@ -526,8 +521,7 @@ class CyNXController:
 
     async def play_input(self, input_step):
         return await request(
-            self.queue,
-            self.replies,
+            self.peer,
             "step",
             step=str(input_step),
             duration=input_step.down_duration + input_step.up_duration,

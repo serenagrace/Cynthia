@@ -8,9 +8,9 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from cynthia.bot.cogs.twitchinfo import TwitchInfoCog
 from cynthia.daemons.cystream import create_app
 from cynthia.daemons.frames import FrameRing
+from cynthia.daemons.twitch import TwitchDaemon
 from cynthia.utils.drive import Drive
 
 
@@ -126,14 +126,12 @@ def test_homepage_missing_capture_is_hidden():
 
 @pytest.mark.parametrize("stream", [None, {"type": ""}, {"type": "live"}])
 def test_homepage_live_publisher_uses_twitch_not_obs(stream):
-    cog = TwitchInfoCog.__new__(TwitchInfoCog)
+    cog = TwitchDaemon.__new__(TwitchDaemon)
     cog.api = SimpleNamespace(
         authorized=True, live_stream=AsyncMock(return_value=stream)
     )
     uns = SimpleNamespace()
-    cog.bot = SimpleNamespace(
-        env={"TWITCH_CHANNEL": "test_channel"}, dman=SimpleNamespace(uns=uns)
-    )
+    cog.context = SimpleNamespace(env={"TWITCH_CHANNEL": "test_channel"}, uns=uns)
     asyncio.run(cog.publish_live())
     assert uns.homepage_twitch["live"] is bool(stream and stream["type"] == "live")
     assert time.time() - uns.homepage_twitch["checked_at"] < 1
@@ -141,14 +139,12 @@ def test_homepage_live_publisher_uses_twitch_not_obs(stream):
 
 
 def test_homepage_live_publisher_clears_errors_and_missing_authorization():
-    cog = TwitchInfoCog.__new__(TwitchInfoCog)
+    cog = TwitchDaemon.__new__(TwitchDaemon)
     cog.api = SimpleNamespace(
         authorized=True, live_stream=AsyncMock(side_effect=RuntimeError("offline"))
     )
     uns = SimpleNamespace(homepage_twitch={"live": True})
-    cog.bot = SimpleNamespace(
-        env={"TWITCH_CHANNEL": "test_channel"}, dman=SimpleNamespace(uns=uns)
-    )
+    cog.context = SimpleNamespace(env={"TWITCH_CHANNEL": "test_channel"}, uns=uns)
     asyncio.run(cog.publish_live())
     assert uns.homepage_twitch["live"] is False
     cog.api.authorized = False
@@ -156,3 +152,28 @@ def test_homepage_live_publisher_clears_errors_and_missing_authorization():
     asyncio.run(cog.publish_live())
     assert uns.homepage_twitch["live"] is False
     assert cog.api.live_stream.await_count == 1
+
+
+def test_chat_endpoint_only_reads_shared_filtered_snapshots(homepage):
+    client, _, _, uns, _ = homepage
+    uns.twitch_chat_messages = [
+        {
+            "id": "one",
+            "login": "viewer",
+            "user": "Viewer",
+            "color": None,
+            "text": "hello",
+            "time": time.time(),
+        }
+    ]
+    assert client.get("/api/twitch_chat").json()["messages"] == [
+        {
+            "user": "Viewer",
+            "color": None,
+            "text": "hello",
+            "time": uns.twitch_chat_messages[0]["time"],
+        }
+    ]
+    uns.twitch_chat_hidden_ids = ["one"]
+    assert client.get("/api/twitch_chat").json() == {"messages": []}
+    assert len(uns.twitch_chat_messages) == 1

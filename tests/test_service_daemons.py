@@ -1,0 +1,439 @@
+import asyncio
+import multiprocessing
+import os
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from cynthia.daemons.daemon import Daemon
+from cynthia.daemons.dman import DMan
+from cynthia.daemons.service import ServiceDaemon
+from cynthia.utils.ipc import Client, DaemonTimeout, DaemonUnavailable
+from cynthia.utils.namespace import Namespace
+
+
+class EchoDaemon(ServiceDaemon):
+    CONFIG_SECTION = "echo"
+
+    @property
+    def operations(self):
+        return {"echo": self.echo}
+
+    async def echo(self, value):
+        return {"value": value, "pid": os.getpid()}
+
+
+class RelayDaemon(ServiceDaemon):
+    CONFIG_SECTION = "relay"
+    REQUIRES = ("EchoDaemon",)
+
+    @property
+    def operations(self):
+        return {"relay": self.relay}
+
+    async def relay(self, value):
+        return await self.context.request("EchoDaemon", "echo", value=value)
+
+
+class WorkerEchoDaemon(Daemon):
+    IPC_SERVICE = WORKER_IPC = True
+    CONFIG_SECTION = "uvc"
+
+    def __init__(self, dman, lock=None):
+        super().__init__(dman, lock)
+        self.start()
+
+    def loop(self, ns, uns, lock):
+        ns.worker_thread = threading.get_ident()
+        ns.generation = getattr(ns, "generation", 0) + 1
+        if lock is not None:
+            lock.acquire()
+            lock.release()
+        while ns.run:
+            time.sleep(0.01)
+
+    @property
+    def operations(self):
+        return {"echo": self.echo, "relay": self.relay, "notify": self.notify}
+
+    async def echo(self, value):
+        return {"value": value, "pid": os.getpid(), "thread": threading.get_ident()}
+
+    async def relay(self, value):
+        return await self.context.request("EchoDaemon", "echo", value=value)
+
+    async def notify(self, text):
+        await self.context.notify(text, alert=True)
+        return {"accepted": True}
+
+
+async def _wait_worker(client, name="WorkerEchoDaemon"):
+    async with asyncio.timeout(5):
+        while True:
+            try:
+                if (await client.request(name, "ready", timeout=0.2))["ready"]:
+                    return
+            except (DaemonUnavailable, TimeoutError):
+                pass
+            await asyncio.sleep(0.02)
+
+
+def _worker_manager(manager, tmp_path):
+    return SimpleNamespace(
+        context=SimpleNamespace(
+            config=Namespace({"uvc": {"unused": 1}}),
+            env=Namespace({}),
+            args=Namespace({}),
+            drive_path=None,
+        ),
+        uns=manager.Namespace(),
+        namespaces=manager.dict(),
+        pending_state={},
+        ring=None,
+        native_ring=None,
+        audio_ring=None,
+        endpoints={
+            "WorkerEchoDaemon": str(tmp_path / "worker.sock"),
+            "EchoDaemon": str(tmp_path / "echo.sock"),
+            "Bot": str(tmp_path / "bot.sock"),
+        },
+    )
+
+
+def _close_workers(daemons):
+    for daemon in daemons:
+        daemon.ns.run = False
+        daemon.process.join(2)
+        if daemon.process.is_alive():
+            daemon.process.kill()
+            daemon.process.join(2)
+        daemon.close()
+
+
+def test_worker_ipc_is_child_owned_direct_and_configuration_is_truthful(tmp_path):
+    with multiprocessing.Manager() as manager:
+        dman = _worker_manager(manager, tmp_path)
+        echo, worker = EchoDaemon(dman), WorkerEchoDaemon(dman)
+
+        async def run():
+            client = Client(dman.endpoints, backoff=0)
+            await _wait_worker(client)
+            result = await client.request("WorkerEchoDaemon", "echo", value="local")
+            assert result["pid"] == worker.process.pid != os.getpid()
+            assert result["thread"] != worker.ns.worker_thread
+            assert await client.request("WorkerEchoDaemon", "relay", value="peer") == {
+                "value": "peer",
+                "pid": echo.process.pid,
+            }
+            settings = {"uvc": {"unused": 2}}
+            for revision in (1, 2):
+                result = await client.request(
+                    "WorkerEchoDaemon",
+                    "configure",
+                    settings=settings,
+                    revision=revision,
+                )
+                assert result["restart_required"]
+            generation = worker.ns.generation
+            assert await client.request("WorkerEchoDaemon", "restart") == {
+                "restarted": True
+            }
+            async with asyncio.timeout(1):
+                while worker.ns.generation == generation:
+                    await asyncio.sleep(0.01)
+            assert worker.ns.run
+            assert (await client.request("WorkerEchoDaemon", "status"))[
+                "configuration_pending"
+            ]
+            await client.request("WorkerEchoDaemon", "shutdown")
+
+        try:
+            asyncio.run(run())
+            worker.process.join(2)
+            assert not worker.process.is_alive()
+        finally:
+            _close_workers([worker, echo])
+
+
+def test_worker_hang_does_not_block_ipc_and_cancelled_recovery_fails_closed(tmp_path):
+    lock = multiprocessing.Lock()
+    lock.acquire()
+    with multiprocessing.Manager() as manager:
+        dman = _worker_manager(manager, tmp_path)
+        worker = WorkerEchoDaemon(dman, lock)
+
+        async def run():
+            client = Client(dman.endpoints, backoff=0)
+            await _wait_worker(client)
+            assert (
+                await client.request("WorkerEchoDaemon", "echo", value="responsive")
+            )["value"] == "responsive"
+            with pytest.raises(DaemonTimeout):
+                await client.request("WorkerEchoDaemon", "restart", timeout=0.02)
+            async with asyncio.timeout(1):
+                while not getattr(worker.ns, "restart_required", False):
+                    await asyncio.sleep(0.01)
+            assert not worker.ns.run
+            assert worker.ns.generation == 1
+            watchdog = DMan.__new__(DMan)
+            watchdog._DMan__running_daemons = {"WorkerEchoDaemon": worker}
+            assert watchdog.stalled_daemons() == ["WorkerEchoDaemon"]
+
+        try:
+            before = time.monotonic()
+            asyncio.run(run())
+            assert time.monotonic() - before < 2
+        finally:
+            lock.release()
+            _close_workers([worker])
+
+
+def test_worker_notice_waits_for_bot_endpoint_without_shared_mailbox(tmp_path):
+    from cynthia.utils.ipc import Server
+
+    with multiprocessing.Manager() as manager:
+        dman = _worker_manager(manager, tmp_path)
+        worker = WorkerEchoDaemon(dman)
+
+        async def run():
+            client = Client(dman.endpoints, backoff=0)
+            await _wait_worker(client)
+            await client.request("WorkerEchoDaemon", "notify", text="before Bot")
+            received = asyncio.Queue()
+
+            async def notify(**event):
+                received.put_nowait(event)
+                return {"accepted": True}
+
+            server = Server(dman.endpoints["Bot"], {"notify": notify})
+            await server.start()
+            try:
+                event = await asyncio.wait_for(received.get(), 4)
+                assert event == {
+                    "source": "WorkerEchoDaemon",
+                    "text": "before Bot",
+                    "alert": True,
+                }
+            finally:
+                await server.close()
+
+        try:
+            asyncio.run(run())
+        finally:
+            _close_workers([worker])
+
+
+def test_dependency_order_rejects_missing_and_cycles():
+    dman = DMan.__new__(DMan)
+    dman._DMan__loaded_daemons = Namespace(
+        {"RelayDaemon": RelayDaemon, "EchoDaemon": EchoDaemon}
+    )
+    assert dman._dependency_order() == ["EchoDaemon", "RelayDaemon"]
+    dman._DMan__loaded_daemons.pop("EchoDaemon", None)
+    with pytest.raises(ValueError, match="not loaded"):
+        dman._dependency_order()
+
+    class Circular(ServiceDaemon):
+        REQUIRES = ("Circular",)
+
+    dman._DMan__loaded_daemons = Namespace({"Circular": Circular})
+    with pytest.raises(ValueError, match="cycle"):
+        dman._dependency_order()
+
+
+def test_service_readiness_checks_do_not_serialize_independent_peers(tmp_path):
+    from unittest.mock import AsyncMock
+
+    async def run():
+        dman = DMan.__new__(DMan)
+        dman._DMan__loaded_daemons = Namespace(
+            {"EchoDaemon": EchoDaemon, "RelayDaemon": RelayDaemon}
+        )
+        dman.endpoints = {
+            "Bot": str(tmp_path / "bot.sock"),
+            "EchoDaemon": "unused",
+            "RelayDaemon": "unused",
+        }
+        dman.context = SimpleNamespace(config=Namespace({}))
+        entered, release = asyncio.Queue(), asyncio.Event()
+
+        async def request(name, operation, **kwargs):
+            entered.put_nowait(name)
+            await release.wait()
+            return {"ready": True}
+
+        dman.request = request
+        dman.configure = AsyncMock()
+        task = asyncio.create_task(dman.start_services())
+        try:
+            assert {await asyncio.wait_for(entered.get(), 1) for _ in range(2)} == {
+                "EchoDaemon",
+                "RelayDaemon",
+            }
+            release.set()
+            await asyncio.wait_for(task, 1)
+            dman.configure.assert_awaited_once()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            if dman._event_server is not None:
+                await dman._event_server.close()
+
+    asyncio.run(run())
+
+
+def test_real_daemons_communicate_without_bot_and_shutdown(tmp_path):
+    with multiprocessing.Manager() as manager:
+        dman = SimpleNamespace(
+            context=SimpleNamespace(
+                config=Namespace({}),
+                env=Namespace({}),
+                args=Namespace({}),
+                drive_path=None,
+            ),
+            uns=manager.Namespace(),
+            namespaces=manager.dict(),
+            pending_state={},
+            ring=None,
+            native_ring=None,
+            audio_ring=None,
+            endpoints={
+                "EchoDaemon": str(tmp_path / "echo.sock"),
+                "RelayDaemon": str(tmp_path / "relay.sock"),
+            },
+        )
+        echo = EchoDaemon(dman)
+        relay = RelayDaemon(dman)
+        daemons = [echo, relay]
+
+        async def run():
+            client = Client(dman.endpoints, backoff=0)
+            async with asyncio.timeout(5):
+                while True:
+                    try:
+                        await client.request("RelayDaemon", "ready", timeout=0.5)
+                        break
+                    except (DaemonUnavailable, TimeoutError):
+                        await asyncio.sleep(0.05)
+            result = await client.request("RelayDaemon", "relay", value="direct")
+            assert result == {"value": "direct", "pid": echo.process.pid}
+            assert echo.process.pid != os.getpid()
+
+        try:
+            asyncio.run(run())
+            for daemon in reversed(daemons):
+                daemon.ns.run = False
+                daemon.process.join(3)
+                assert not daemon.process.is_alive()
+        finally:
+            for daemon in daemons:
+                if daemon.process.is_alive():
+                    daemon.process.kill()
+                    daemon.process.join(2)
+                daemon.close()
+
+
+def test_daemon_only_patches_its_own_config():
+    from cynthia.utils.config import Config
+
+    dman = DMan.__new__(DMan)
+    dman._DMan__loaded_daemons = Namespace({"EchoDaemon": EchoDaemon})
+    dman.context = SimpleNamespace(config=Config({"echo": {"value": 1}}))
+
+    async def run():
+        assert await dman._config_event("EchoDaemon", {"echo.value": 2}) == {
+            "applied": True
+        }
+        assert dman.context.config.get("echo.value", None) == 2
+        with pytest.raises(ValueError, match="own configuration"):
+            await dman._config_event("EchoDaemon", {"owner": "changed"})
+
+    asyncio.run(run())
+
+
+def test_discovery_registers_package_and_nested_definition_once(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    import cynthia.daemons.dman as module
+
+    package = ModuleType("cynthia.daemons.example")
+    implementation = ModuleType("cynthia.daemons.example.worker")
+    worker = type(
+        "ExampleDaemon",
+        (ServiceDaemon,),
+        {"__module__": implementation.__name__},
+    )
+    package.ExampleDaemon = implementation.ExampleDaemon = worker
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setitem(sys.modules, implementation.__name__, implementation)
+    monkeypatch.setattr(
+        module.pkgutil,
+        "walk_packages",
+        lambda *a, **k: [
+            SimpleNamespace(name=package.__name__),
+            SimpleNamespace(name=implementation.__name__),
+        ],
+    )
+    dman = DMan.__new__(DMan)
+    count, errors = dman.load_daemons()
+    assert errors == []
+    assert count == 1
+    assert dman.loaded_daemons["ExampleDaemon"] is worker
+
+
+def test_failed_configuration_is_resynced_and_media_flags_are_preserved():
+    from unittest.mock import AsyncMock
+
+    from cynthia.utils.config import Config
+
+    async def run():
+        old = Config({"obsfeed": {"fps": 30, "height": 720, "delay_ms": 1000}})
+        new = Config({"obsfeed": {"fps": 60, "height": 720, "delay_ms": 2000}})
+        dman = DMan.__new__(DMan)
+        dman.uns = SimpleNamespace(obs_active=True, web_viewers=3)
+        dman._config_revision = 0
+        dman._pending_configuration = {}
+        dman._applied_settings = {"OBSFeedDaemon": old.dict(), "CYStream": old.dict()}
+        dman.endpoints = {"Bot": "unused", "OBSDaemon": "unused"}
+        dman.request = AsyncMock(side_effect=DaemonUnavailable("not ready"))
+        failures = await dman.configure(new.dict())
+        assert "OBSDaemon" in failures
+        assert failures["OBSFeedDaemon"].startswith("restart required")
+        assert failures["CYStream"].startswith("restart required")
+        assert dman.uns.obs_fps == 60
+        assert dman.uns.obs_active is True and dman.uns.web_viewers == 3
+        dman.request.side_effect = None
+        dman.request.return_value = {"revision": 1}
+        await dman.retry_configuration()
+        assert not dman._pending_configuration
+        assert dman.request.await_args.kwargs["settings"] == new.dict()
+
+    asyncio.run(run())
+
+
+def test_manager_does_not_write_owned_media_controls_before_ipc():
+    from unittest.mock import AsyncMock
+
+    async def run():
+        dman = DMan.__new__(DMan)
+        dman.uns = SimpleNamespace(
+            web_fps=20, web_height=480, obs_fps=30, obs_height=720
+        )
+        dman._config_revision = 0
+        dman._pending_configuration = {}
+        dman._applied_settings = {}
+        dman.endpoints = {"CYStream": "unused", "OBSFeedDaemon": "unused"}
+        dman.request = AsyncMock(side_effect=DaemonUnavailable("offline"))
+        await dman.configure(
+            {
+                "cystream": {"fps": 60, "height": 1080},
+                "obsfeed": {"fps": 60, "height": 1080},
+            }
+        )
+        assert (dman.uns.web_fps, dman.uns.web_height) == (20, 480)
+        assert (dman.uns.obs_fps, dman.uns.obs_height) == (30, 720)
+
+    asyncio.run(run())

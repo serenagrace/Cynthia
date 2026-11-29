@@ -117,7 +117,7 @@ class Namespace:
         """Return the backing mapping."""
         return self._nspace_dict
 
-    def get(self, attr, default):
+    def get(self, attr, default=None):
         """Return a key's value or the supplied default."""
         return self._nspace_dict.get(attr, default)
 

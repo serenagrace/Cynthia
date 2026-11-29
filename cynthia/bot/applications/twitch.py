@@ -4,17 +4,14 @@ import asyncio
 import logging
 import time
 
-import aiohttp
 import discord
 from discord import app_commands
 
+from cynthia.daemons.twitch.adapter import request
+from cynthia.daemons.twitch.chat import pane_messages
 from cynthia.utils.auth import OwnerGroup
 from cynthia.utils.embeds import TWITCH, make_embed
-from cynthia.utils.obs import OBSError
-from cynthia.utils.obslayout import LayoutError
 from cynthia.utils.streamcfg import setting
-from cynthia.utils.twitchapi import TwitchAPIError
-from cynthia.utils.twitchchat import clear_pane, pane_messages
 
 logger = logging.getLogger(__name__)
 
@@ -33,14 +30,12 @@ twitch = OwnerGroup(name="twitch", description="Stream to Twitch through OBS.")
 @app_commands.describe(on="Forward viewer messages to your Discord DMs")
 async def notifychat(interaction: discord.Interaction, on: bool):
     """Set owner notifications independently of streaming and model switches."""
-    cog = interaction.client.get_cog("TwitchInfoCog")
-    if cog is None:
-        raise app_commands.CheckFailure("The Twitch cog isn't loaded.")
     if on and not channel(interaction):
         raise app_commands.CheckFailure("Set `TWITCH_CHANNEL` in `.env` first.")
+    await interaction.response.defer(thinking=True)
     interaction.client.config.set("twitch_forward_chat", on)
-    cog.sync_chat_forwarding()
-    await interaction.response.send_message(
+    await request(interaction.client, "TwitchDaemon", "sync_forwarding", on=on)
+    await interaction.followup.send(
         "Twitch chat forwarding on (live or offline)."
         if on
         else "Twitch chat forwarding off."
@@ -89,8 +84,14 @@ class ChatPaneView(discord.ui.View):
 
     async def remove_message(self, interaction: discord.Interaction):
         """Hide the selected message and refresh the available choices."""
-        clear_pane(self.state, message_id=self.messages.values[0])
-        await interaction.response.edit_message(
+        await interaction.response.defer()
+        await request(
+            interaction.client,
+            "TwitchDaemon",
+            "chat_clear",
+            message_id=self.messages.values[0],
+        )
+        await interaction.edit_original_response(
             content="Message removed from the pane only. Twitch chat is unchanged.",
             view=ChatPaneView(self.user_id, self.state),
         )
@@ -100,8 +101,9 @@ class ChatPaneView(discord.ui.View):
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
         """Hide all existing pane messages, leaving future chat visible."""
-        clear_pane(self.state)
-        await interaction.response.edit_message(
+        await interaction.response.defer()
+        await request(interaction.client, "TwitchDaemon", "chat_clear")
+        await interaction.edit_original_response(
             content="Chat pane cleared. Twitch chat is unchanged.", view=None
         )
 
@@ -112,29 +114,23 @@ class ChatPaneView(discord.ui.View):
 @app_commands.describe(user="Remove this Twitch user's existing messages instead")
 async def clearchat(interaction: discord.Interaction, user: str = None):
     """Open a message picker, or clear a user's existing pane messages."""
-    state = interaction.client.dman.uns
     if user is not None:
         login = user.strip().lstrip("@").lower()
         if not login:
             raise app_commands.CheckFailure("Enter a Twitch username.")
-        clear_pane(state, login=login)
-        await interaction.response.send_message(
+    await interaction.response.defer(thinking=True)
+    state = interaction.client.dman.uns
+    if user is not None:
+        await request(interaction.client, "TwitchDaemon", "chat_clear", login=login)
+        await interaction.followup.send(
             f"Removed `{login}`'s existing pane messages. Twitch chat is unchanged.",
             allowed_mentions=discord.AllowedMentions.none(),
         )
         return
-    await interaction.response.send_message(
+    await interaction.followup.send(
         "Remove one message or clear the whole pane. Twitch chat is unchanged.",
         view=ChatPaneView(interaction.user.id, state),
     )
-
-
-def obs_cog(interaction):
-    """Return the OBS cog or explain that it isn't loaded."""
-    cog = interaction.client.get_cog("OBSCog")
-    if cog is None:
-        raise app_commands.CheckFailure("The OBS cog isn't loaded.")
-    return cog
 
 
 def stream_key(interaction):
@@ -192,17 +188,21 @@ def approval_embed(flow, note):
 
 async def begin(interaction, bandwidth_test):
     """Prepare OBS (video mode, layout, key) and start streaming."""
-    cog = obs_cog(interaction)
-    status = await asyncio.to_thread(cog.obs.status)
+    status = await request(interaction.client, "OBSDaemon", "status")
     if status["streaming"]:
-        raise OBSError("OBS is already streaming; use `/twitch stop` first.")
+        raise RuntimeError("OBS is already streaming; use `/twitch stop` first.")
     uns = interaction.client.dman.uns
     kbps = int(interaction.client.config.get("twitch_bitrate_kbps", 6000))
-    await cog.prepare()
-    await asyncio.to_thread(
-        cog.obs.set_stream_key, stream_key(interaction), bandwidth_test, kbps
+    await request(interaction.client, "OBSDaemon", "prepare")
+    await request(
+        interaction.client,
+        "OBSDaemon",
+        "set_stream_key",
+        key=stream_key(interaction),
+        bandwidth_test=bandwidth_test,
+        bitrate_kbps=kbps,
     )
-    await asyncio.to_thread(cog.obs.start_stream)
+    await request(interaction.client, "OBSDaemon", "start_stream")
     return f"{setting(uns, 'obs_height')}p{setting(uns, 'obs_fps')} at {kbps} kbps"
 
 
@@ -304,8 +304,8 @@ async def start(interaction: discord.Interaction):
     """Ask for confirmation with buttons, then start the Twitch stream."""
     await interaction.response.defer(thinking=True)
     try:
-        status = await asyncio.to_thread(obs_cog(interaction).obs.status)
-    except OBSError as e:
+        status = await request(interaction.client, "OBSDaemon", "status")
+    except Exception as e:
         await interaction.followup.send(f"❌ {e}")
         return
     if status["streaming"]:
@@ -337,7 +337,7 @@ async def start_stream(interaction):
     await authorize_before_start(interaction)
     try:
         mode = await begin(interaction, bandwidth_test=False)
-    except (OBSError, LayoutError) as e:
+    except Exception as e:
         return f"❌ {e}", [], TWITCH
     lines = [f"**Video mode:** {mode}"]
     if channel(interaction):
@@ -347,12 +347,11 @@ async def start_stream(interaction):
 
 async def authorize_before_start(interaction):
     """Ask for Twitch approval when it's missing, waiting a while before streaming."""
-    api = getattr(interaction.client, "twitch_api", None)
-    if api is None or not await api.needs_authorization():
-        return
     try:
-        flow = await api.start_device_flow()
-    except (TwitchAPIError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+        if not await request(interaction.client, "TwitchDaemon", "needs_authorization"):
+            return
+        flow = await request(interaction.client, "TwitchDaemon", "auth_begin")
+    except Exception as e:
         await interaction.followup.send(f"⚠️ Couldn't ask Twitch for approval: {e}")
         return
     minutes = START_AUTH_WAIT_SECONDS // 60
@@ -365,7 +364,7 @@ async def authorize_before_start(interaction):
     if task is not None and not task.done():
         task.cancel()
     # A late approval still finishes in the background and is confirmed by DM
-    task = asyncio.create_task(finish_auth(interaction, api, flow))
+    task = asyncio.create_task(finish_auth(interaction, flow))
     setattr(interaction.client, AUTH_TASK, task)
     await asyncio.wait({task}, timeout=START_AUTH_WAIT_SECONDS)
 
@@ -377,8 +376,8 @@ async def stop(interaction: discord.Interaction):
     """Ask for confirmation with buttons, then stop the Twitch stream."""
     await interaction.response.defer(thinking=True)
     try:
-        status = await asyncio.to_thread(obs_cog(interaction).obs.status)
-    except OBSError as e:
+        status = await request(interaction.client, "OBSDaemon", "status")
+    except Exception as e:
         await interaction.followup.send(f"❌ {e}")
         return
     if not status["streaming"]:
@@ -397,16 +396,15 @@ async def stop(interaction: discord.Interaction):
 
 async def stop_stream(interaction):
     """Stop the stream (and any bandwidth test) and report its final numbers."""
-    cog = obs_cog(interaction)
     task = getattr(interaction.client, TEST_TASK, None)
     if task is not None and not task.done():
         task.cancel()
     try:
-        status = await asyncio.to_thread(cog.obs.status)
+        status = await request(interaction.client, "OBSDaemon", "status")
         if not status["streaming"]:
             return "OBS had already stopped streaming.", [], TWITCH
-        await asyncio.to_thread(cog.obs.stop_stream)
-    except OBSError as e:
+        await request(interaction.client, "OBSDaemon", "stop_stream")
+    except Exception as e:
         return f"❌ {e}", [], TWITCH
     return "**⏹️ Stream stopped**", health_lines(status), TWITCH
 
@@ -420,7 +418,7 @@ async def test(
     await interaction.response.defer(thinking=True)
     try:
         mode = await begin(interaction, bandwidth_test=True)
-    except (OBSError, LayoutError) as e:
+    except Exception as e:
         await interaction.followup.send(f"❌ {e}")
         return
     await interaction.followup.send(
@@ -433,18 +431,17 @@ async def test(
 
 async def finish_test(interaction, minutes):
     """Wait out the test, stop streaming, and DM the numbers."""
-    cog = obs_cog(interaction)
     try:
         await asyncio.sleep(minutes * 60)
-        status = await asyncio.to_thread(cog.obs.status)
-        await asyncio.to_thread(cog.obs.stop_stream)
+        status = await request(interaction.client, "OBSDaemon", "status")
+        await request(interaction.client, "OBSDaemon", "stop_stream")
         embed = make_embed(
             "📶 Bandwidth test finished", color=TWITCH, fields=health_fields(status)
         )
         await interaction.user.send(embed=embed)
     except asyncio.CancelledError:
         return
-    except OBSError as e:
+    except Exception as e:
         await interaction.user.send(f"❌ The bandwidth test ended with an error: {e}")
 
 
@@ -460,11 +457,19 @@ async def live_state(interaction):
     bandwidth test isn't live, and it also gives the title, game and viewers.
     Otherwise OBS's stream state is used.
     """
-    api = getattr(interaction.client, "twitch_api", None)
-    if api is not None and api.authorized:
+    try:
+        twitch_status = await request(interaction.client, "TwitchDaemon", "status")
+    except Exception:
+        twitch_status = {}
+    if twitch_status.get("authorized"):
         try:
-            stream = await api.live_stream(channel(interaction))
-        except (TwitchAPIError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+            stream = await request(
+                interaction.client,
+                "TwitchDaemon",
+                "live_stream",
+                login=channel(interaction),
+            )
+        except Exception as e:
             logger.debug("Couldn't ask Twitch whether the stream is live: %s", e)
         else:
             if stream is None:
@@ -475,12 +480,9 @@ async def live_state(interaction):
                 ("Viewers", stream.get("viewer_count")),
             ]
             return True, [f for f in fields if f[1] not in (None, "")]
-    cog = interaction.client.get_cog("OBSCog")
-    if cog is None:
-        return None, []
     try:
-        status = await asyncio.to_thread(cog.obs.status)
-    except OBSError:
+        status = await request(interaction.client, "OBSDaemon", "status")
+    except Exception:
         return None, []
     test = getattr(interaction.client, TEST_TASK, None)
     if not status["streaming"] or (test is not None and not test.done()):
@@ -531,16 +533,18 @@ async def botauth(interaction: discord.Interaction):
 
 
 async def authorize(interaction, chat=False):
-    api = getattr(interaction.client, "twitch_chat_api" if chat else "twitch_api", None)
-    if api is None:
-        await interaction.response.send_message(
-            "Set `TWITCH_CLIENT_ID` in `.env` and restart first.", ephemeral=True
-        )
-        return
     await interaction.response.defer(thinking=True)
     try:
-        flow = await api.start_device_flow()
-    except (TwitchAPIError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+        info = await request(interaction.client, "TwitchDaemon", "status")
+        if not info["configured"]:
+            await interaction.followup.send(
+                "Set `TWITCH_CLIENT_ID` in `.env` and restart first.", ephemeral=True
+            )
+            return
+        flow = await request(
+            interaction.client, "TwitchDaemon", "auth_begin", chat=chat
+        )
+    except Exception as e:
         await interaction.followup.send(f"❌ {e}")
         return
     note = "I'll confirm here once Twitch accepts it."
@@ -555,19 +559,37 @@ async def authorize(interaction, chat=False):
     task = getattr(interaction.client, task_key, None)
     if task is not None and not task.done():
         task.cancel()
-    task = asyncio.create_task(finish_auth(interaction, api, flow))
+    task = asyncio.create_task(finish_auth(interaction, flow))
     setattr(interaction.client, task_key, task)
 
 
-async def finish_auth(interaction, api, flow):
+async def finish_auth(interaction, flow):
     """Wait for the owner to approve the code, then report the result."""
     try:
-        login = await api.finish_device_flow(flow)
-        role = "Chat bot" if api.auth_command == "/twitch botauth" else "Broadcaster"
-        message = f"✅ {role} authorized for **{login}**."
+        while True:
+            result = await request(
+                interaction.client,
+                "TwitchDaemon",
+                "auth_finish",
+                flow_id=flow["flow_id"],
+            )
+            if not result["pending"]:
+                break
+            await asyncio.sleep(max(1, int(flow.get("interval", 5))))
+        role = "Chat bot" if result["chat"] else "Broadcaster"
+        message = f"✅ {role} authorized for **{result['login']}**."
     except asyncio.CancelledError:
+        try:
+            await request(
+                interaction.client,
+                "TwitchDaemon",
+                "auth_cancel",
+                flow_id=flow["flow_id"],
+            )
+        except Exception:
+            pass
         return
-    except (TwitchAPIError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+    except Exception as e:
         message = f"❌ {e}"
     await interaction.user.send(message)
 
@@ -577,8 +599,8 @@ async def uptime(interaction: discord.Interaction):
     """Show the stream's uptime."""
     await interaction.response.defer(thinking=True)
     try:
-        status = await asyncio.to_thread(obs_cog(interaction).obs.status)
-    except OBSError as e:
+        status = await request(interaction.client, "OBSDaemon", "status")
+    except Exception as e:
         await interaction.followup.send(f"❌ {e}")
         return
     if not status["streaming"]:
@@ -592,8 +614,8 @@ async def status(interaction: discord.Interaction):
     """Show OBS output health."""
     await interaction.response.defer(thinking=True)
     try:
-        info = await asyncio.to_thread(obs_cog(interaction).obs.status)
-    except OBSError as e:
+        info = await request(interaction.client, "OBSDaemon", "status")
+    except Exception as e:
         await interaction.followup.send(f"❌ {e}")
         return
     await interaction.followup.send(embed=status_embed(interaction, info))

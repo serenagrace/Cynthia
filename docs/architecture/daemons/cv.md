@@ -18,12 +18,16 @@ with inverted colors when the first pass returns no text.
 
 ## State and interactions
 
-The daemon publishes the top scene scores and a `scene_matched` signal for a
-macro ternary. Recognized home/AFK-home scenes update the selected game title
-and `home`/`playing` flags. Bundled scenes also drive specific BDSP encounter
+The daemon publishes the top scene scores as read-only snapshots. Controller
+macros request fresh scene matches and quick-settings checks over private IPC;
+each result carries a worker session and frame number. Recognized home/AFK-home
+scenes update the selected game title and `home`/`playing` flags. Bundled scenes also drive specific BDSP encounter
 timing and possible-shiny stop behavior. Hunt log path and relevant selection
 state are preserved across manager restarts; `set_hunt` changes the active
 encounter log and `set_self_encounter` selects the self-encounter flow.
+Both are IPC operations, as is `preview`, which returns a validated PNG and
+embed data or reports that no frame is available. Encounter transitions are
+sent to NXBT as deduplicated events, not shared commands.
 
 Home-screen title recognition uses a maintained catalog, not an exhaustive
 game database. It strips Nintendo Classics/Switch Online branding, keeps
@@ -40,7 +44,7 @@ match to the smallest relevant state transition. Do not treat OCR or SSIM as
 universal game-state detection. Use `tools/scene_setup.html` to inspect/crop
 reference frames.
 
-The targeted tests are `tests/test_cv_scenes.py` and
-`tests/test_cv_game_titles.py`. CV state is consumed by
+The targeted tests are `tests/test_cv_scenes.py`,
+`tests/test_cv_game_titles.py`, and `tests/test_vision_web_ipc.py`. CV state is consumed by
 [`NXBTDaemon`](nxbt.md), [`StatusCog`](../cogs/status.md), and
-[`TwitchInfoCog`](../cogs/twitchinfo.md).
+[`TwitchDaemon`](twitch.md).

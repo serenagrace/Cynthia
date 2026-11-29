@@ -11,8 +11,16 @@ from pathlib import Path
 
 import numpy
 
+from cynthia.utils.config import Config
 from cynthia.utils.log import get_logger
-from cynthia.utils.streamcfg import setting, size_for
+from cynthia.utils.streamcfg import (
+    DEFAULT_OBS_FPS,
+    DEFAULT_OBS_HEIGHT,
+    parse_fps,
+    parse_height,
+    setting,
+    size_for,
+)
 
 from .daemon import Daemon
 from .dman import FB0
@@ -549,6 +557,19 @@ class Feed:
 class OBSFeedDaemon(Daemon):
     """Encode the live frame ring to UDP while OBS is open."""
 
+    IPC_SERVICE = True
+    WORKER_IPC = True
+    CONFIG_SECTION = "obsfeed"
+
+    @staticmethod
+    def feed_arguments(config):
+        return (
+            feed_mode(config.get("obs_feed", True)),
+            int(config.get("obs_feed_port", 5000)),
+            str(config.get("obs_feed_bitrate", "50M")),
+            max(0, int(config.get("obs_feed_delay_ms", 0))),
+        )
+
     def __init__(self, dman):
         """Read the feed settings and start the feed process."""
         config = dman.context.config
@@ -569,7 +590,9 @@ class OBSFeedDaemon(Daemon):
                 if now >= next_poll:
                     next_poll = now + OBS_POLL_SECONDS
                     # After an encoder failure, wait before trying again
-                    wanted = now >= retry_at and (mode == "always" or obs_running())
+                    wanted = now >= retry_at and (
+                        mode == "always" or (mode == "auto" and obs_running())
+                    )
                 native = bool(getattr(uns, "capture_native", False))
                 requested = (
                     setting(uns, "obs_fps"),
@@ -643,16 +666,59 @@ class OBSFeedDaemon(Daemon):
 
         super().__init__(
             dman,
-            feed_mode(config.get("obs_feed", True)),
-            int(config.get("obs_feed_port", 5000)),
-            str(config.get("obs_feed_bitrate", "50M")),
-            max(0, int(config.get("obs_feed_delay_ms", 0))),
+            *self.feed_arguments(config),
             ring=True,
             audio_ring=True,
             native_ring=True,
         )
         self.loop = loop
         self.start()
+
+    def worker_arguments(self):
+        return self.feed_arguments(self.context.config)
+
+    @property
+    def operations(self):
+        return {
+            "status": self.status,
+            "settings": self.settings,
+            "restart": self.restart,
+        }
+
+    async def status(self):
+        return {
+            "feeding": bool(getattr(self.context.uns, "obs_feeding", False)),
+            "fps": setting(self.context.uns, "obs_fps"),
+            "height": setting(self.context.uns, "obs_height"),
+        }
+
+    async def settings(self, obs_fps=None, obs_height=None):
+        fps = parse_fps(obs_fps) if obs_fps is not None else None
+        height = parse_height(obs_height) if obs_height is not None else None
+        if fps is not None:
+            self.context.uns.obs_fps = fps
+        if height is not None:
+            self.context.uns.obs_height = height
+        return await self.status()
+
+    async def restart(self):
+        await self.restart_worker()
+        return {"restarted": True}
+
+    async def configured(self, previous):
+        config = self.context.config
+        fps = parse_fps(config.get("obs_fps", DEFAULT_OBS_FPS))
+        height = parse_height(config.get("obs_height", DEFAULT_OBS_HEIGHT))
+        await self.settings(obs_fps=fps, obs_height=height)
+        if self.feed_arguments(Config(previous)) != self.worker_arguments():
+            await self.restart_worker()
+        supported = {"enabled", "port", "bitrate", "delay_ms", "fps", "height"}
+        before = self._settings.get("obsfeed", {})
+        after = config.dict().get("obsfeed", {})
+        return {
+            "restart_required": {k: v for k, v in before.items() if k not in supported}
+            != {k: v for k, v in after.items() if k not in supported}
+        }
 
 
 def feed_mode(value):

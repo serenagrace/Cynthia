@@ -35,6 +35,10 @@ DOWNGRADE_AFTER_SECONDS = 10
 class UVCDaemon(Daemon):
     """Capture frames on a dedicated thread and publish them to the frame ring."""
 
+    IPC_SERVICE = True
+    WORKER_IPC = True
+    CONFIG_SECTION = "uvc"
+
     def __init__(self, dman):
         """Start the capture process, which publishes into the shared ring."""
 
@@ -62,7 +66,8 @@ class UVCDaemon(Daemon):
                                 mode_name(mode),
                                 mode_name(wanted),
                             )
-                            uvc.stop_capture()
+                            if not uvc.stop_capture():
+                                raise RuntimeError("Capture thread did not stop.")
                             uvc.release()
                             cheaper_since = None
                             reset = False
@@ -70,19 +75,24 @@ class UVCDaemon(Daemon):
                         cheaper_since = None
                     if uvc.cap is None:
                         mode = wanted
-                        await uvc.setup(*mode, reset=reset)
+                        await uvc.setup(*mode, reset=reset, running=lambda: ns.run)
                         reset = True
+                        if not ns.run:
+                            uvc.release()
+                            break
                         uns.capture_mode = uvc.describe()
                         uns.capture_native = uvc.native
                         uvc.start_capture(ring, native_ring)
                     if not uvc.capturing:
                         # Capture dropped out; reopen (and USB reset) it
-                        uvc.stop_capture()
+                        if not uvc.stop_capture():
+                            raise RuntimeError("Capture thread did not stop.")
                         uvc.release()
                         await asyncio.sleep(1)
                         continue
                     await asyncio.sleep(0.25)
-                uvc.stop_capture()
+                if not uvc.stop_capture():
+                    raise RuntimeError("Capture thread did not stop.")
                 uvc.release()
 
             asyncio.run(main_task())
@@ -95,6 +105,31 @@ class UVCDaemon(Daemon):
         )
         self.loop = loop
         self.start()
+
+    def worker_arguments(self):
+        return (self.context.env.get("ELGATO_USB_ID", None) or None,)
+
+    @property
+    def operations(self):
+        return {"status": self.status, "recover": self.recover, "restart": self.recover}
+
+    async def status(self):
+        return {
+            "capture_mode": getattr(self.context.uns, "capture_mode", None),
+            "capture_native": bool(getattr(self.context.uns, "capture_native", False)),
+        }
+
+    async def recover(self):
+        await self.restart_worker()
+        return {"restarted": True}
+
+    async def configured(self, previous):
+        # Freeze detection belongs to the manager, not the capture worker.
+        before = dict(self._settings.get("uvc", {}))
+        after = dict(self.context.config.dict().get("uvc", {}))
+        before.pop("freeze_seconds", None)
+        after.pop("freeze_seconds", None)
+        return {"restart_required": before != after}
 
 
 class UVC:
@@ -113,7 +148,7 @@ class UVC:
         """The mode the card is actually delivering, for stats."""
         return f"{self.width}x{self.height}@{self.fps}"
 
-    async def setup(self, height=FB0.HEIGHT, fps=CV_FPS, reset=True):
+    async def setup(self, height=FB0.HEIGHT, fps=CV_FPS, reset=True, running=None):
         """Reset the USB device (when configured) and open the capture at a mode.
 
         The card is asked for `height` (16:9) at `fps`; what it actually grants
@@ -130,12 +165,18 @@ class UVC:
         else:
             logger.warning("ELGATO_USB_ID is not set; skipping the USB reset.")
 
+        if running is not None and not running():
+            return
         width, height = size_for(height)
         native = (width, height) == (FB0.WIDTH, FB0.HEIGHT)
         self.cap = self._open(width, height, fps, native)
         if native:
             await asyncio.sleep(1)
-            self.native = self._reads_native()
+            if running is not None and not running():
+                return
+            self.native = self._reads_native(running)
+            if running is not None and not running():
+                return
             if not self.native:
                 logger.warning(
                     "The card gave no usable NV12; using %s.", CAPTURE_FOURCC
@@ -146,6 +187,8 @@ class UVC:
             self.native = False
 
         await asyncio.sleep(1)  # Give the camera some time to initialize
+        if running is not None and not running():
+            return
         self.width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or width
         self.height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or height
         self.fps = round(self.cap.get(cv2.CAP_PROP_FPS)) or fps
@@ -166,9 +209,11 @@ class UVC:
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         return cap
 
-    def _reads_native(self):
+    def _reads_native(self, running=None):
         """Whether the open device really delivers whole raw 1080p NV12 frames."""
         for _ in range(3):
+            if running is not None and not running():
+                return False
             ok, raw = self.cap.read()
             if ok and raw is not None and raw.size == NATIVE_BYTES:
                 return True
@@ -197,7 +242,9 @@ class UVC:
             self._thread.join(timeout=3)
             if self._thread.is_alive():
                 logger.warning("Capture thread did not stop; leaving the device open.")
+                return False
         self._thread = None
+        return True
 
     def _capture_loop(self, ring, native_ring):
         """Read frames straight into free ring slots (the blocking call lives here)."""

@@ -6,7 +6,7 @@
 ## Responsibility
 
 `OBSFeedDaemon` sends an encoded local UDP feed while OBS is running, or
-continuously when `obs_feed: always`. `Feed` supplies FFmpeg with frames from
+continuously when `obsfeed.enabled: always`. `Feed` supplies FFmpeg with frames from
 the shared ring plus PCM from `AudioRing`; FFmpeg produces H.264 MPEG-TS and
 AAC for OBS. The feed can use the card's native NV12 frames at 1080p or the
 shared BGR frame ring, and applies the configured OBS feed delay before sending
@@ -24,8 +24,8 @@ to use its retry path. Static game frames still count as healthy when sequence
 numbers continue advancing.
 
 The OBS feed needs FFmpeg with NVENC and an NVIDIA-capable host. It normally
-targets `udp://127.0.0.1:<obs_feed_port>`. `OBSCog` sets the OBS mode/layout;
-`OverlaySyncCog` measures actual OBS video age and adjusts overlay timing, not
+targets `udp://127.0.0.1:<obsfeed.port>`. `OBSDaemon` sets the OBS mode/layout;
+its synchronizer measures actual OBS video age and adjusts overlay timing, not
 this encoder's configured delay.
 
 ## Extension and tests

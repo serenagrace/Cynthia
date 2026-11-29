@@ -76,8 +76,11 @@ def main():
         logger.notice("Restarting...")
         exit(2)
     if action == "Reboot":
-        logger.notice("Rebooting host...")
-        subprocess.run(["sudo", "-n", "reboot"])
+        if getattr(bot, "guardian_reboot_supervised", False):
+            logger.notice("Reboot handed off to guardian.")
+        else:
+            logger.notice("Rebooting host...")
+            subprocess.run(["sudo", "-n", "reboot"])
     exit(0)
 
 

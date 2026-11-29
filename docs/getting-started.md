@@ -157,7 +157,7 @@ variables override values from that file.
 | --- | --- | --- |
 | `DISCORD_BOT_TOKEN` | Yes | Discord bot token. |
 | `OTP_SECRET` | No | TOTP secret for owner verification; verification is disabled if unset. |
-| `DRIVE_PATH` | No | Overrides `drive_path` in `config.yaml`. |
+| `DRIVE_PATH` | No | Overrides `bot.drive_path` in `config.yaml`. |
 | `SYNC_GUILD_ID` | No | Also sync slash commands to this guild for faster updates; global sync still occurs. |
 | `STATUS_HOSTS` | No | Comma-separated hosts checked by owner `/status`; defaults to Discord, GitHub, and Google. |
 | `ELGATO_USB_ID` | No | Capture card `vendor:product` ID for startup reset; empty disables reset. |
@@ -174,30 +174,36 @@ source control and other system users.
 
 ### Configuration and permissions
 
-Configuration values in `config.yaml` override `Context` defaults. Config is
-read as a mapping and persisted, together with the permissions mapping, when
-the process exits. `DRIVE_PATH`, if set, takes precedence over `drive_path`.
-Use `drive_path: null` to disable drive-backed state.
+Configuration values in `config.yaml` recursively override `Context` defaults.
+Top-level `main` and `bot` sections hold host/Discord settings; other sections
+belong to their daemons, with no `daemons` wrapper. Config is persisted,
+together with the permissions mapping, when the process exits.
+`DRIVE_PATH`, if set, takes precedence over `bot.drive_path`.
+Use `bot: {drive_path: null}` to disable drive-backed state.
+Old flat settings are still accepted and converted to nested paths when loaded;
+explicit nested values win conflicts. Back up a private existing configuration
+before upgrading, especially if you may restore an older release.
 
 Common settings include:
 
 | Setting | Purpose |
 | --- | --- |
-| `owner` | Discord user ID used for owner-only commands and alerts. |
-| `silent` | Send ordinary bot responses silently where supported; alerts remain visible. |
-| `status_services` | systemd unit names checked by `/status`. |
-| `encounter_reset` | Restart the looping hunt macro after a detected encounter; defaults to enabled. |
-| `cynx_enabled`, `cynx_command_port`, `cynx_macro_port` | Enable and configure local CyNX discovery and connections; see [CyNX](cynx.md). |
-| `obs_feed`, `obs_feed_port`, `obs_fps`, `obs_height` | Configure the OBS capture feed. |
-| `web_fps`, `web_height`, `webrtc*`, `stream_delay_ms` | Configure the browser stream. CV remains capped at 30 fps. |
-| `obs_layout_file`, `obs_auto_sync`, `obs_feed_delay_ms`, `obs_overlay_lag_ms` | Choose OBS layout and feed/overlay timing. |
-| `twitch_*` | Configure stream bitrate, safeguards, clips, and game/hunt metadata. |
-| `llm_*`, `tts_*` | Configure the optional Ollama chat persona and Piper voice; see [Local chat](local-chat.md). |
+| `bot.owner` | Discord user ID used for owner-only commands and alerts. |
+| `bot.silent` | Send ordinary bot responses silently where supported; alerts remain visible. |
+| `bot.status_services` | systemd unit names checked by `/status`. |
+| `nxbt.encounter_reset` | Restart the looping hunt macro after a detected encounter; defaults to enabled. |
+| `cynx.enabled`, `cynx.command_port`, `cynx.macro_port` | Enable and configure local CyNX discovery and connections; see [CyNX](cynx.md). |
+| `obsfeed.enabled`, `obsfeed.port`, `obsfeed.fps`, `obsfeed.height` | Configure the OBS capture feed. |
+| `cystream.fps`, `cystream.height`, `webrtc`, `cystream.delay_ms` | Configure the browser stream. CV remains capped at 30 fps. |
+| `obs.layout_file`, `obs.auto_sync`, `obsfeed.delay_ms`, `obs.overlay_lag_ms` | Choose OBS layout and feed/overlay timing. |
+| `obs.bitrate_kbps`, `obs.restart_hours`, `obs.no_signal_stop_minutes`, `uvc.freeze_seconds` | Configure stream output safeguards and capture recovery. |
+| `twitch` | Configure clips, chat forwarding, and game/hunt metadata. |
+| `llm`, `llm.voice` | Configure the optional Ollama chat persona and Piper voice; see [Local chat](local-chat.md). |
 
 See the [configuration reference](configuration.md) for media, Twitch, and
 health-monitor settings, and [local chat](local-chat.md) for the model. The
-complete set of defaults and comments is in
-[`config.example.yaml`](../config.example.yaml). Restart Cynthia after
+example hierarchy is in [`config.example.yaml`](../config.example.yaml);
+the complete defaults are in `cynthia/context/defaults.py`. Restart Cynthia after
 changing settings that are read during startup.
 
 Permission lists are defined per permission context in `perms.yaml`. Entry
@@ -235,7 +241,7 @@ work unless the process is otherwise granted the required host privileges.
 
 ## Drive-backed state
 
-When `drive_path` is enabled, Cynthia uses the directory for persistent
+When `bot.drive_path` is enabled, Cynthia uses the directory for persistent
 application state. Examples include:
 
 - `macros.json`: saved Switch macros.

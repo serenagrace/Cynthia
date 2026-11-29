@@ -6,10 +6,11 @@ from fastapi.testclient import TestClient
 
 from cynthia.daemons.cystream import app_version, create_app
 from cynthia.daemons.frames import AUDIO_BYTES_PER_SEC
+from cynthia.daemons.obs.control import OBSControl
+from cynthia.daemons.obs.layout import LayoutError, load_layout, normalize, source_name
 from cynthia.daemons.obsfeed import AudioClock, Feed, audio_shortfall, write_audio
+from cynthia.daemons.twitch.chat import TwitchChat, parse_privmsg
 from cynthia.utils.drive import Drive
-from cynthia.utils.obs import OBSControl
-from cynthia.utils.obslayout import LayoutError, load_layout, normalize, source_name
 from cynthia.utils.streamcfg import (
     CV_FPS,
     capture_mode,
@@ -17,7 +18,6 @@ from cynthia.utils.streamcfg import (
     parse_fps,
     parse_height,
 )
-from cynthia.utils.twitchchat import TwitchChat, parse_privmsg
 
 
 def uns(**values):
@@ -364,13 +364,19 @@ def test_chat_pane_dropdown_user_and_full_clear_without_twitch_access(
 
     from cynthia.bot.applications import twitch
     from cynthia.daemons.frames import FrameRing
-    from cynthia.utils import twitchchat
+    from cynthia.daemons.twitch import chat as twitchchat
+    from cynthia.daemons.twitch.chat import TwitchChat, clear_pane
 
     now = [1000.0]
     monkeypatch.setattr(twitchchat.time, "time", lambda: now[0])
-    chat = TwitchChat("chan")
-    chat.run = AsyncMock()
-    monkeypatch.setattr("cynthia.daemons.cystream.TwitchChat", lambda channel: chat)
+    state = uns()
+    state.twitch_chat_messages = []
+
+    def receive(kind, message):
+        if kind == "message":
+            state.twitch_chat_messages.append(dict(message))
+
+    chat = TwitchChat("chan", listener=receive)
 
     def say(login, message_id, text):
         chat.handle(
@@ -381,17 +387,26 @@ def test_chat_pane_dropdown_user_and_full_clear_without_twitch_access(
     say("ash", "a1", "hi")
     say("gary", "g1", "hello")
     say("ash", "a2", "remove me")
-    state = uns()
-    response = SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock())
+    response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock())
+    followup = SimpleNamespace(send=AsyncMock())
+
+    async def request(peer, operation, **arguments):
+        assert (peer, operation) == ("TwitchDaemon", "chat_clear")
+        arguments.pop("timeout", None)
+        clear_pane(state, **arguments)
+        return []
+
     owner = SimpleNamespace(
-        client=SimpleNamespace(dman=SimpleNamespace(uns=state)),
+        client=SimpleNamespace(dman=SimpleNamespace(uns=state, request=request)),
         user=SimpleNamespace(id=1),
         response=response,
+        followup=followup,
+        edit_original_response=AsyncMock(),
     )
 
     async def pick_message():
         await twitch.clearchat.callback(owner)
-        view = response.send_message.call_args.kwargs["view"]
+        view = followup.send.call_args.kwargs["view"]
         assert [option.value for option in view.messages.options] == ["a2", "g1", "a1"]
         stranger = SimpleNamespace(user=SimpleNamespace(id=2), response=response)
         assert not await view.interaction_check(stranger)
@@ -429,9 +444,9 @@ def test_chat_pane_dropdown_user_and_full_clear_without_twitch_access(
 
             async def clear_all():
                 await twitch.clearchat.callback(owner)
-                view = response.send_message.call_args.kwargs["view"]
+                view = followup.send.call_args.kwargs["view"]
                 await view.clear_all.callback(owner)
-                assert response.edit_message.call_args.kwargs["view"] is None
+                assert owner.edit_original_response.call_args.kwargs["view"] is None
 
             asyncio.run(clear_all())
             assert texts() == []
@@ -645,144 +660,507 @@ def test_audio_pump_bridges_ring_skips_capture_outages_and_recovery(monkeypatch)
     assert numpy.all(samples[-1] == positive[-1])
 
 
-def test_obs_cog_unload_tolerates_stopped_daemon_manager():
-    import asyncio
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    from cynthia.bot.cogs.obs import OBSCog
-
-    class DeadNamespace:
-        def __setattr__(self, key, value):
-            raise BrokenPipeError(32, "Broken pipe")
-
-    cog = OBSCog.__new__(OBSCog)
-    cog.bot = SimpleNamespace(dman=SimpleNamespace(uns=DeadNamespace()))
-    cog.obs = Mock()
-    cog.poll = Mock()
-    cog.restart_task = None
-
-    asyncio.run(cog.cog_unload())
-
-    cog.poll.cancel.assert_called_once()
-    cog.obs.close.assert_called_once()
-
-
-def test_obs_cog_poll_stops_when_daemon_manager_is_gone():
-    import asyncio
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    from cynthia.bot.cogs.obs import OBSCog
-
-    class DeadNamespace:
-        def __setattr__(self, key, value):
-            raise BrokenPipeError(32, "Broken pipe")
-
-    cog = OBSCog.__new__(OBSCog)
-    cog.bot = SimpleNamespace(dman=SimpleNamespace(uns=DeadNamespace()))
-    cog.obs = Mock()
-    cog.obs.status.return_value = {"streaming": False, "recording": False}
-    cog.was_connected = False
-    cog.last_status = None
-    cancel = Mock()
-
-    async def run():
-        cog.poll.cancel = cancel
-        await cog.poll.coro(cog)
-
-    asyncio.run(run())
-
-    cancel.assert_called_once()
-    assert not cog.was_connected
-
-
-def test_obs_cog_restarts_a_stream_before_twitchs_48_hour_cutoff(monkeypatch):
+def obs_daemon(config=None, uns=None):
+    """Build the OBS service without starting its managed child process."""
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
 
-    import cynthia.bot.cogs.obs as obs_module
-    from cynthia.bot.cogs.obs import OBSCog
+    from cynthia.daemons.obs.daemon import OBSDaemon
 
-    monkeypatch.setattr(obs_module, "POLL_SECONDS", 0)
-    states = iter([True, False])
-    cog = OBSCog.__new__(OBSCog)
-    cog.bot = SimpleNamespace(
-        dman=SimpleNamespace(uns=SimpleNamespace()),
-        config={"twitch_restart_hours": 24},
-        messenger=SimpleNamespace(msg_owner=AsyncMock()),
+    daemon = OBSDaemon.__new__(OBSDaemon)
+    daemon.context = SimpleNamespace(
+        config=config or {},
+        uns=uns or SimpleNamespace(),
+        notify=AsyncMock(),
+        ring=Mock(),
     )
-    cog.obs = Mock()
-    cog.was_connected = True
-    cog.last_status = None
-    cog.restart_task = None
+    daemon.obs = Mock()
+    daemon._output_lock = asyncio.Lock()
+    daemon._output_worker = None
+    daemon._output_stalled = False
+    daemon.restart_task = None
+    daemon.no_signal_since = None
+    return daemon
+
+
+def test_obs_video_commands_sync_feed_without_writing_snapshots():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    class ReadOnlyState:
+        obs_fps = 60
+        obs_height = 1080
+
+        def __setattr__(self, key, value):
+            raise AssertionError("OBS must not write feed snapshots")
+
+    calls = []
+    daemon = obs_daemon({"obs_auto_sync": True}, ReadOnlyState())
+
+    async def request(peer, operation, **arguments):
+        calls.append(("request", peer, operation, arguments))
+
+    daemon.context.request = AsyncMock(side_effect=request)
+    daemon.obs.set_video.side_effect = lambda height, fps: calls.append(
+        ("video", height, fps)
+    )
+    daemon._apply_layout = lambda: calls.append(("layout",)) or 3
+
+    async def exercise():
+        await daemon.configured()
+        daemon.context.request.assert_not_awaited()
+        await daemon.set_video(720, 30)
+        assert await daemon.prepare(480, 24) == 3
+
+    asyncio.run(exercise())
+    assert calls == [
+        (
+            "request",
+            "OBSFeedDaemon",
+            "settings",
+            {"timeout": 2, "obs_height": 720, "obs_fps": 30},
+        ),
+        ("video", 720, 30),
+        (
+            "request",
+            "OBSFeedDaemon",
+            "settings",
+            {"timeout": 2, "obs_height": 480, "obs_fps": 24},
+        ),
+        ("video", 480, 24),
+        ("layout",),
+    ]
+
+
+def test_obs_video_continues_when_feed_service_unavailable():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from cynthia.utils.ipc import DaemonUnavailable
+
+    daemon = obs_daemon()
+    daemon.context.request = AsyncMock(side_effect=DaemonUnavailable("offline"))
+    daemon._apply_layout = lambda: 1
+
+    async def exercise():
+        await daemon.set_video(720, 30)
+        assert await daemon.prepare(480, 24) == 1
+
+    asyncio.run(exercise())
+    assert daemon.obs.set_video.call_args_list[0].args == (720, 30)
+    assert daemon.obs.set_video.call_args_list[1].args == (480, 24)
+
+
+def test_cancelled_obs_video_never_sends_late_feed_or_output():
+    import asyncio
+    import threading
+    from unittest.mock import AsyncMock
+
+    daemon = obs_daemon()
+    entered, release = threading.Event(), threading.Event()
+    daemon.context.request = AsyncMock()
+    daemon.obs.start_stream.side_effect = lambda: (entered.set(), release.wait(5))
+
+    async def exercise():
+        first = asyncio.create_task(daemon.start_stream())
+        assert await asyncio.to_thread(entered.wait, 2)
+        queued = asyncio.create_task(daemon.set_video(720, 30))
+        await asyncio.sleep(0.05)
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        release.set()
+        await first
+        await asyncio.sleep(0.05)
+        daemon.context.request.assert_not_awaited()
+        daemon.obs.set_video.assert_not_called()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_cancelled_obs_video_during_feed_request_never_changes_output():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    daemon = obs_daemon()
+
+    async def exercise():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def request(*args, **kwargs):
+            entered.set()
+            await release.wait()
+
+        daemon.context.request = AsyncMock(side_effect=request)
+        task = asyncio.create_task(daemon.set_video(720, 30))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        await asyncio.sleep(0)
+        daemon.obs.set_video.assert_not_called()
+        await daemon.start_stream()
+        daemon.obs.start_stream.assert_called_once()
+
+    asyncio.run(exercise())
+
+
+def test_obs_daemon_restarts_a_stream_before_twitchs_48_hour_cutoff():
+    import asyncio
+
+    daemon = obs_daemon({"twitch_restart_hours": 24})
     live = {"streaming": True, "recording": False, "stream_seconds": 24 * 3600 - 2}
+    assert not daemon.restart_due(live)
+    live["stream_seconds"] += 2
+    assert daemon.restart_due(live)
+    daemon.restart_task = SimpleNamespace(done=lambda: False)
+    assert not daemon.restart_due(live)
+    daemon.restart_task = None
+    daemon.obs.status.side_effect = [
+        {"streaming": True},
+        {"streaming": False},
+    ]
 
-    async def run():
-        cog.obs.status.return_value = live
-        await cog.poll.coro(cog)
-        assert cog.restart_task is None
+    asyncio.run(daemon.restart_stream(live))
 
-        live["stream_seconds"] = 24 * 3600
-        cog.obs.status.side_effect = [
-            live,
-            *({"streaming": s, "recording": False} for s in states),
-        ]
-        await cog.poll.coro(cog)
-        task = cog.restart_task
-        # A poll during the restart doesn't start a second one
-        assert not cog.restart_due(live)
-        await task
-
-    asyncio.run(run())
-
-    cog.obs.stop_stream.assert_called_once()
-    cog.obs.start_stream.assert_called_once()
-    text = cog.bot.messenger.msg_owner.await_args.args[0]
-    assert text.startswith("🔁 Restarted the stream after 24 hours")
-    cog.bot.config["twitch_restart_hours"] = 0
-    assert not cog.restart_due(live)
-
-
-def test_obs_cog_stops_a_stream_after_ten_minutes_without_signal():
-    import asyncio
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock, Mock
-
-    from cynthia.bot.cogs.obs import OBSCog
-
-    cog = OBSCog.__new__(OBSCog)
-    uns = SimpleNamespace(ssim_scores=[("elgato_no_signal", 0.99), ("home", 0.2)])
-    cog.bot = SimpleNamespace(
-        dman=SimpleNamespace(uns=uns),
-        config={},
-        messenger=SimpleNamespace(msg_owner=AsyncMock()),
+    daemon.obs.stop_stream.assert_called_once()
+    daemon.obs.start_stream.assert_called_once()
+    assert daemon.context.notify.await_args.args[0].startswith(
+        "🔁 Restarted the stream after 24 hours"
     )
-    cog.obs = Mock()
-    cog.restart_task = None
-    cog.no_signal_since = None
+    daemon.context.config["twitch_restart_hours"] = 0
+    assert not daemon.restart_due(live)
+
+
+def test_obs_daemon_stops_a_stream_after_ten_minutes_without_signal():
+    import asyncio
+    import time
+
+    uns = SimpleNamespace(ssim_scores=[("elgato_no_signal", 0.99), ("home", 0.2)])
+    daemon = obs_daemon({}, uns)
     live = {"streaming": True}
 
-    assert not cog.no_signal_due(live, 0)
-    assert not cog.no_signal_due(live, 599)
-    # The signal coming back restarts the count
+    assert not daemon.no_signal_due(live, 0, True)
+    assert not daemon.no_signal_due(live, 599, True)
     uns.ssim_scores = [("bdsp_run", 0.95)]
-    assert not cog.no_signal_due(live, 600)
+    assert not daemon.no_signal_due(live, 600, False)
     uns.ssim_scores = [("elgato_no_signal", 0.99)]
-    assert not cog.no_signal_due(live, 700)
-    assert not cog.no_signal_due({"streaming": False}, 1000)
-    assert not cog.no_signal_due(live, 1100)
-    assert cog.no_signal_due(live, 1700)
+    assert not daemon.no_signal_due(live, 700, True)
+    assert not daemon.no_signal_due({"streaming": False}, 1000, True)
+    assert not daemon.no_signal_due(live, 1100, True)
+    assert daemon.no_signal_due(live, 1700, True)
 
-    asyncio.run(cog.stop_for_no_signal())
+    daemon.no_signal_since = time.monotonic() - 600
+    asyncio.run(daemon.stop_for_no_signal())
 
-    cog.obs.stop_stream.assert_called_once()
-    assert cog.no_signal_since is None
-    text = cog.bot.messenger.msg_owner.await_args.args[0]
-    assert text.startswith("⏹️ Stopped the stream: no capture signal")
-    cog.bot.config["twitch_no_signal_stop_minutes"] = 0
-    assert not cog.no_signal_due(live, 5000)
+    daemon.obs.stop_stream.assert_called_once()
+    assert daemon.no_signal_since is None
+    assert daemon.context.notify.await_args.args[0].startswith(
+        "⏹️ Stopped the stream: no capture signal"
+    )
+    daemon.context.config["twitch_no_signal_stop_minutes"] = 0
+    assert not daemon.no_signal_due(live, 5000, True)
+
+
+def test_cancelled_output_requests_never_run_later_or_overlap():
+    import asyncio
+    import threading
+
+    daemon = obs_daemon()
+    entered = threading.Event()
+    release = threading.Event()
+    stopped = threading.Event()
+
+    def blocked_start():
+        entered.set()
+        assert release.wait(5)
+
+    daemon.obs.start_stream.side_effect = blocked_start
+    daemon.obs.stop_stream.side_effect = stopped.set
+
+    async def exercise():
+        first = asyncio.create_task(daemon.start_stream())
+        assert await asyncio.to_thread(entered.wait, 2)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        queued = asyncio.create_task(daemon.stop_stream())
+        await asyncio.sleep(0.05)
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        assert not stopped.is_set()
+        release.set()
+        await asyncio.sleep(0.1)
+        assert not stopped.is_set()
+        await daemon.stop_stream()
+        assert stopped.is_set()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_cancelled_output_queued_in_executor_never_starts():
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    daemon = obs_daemon()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def occupy_executor():
+        entered.set()
+        assert release.wait(5)
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        busy = loop.run_in_executor(None, occupy_executor)
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        queued = asyncio.create_task(daemon.stop_stream())
+        await asyncio.sleep(0.05)
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        release.set()
+        await busy
+        while daemon._output_worker is not None:
+            await asyncio.sleep(0.01)
+        daemon.obs.stop_stream.assert_not_called()
+        await daemon.stop_stream()
+        daemon.obs.stop_stream.assert_called_once()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_stuck_output_degrades_until_worker_actually_finishes(monkeypatch, cancel):
+    import asyncio
+    import threading
+
+    from cynthia.daemons.obs import daemon as obs_module
+    from cynthia.daemons.obs.control import OBSError
+
+    monkeypatch.setattr(obs_module, "OUTPUT_WORKER_TIMEOUT_SECONDS", 0.1)
+    daemon = obs_daemon()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_start():
+        entered.set()
+        assert release.wait(5)
+
+    daemon.obs.start_stream.side_effect = blocked_start
+
+    async def exercise():
+        active = asyncio.create_task(daemon.start_stream())
+        assert await asyncio.to_thread(entered.wait, 2)
+        if cancel:
+            active.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await active
+            await asyncio.sleep(0.15)
+        else:
+            with pytest.raises(OBSError, match="outcome may be uncertain"):
+                await active
+        with pytest.raises(OBSError, match="stuck"):
+            await daemon.stop_stream()
+        daemon.obs.stop_stream.assert_not_called()
+        release.set()
+        while daemon._output_worker is not None:
+            await asyncio.sleep(0.01)
+        await daemon.stop_stream()
+        daemon.obs.stop_stream.assert_called_once()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_obs_daemon_propagates_poll_failure():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    daemon = obs_daemon()
+    daemon.ns = SimpleNamespace(run=True)
+    daemon.was_connected = False
+    daemon.last_status = None
+    daemon.status = AsyncMock(
+        return_value={"streaming": True, "recording": False, "stream_seconds": 0}
+    )
+    daemon._set_active = AsyncMock()
+    daemon.apply_layout = AsyncMock(side_effect=PermissionError("layout unreadable"))
+
+    async def wait():
+        await asyncio.Event().wait()
+
+    daemon._sample_loop = wait
+    daemon._overlay_loop = wait
+    daemon.restart_task = None
+    with pytest.raises(PermissionError, match="layout unreadable"):
+        asyncio.run(asyncio.wait_for(daemon.run(), timeout=1))
+
+
+def test_obs_service_initializes_in_child_and_serves_ready_config_and_status(
+    monkeypatch,
+):
+    import asyncio
+    import os
+    import time
+    from multiprocessing import Manager
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from cynthia.daemons.obs import daemon as obs_module
+    from cynthia.daemons.obs.daemon import OBSDaemon
+    from cynthia.utils.config import Config
+    from cynthia.utils.ipc import Client, DaemonUnavailable
+    from cynthia.utils.namespace import Namespace
+
+    manager = Manager()
+    closed = manager.dict()
+    shared = manager.dict()
+    socket_path = Path(__file__).parent / f".obs-service-{os.getpid()}.sock"
+    bot_path = Path(__file__).parent / f".obs-bot-{os.getpid()}.sock"
+
+    class FakeOBSControl:
+        @classmethod
+        def from_context(cls, env, config):
+            return cls()
+
+        def status(self):
+            return {
+                "owner_pid": os.getpid(),
+                "streaming": True,
+                "reconnecting": False,
+                "stream_seconds": 0,
+                "congestion": 0.0,
+                "skipped_frames": 0,
+                "total_frames": 0,
+                "bytes": 0,
+                "recording": False,
+                "paused": False,
+                "record_seconds": 0,
+            }
+
+        def call(self, operation, source):
+            assert (operation, source) == (
+                "get_media_input_status",
+                "Cynthia Feed",
+            )
+            return SimpleNamespace(
+                media_state="OBS_MEDIA_STATE_PLAYING", media_cursor=1
+            )
+
+        def source_screenshot(self, source, width, height, image_format):
+            assert (source, width, height, image_format) == (
+                "Cynthia Feed",
+                960,
+                540,
+                "jpg",
+            )
+            shared["overlay_started"] = os.getpid()
+            time.sleep(2)
+            shared["overlay_finished"] = os.getpid()
+            return b"not an image"
+
+        def set_video(self, height, fps):
+            pass
+
+        def apply_layout(self, panes, web_port, feed_port):
+            return len(panes)
+
+        def close(self):
+            closed["pid"] = os.getpid()
+
+    monkeypatch.setattr(obs_module, "OBSControl", FakeOBSControl)
+    context = SimpleNamespace(
+        config=Config({"obs": {"auto_sync": True}}),
+        env=Namespace({}),
+        args=Namespace({}),
+        drive_path=None,
+    )
+    dman = SimpleNamespace(
+        context=context,
+        uns=manager.Namespace(),
+        pending_state={},
+        namespaces={},
+        endpoints={"Bot": str(bot_path), "OBSDaemon": str(socket_path)},
+        ring=None,
+        native_ring=None,
+        audio_ring=None,
+    )
+    service = OBSDaemon(dman)
+    client = Client(dman.endpoints, backoff=0.05)
+
+    async def exercise():
+        deadline = asyncio.get_running_loop().time() + 10
+        while True:
+            try:
+                ready = await client.request("OBSDaemon", "ready", timeout=2)
+                break
+            except DaemonUnavailable:
+                if not service.process.is_alive():
+                    raise RuntimeError(
+                        f"OBS service child exited with {service.process.exitcode}"
+                    )
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise TimeoutError("OBS service did not become ready")
+                await asyncio.sleep(0.05)
+        assert ready == {"ready": True, "daemon": "OBSDaemon"}
+        assert socket_path.exists()
+        deadline = asyncio.get_running_loop().time() + 5
+        while "overlay_started" not in shared:
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError("OBS overlay sampler didn't start")
+            await asyncio.sleep(0.02)
+        started = time.monotonic()
+        status = await client.request("OBSDaemon", "status", timeout=1)
+        assert time.monotonic() - started < 1
+        assert "overlay_finished" not in shared
+        assert status["owner_pid"] == service.process.pid
+        configured = await client.request(
+            "OBSDaemon",
+            "configure",
+            timeout=10,
+            settings={"obs": {"auto_sync": False}},
+            revision=3,
+        )
+        assert configured == {"revision": 3}
+        assert await client.request("OBSDaemon", "status", timeout=10)
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        service.ns.run = False
+        service.process.join(10)
+        if service.process.is_alive():
+            service.process.terminate()
+            service.process.join(5)
+        closed_pid = closed.get("pid")
+        socket_removed = not socket_path.exists()
+        service.close()
+        manager.shutdown()
+        socket_path.unlink(missing_ok=True)
+        bot_path.unlink(missing_ok=True)
+
+    assert not service.process.is_alive()
+    assert closed_pid == service.process.pid
+    assert socket_removed
 
 
 def command_interaction(client):
@@ -807,25 +1185,38 @@ def test_twitchurl_embed_reports_live_state_and_always_links():
 
     from cynthia.bot.applications.twitch import twitchurl
 
-    class Api:
-        authorized = True
+    def client(login="serena", authorized=False, stream=None, fail=False):
+        async def request(peer, operation, **arguments):
+            if fail:
+                raise RuntimeError("offline")
+            if peer == "TwitchDaemon" and operation == "status":
+                return {"authorized": authorized}
+            if peer == "TwitchDaemon" and operation == "live_stream":
+                return stream
+            if peer == "OBSDaemon" and operation == "status":
+                return {"streaming": False}
+            raise AssertionError((peer, operation, arguments))
 
-        async def live_stream(self, login):
-            if login == "serena":
-                return {
-                    "title": "Shiny hunting",
-                    "game_name": "BDSP",
-                    "viewer_count": 3,
-                }
-
-    def client(api=None, cog=None, login="serena"):
         return SimpleNamespace(
-            twitch_api=api, get_cog=lambda name: cog, env={"TWITCH_CHANNEL": login}
+            dman=SimpleNamespace(request=request),
+            env={"TWITCH_CHANNEL": login},
         )
 
-    obs = SimpleNamespace(obs=SimpleNamespace(status=lambda: {"streaming": False}))
     embeds = []
-    for c in (client(Api()), client(Api(), login="other"), client(None, obs), client()):
+    for c in (
+        client(
+            authorized=True,
+            stream={
+                "type": "live",
+                "title": "Shiny hunting",
+                "game_name": "BDSP",
+                "viewer_count": 3,
+            },
+        ),
+        client("other", authorized=True, stream=None),
+        client("serena"),
+        client(fail=True),
+    ):
         sent, inter = command_interaction(c)
         asyncio.run(twitchurl.callback(inter))
         embeds.append(sent[0])
@@ -856,10 +1247,16 @@ def test_obs_show_embeds_the_screenshot_with_output_state():
         "recording": False,
         "record_seconds": 0,
     }
-    control = SimpleNamespace(screenshot=lambda: b"png", status=lambda: status)
+    calls = []
+
+    async def request(peer, operation, **arguments):
+        calls.append((peer, operation, arguments))
+        return {"screenshot": b"png", "status": status}[operation]
+
     client = SimpleNamespace(
-        get_cog=lambda name: SimpleNamespace(obs=control),
-        dman=SimpleNamespace(uns=SimpleNamespace(obs_height=1080, obs_fps=60)),
+        dman=SimpleNamespace(
+            uns=SimpleNamespace(obs_height=1080, obs_fps=60), request=request
+        ),
         config={},
     )
     files = []
@@ -880,6 +1277,148 @@ def test_obs_show_embeds_the_screenshot_with_output_state():
         "Streaming": "🔴 1:02:03",
         "Recording": "No",
     }
+    assert [operation for _, operation, _ in calls] == ["screenshot", "status"]
+
+
+def test_obs_video_command_updates_shared_snapshot_through_service():
+    import asyncio
+
+    from cynthia.bot.applications.stream import change_obs_video
+
+    uns = SimpleNamespace(obs_active=False, obs_height=1080, obs_fps=60)
+
+    class Config(dict):
+        def set(self, key, value):
+            self[key] = value
+
+    config = Config(obs_height=1080, obs_fps=60)
+    calls = []
+
+    async def request(peer, operation, **arguments):
+        if peer == "OBSFeedDaemon":
+            assert operation == "settings"
+            assert arguments == {"obs_height": 720}
+            uns.obs_height = arguments["obs_height"]
+            calls.append(operation)
+            return {}
+        assert peer == "OBSDaemon"
+        assert operation == "prepare"
+        assert uns.obs_height == 720
+        assert arguments == {"height": 720, "fps": 60}
+        calls.append(operation)
+        uns.obs_height = arguments["height"]
+        uns.obs_fps = arguments["fps"]
+        return 2
+
+    sent = []
+
+    async def send(content, **kwargs):
+        sent.append(content)
+
+    interaction = SimpleNamespace(
+        client=SimpleNamespace(
+            dman=SimpleNamespace(uns=uns, request=request), config=config
+        ),
+        response=SimpleNamespace(defer=lambda **kwargs: asyncio.sleep(0)),
+        followup=SimpleNamespace(send=send),
+    )
+
+    asyncio.run(change_obs_video(interaction, "obs_height", 720))
+
+    assert calls == ["settings", "prepare"]
+    assert uns.obs_height == 720
+    assert config["obs_height"] == 720
+    assert "Applied to OBS." in sent[0]
+
+
+def test_web_video_commands_apply_through_cystream_before_persisting():
+    import asyncio
+
+    from cynthia.bot.applications.stream import web_framerate, web_resolution
+
+    class ReadOnlyState:
+        def __setattr__(self, key, value):
+            raise AssertionError("Bot must not write stream snapshots")
+
+    class Config(dict):
+        def set(self, key, value):
+            self[key] = value
+
+    calls = []
+
+    async def request(peer, operation, **arguments):
+        calls.append(("request", peer, operation, arguments))
+
+    async def defer(**kwargs):
+        calls.append(("defer", kwargs))
+
+    async def respond(content, **kwargs):
+        calls.append(("response", content, kwargs))
+
+    async def followup(content, **kwargs):
+        calls.append(("followup", content, kwargs))
+
+    config = Config()
+    interaction = SimpleNamespace(
+        client=SimpleNamespace(
+            dman=SimpleNamespace(uns=ReadOnlyState(), request=request), config=config
+        ),
+        response=SimpleNamespace(send_message=respond, defer=defer),
+        followup=SimpleNamespace(send=followup),
+    )
+    asyncio.run(web_framerate.callback(interaction, 24))
+    asyncio.run(web_resolution.callback(interaction, 480))
+    assert calls[0:2] == [
+        ("defer", {"thinking": True}),
+        ("request", "CYStream", "settings", {"web_fps": 24}),
+    ]
+    assert calls[2][0] == "followup" and "24 fps" in calls[2][1]
+    assert calls[3:5] == [
+        ("defer", {"thinking": True}),
+        ("request", "CYStream", "settings", {"web_height": 480}),
+    ]
+    assert calls[5][0] == "followup" and "480p" in calls[5][1]
+    assert config == {"web_fps": 24, "web_height": 480}
+
+    calls.clear()
+    asyncio.run(web_framerate.callback(interaction))
+    asyncio.run(web_resolution.callback(interaction))
+    assert len(calls) == 2
+    assert all(
+        call[0] == "response" and call[2] == {"ephemeral": True} for call in calls
+    )
+    assert "Web frame rate" in calls[0][1]
+    assert "Web resolution" in calls[1][1]
+
+
+@pytest.mark.parametrize(
+    "command_name,value", [("web_framerate", 24), ("web_resolution", 480)]
+)
+def test_web_video_command_defers_before_service_failure(command_name, value):
+    import asyncio
+
+    from discord import app_commands
+
+    from cynthia.bot.applications import stream
+    from cynthia.utils.ipc import DaemonUnavailable
+
+    calls = []
+
+    async def defer(**kwargs):
+        calls.append("defer")
+
+    async def request(*args, **kwargs):
+        calls.append("request")
+        raise DaemonUnavailable("offline")
+
+    interaction = SimpleNamespace(
+        client=SimpleNamespace(dman=SimpleNamespace(request=request), config=Mock()),
+        response=SimpleNamespace(defer=defer),
+    )
+    with pytest.raises(app_commands.CheckFailure, match="offline"):
+        asyncio.run(getattr(stream, command_name).callback(interaction, value))
+    assert calls == ["defer", "request"]
+    interaction.client.config.set.assert_not_called()
 
 
 def test_twitch_start_and_stop_wait_for_a_confirming_button_press():
@@ -901,26 +1440,35 @@ def test_twitch_start_and_stop_wait_for_a_confirming_button_press():
             "reconnecting": False,
         }
 
-    def start_stream():
-        calls.append("start")
-        state["streaming"] = True
+    async def request(peer, operation, **arguments):
+        arguments.pop("timeout", None)
+        if operation == "status" and peer == "OBSDaemon":
+            return status()
+        if operation == "needs_authorization" and peer == "TwitchDaemon":
+            return False
+        if operation == "prepare":
+            calls.append("prepare")
+            return 0
+        if operation == "set_stream_key":
+            assert arguments == {
+                "key": "k",
+                "bandwidth_test": False,
+                "bitrate_kbps": 6000,
+            }
+            calls.append("key")
+            return None
+        if operation == "start_stream":
+            calls.append("start")
+            state["streaming"] = True
+            return None
+        if operation == "stop_stream":
+            calls.append("stop")
+            state["streaming"] = False
+            return None
+        raise AssertionError((peer, operation, arguments))
 
-    def stop_stream():
-        calls.append("stop")
-        state["streaming"] = False
-
-    async def prepare():
-        pass
-
-    control = SimpleNamespace(
-        status=status,
-        start_stream=start_stream,
-        stop_stream=stop_stream,
-        set_stream_key=lambda *a: None,
-    )
     client = SimpleNamespace(
-        get_cog=lambda name: SimpleNamespace(obs=control, prepare=prepare),
-        dman=SimpleNamespace(uns=SimpleNamespace()),
+        dman=SimpleNamespace(uns=SimpleNamespace(), request=request),
         config={},
         env={"TWITCH_STREAM_KEY": "k", "TWITCH_CHANNEL": "serena"},
     )
@@ -982,14 +1530,17 @@ def test_twitch_start_and_stop_wait_for_a_confirming_button_press():
         replies, owner = press(1)
         assert await view.interaction_check(owner)
         await view.confirm(owner)
-        assert calls == ["start"] and "Streaming to Twitch" in text(replies[-1])
+        assert calls == ["prepare", "key", "start"]
+        assert "Streaming to Twitch" in text(replies[-1])
         assert "https://twitch.tv/serena" in text(replies[-1])
 
         view = await ask(twitch.stop)
-        assert calls == ["start"] and "Stop the Twitch stream?" in text(view)
+        assert calls == ["prepare", "key", "start"]
+        assert "Stop the Twitch stream?" in text(view)
         replies, owner = press(1)
         await view.confirm(owner)
-        assert calls == ["start", "stop"] and "Stream stopped" in text(replies[-1])
+        assert calls == ["prepare", "key", "start", "stop"]
+        assert "Stream stopped" in text(replies[-1])
         assert view.is_finished()
 
     asyncio.run(run())

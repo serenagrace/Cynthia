@@ -1,9 +1,93 @@
 """Owner-only commands for reading and editing runtime configuration."""
 
+import asyncio
+from collections.abc import Mapping
+
 import discord
+import yaml
 from discord import app_commands
 
 from cynthia.utils.auth import is_owner
+
+
+def _redact(value, key=""):
+    name = key.lower().split(".")[-1]
+    if (
+        name
+        in (
+            "token",
+            "tokens",
+            "password",
+            "secret",
+            "passphrase",
+            "credentials",
+            "credential",
+        )
+        or name.endswith(
+            ("_token", "_password", "_secret", "_passphrase", "_stream_key", "_api_key")
+        )
+        or name in ("stream_key", "api_key")
+    ):
+        return "[redacted]"
+    if isinstance(value, dict):
+        return {k: _redact(v, str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact(v) for v in value]
+    return value
+
+
+def _parse_value(value):
+    """Accept YAML scalar, list and mapping values without object construction."""
+    return yaml.safe_load(value)
+
+
+async def _confirm_update(interaction):
+    message = "Desired configuration updated (saved at shutdown)."
+    reporter = getattr(interaction.client, "config_update_result", None)
+    if not callable(reporter):
+        await interaction.response.send_message(
+            message
+            + " Runtime application unavailable; restart for startup-only settings.",
+            ephemeral=True,
+        )
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        async with asyncio.timeout(12):
+            failures = await reporter()
+    except Exception:
+        failures = None
+    if not isinstance(failures, Mapping):
+        message += " Runtime application unavailable or timed out."
+    elif failures:
+        # Failure details may include credentials; only identify the affected workers.
+        restart, unavailable = [], []
+        for name, reason in failures.items():
+            needs_restart = (
+                str(reason)
+                .lower()
+                .startswith(
+                    (
+                        "restart required",
+                        "restart needed",
+                        "restart-needed",
+                        "restart_required",
+                    )
+                )
+            )
+            (restart if needs_restart else unavailable).append(str(name))
+        if restart:
+            message += " Restart needed for: " + ", ".join(restart) + "."
+        if unavailable:
+            message += " Runtime application unavailable/rejected for: " + ", ".join(
+                unavailable
+            )
+    else:
+        message += " Daemon configuration acknowledged."
+    message += " Startup-only settings require a restart."
+    await interaction.followup.send(
+        message[:1900], ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+    )
 
 
 @app_commands.command()
@@ -14,10 +98,13 @@ async def cget(interaction: discord.Interaction, key: str):
     value = interaction.client.config.get(key, discord.utils.MISSING)
     if value is discord.utils.MISSING:
         await interaction.response.send_message(
-            f"Invalid key `{key}` not found in config."
+            f"Invalid key `{key}` not found in config.", ephemeral=True
         )
     else:
-        await interaction.response.send_message(value)
+        text = yaml.safe_dump(_redact(value, key), sort_keys=False).strip()
+        await interaction.response.send_message(
+            text[:1900], ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
 
 
 @app_commands.command()
@@ -32,17 +119,19 @@ async def cset(
 ):
     """Set a configuration value, optionally creating a missing key."""
     value = interaction.client.config.get(key, discord.utils.MISSING)
-    if value is discord.utils.MISSING:
-        if not force:
-            await interaction.response.send_message(
-                f"Invalid key `{key}` not found in config."
-            )
-        else:
-            interaction.client.config.set(key, val)
-            await interaction.response.send_message("(!) Config updated.")
-    else:
-        interaction.client.config.set(key, val)
-        await interaction.response.send_message("Config updated.")
+    if value is discord.utils.MISSING and not force:
+        await interaction.response.send_message(
+            f"Invalid key `{key}` not found in config.", ephemeral=True
+        )
+        return
+    try:
+        interaction.client.config.set(key, _parse_value(val))
+    except (yaml.YAMLError, ValueError, TypeError):
+        await interaction.response.send_message(
+            "Invalid YAML configuration value.", ephemeral=True
+        )
+        return
+    await _confirm_update(interaction)
 
 
 @app_commands.command()
@@ -53,15 +142,22 @@ async def cappend(interaction: discord.Interaction, key: str, val: str):
     value = interaction.client.config.get(key, discord.utils.MISSING)
     if value is discord.utils.MISSING:
         await interaction.response.send_message(
-            f"Invalid key `{key}` not found in config."
+            f"Invalid key `{key}` not found in config.", ephemeral=True
         )
     elif not isinstance(value, list):
         await interaction.response.send_message(
-            f"Config key `{key}` is not a list and cannot be appended to."
+            f"Config key `{key}` is not a list and cannot be appended to.",
+            ephemeral=True,
         )
     else:
-        interaction.client.config.append(key, value)
-        await interaction.response.send_message("Config updated.")
+        try:
+            interaction.client.config.append(key, _parse_value(val))
+        except (yaml.YAMLError, ValueError, TypeError):
+            await interaction.response.send_message(
+                "Invalid YAML configuration value.", ephemeral=True
+            )
+            return
+        await _confirm_update(interaction)
 
 
-__application__ = [cset, cget]
+__application__ = [cset, cget, cappend]

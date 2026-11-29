@@ -13,11 +13,11 @@ viewer template and required frontend assets ship with Cynthia at
 `cynthia/site/html/video_feed.html` and its bundled site files; it is
 independent of the static homepage/docs project. The service provides WebRTC
 when `mediamtx` is on `PATH`, with an MJPEG fallback. For viewers outside the
-host LAN, configure `webrtc_hosts` and forward the configured WebRTC media
+host LAN, configure `webrtc.hosts` and forward the configured WebRTC media
 port over UDP and TCP; see the example configuration. Network access should
 be limited to intended viewers.
 
-`web_fps` and `web_height` set the browser stream mode. `/webstream framerate`
+`cystream.fps` and `cystream.height` set the browser stream mode. `/webstream framerate`
 and `/webstream resolution` can change it live. CV processing is capped at
 30 fps. The capture card uses a mode sufficient for active consumers rather
 than always running at the maximum resolution.
@@ -27,8 +27,8 @@ than always running at the maximum resolution.
 When OBS is open, the OBS daemon encodes H.264 video using FFmpeg's NVENC
 encoder and sends MPEG-TS over UDP to `127.0.0.1:5000` by default. Capture-card
 audio is included. This requires an NVIDIA GPU and an FFmpeg build with
-`h264_nvenc`. Set `obs_feed: always` to send when OBS is closed, or `false` to
-disable this feed. `obs_feed_port`, `obs_fps`, and `obs_height` configure the
+`h264_nvenc`. Set `obsfeed.enabled: always` to send when OBS is closed, or `false` to
+disable this feed. `obsfeed.port`, `obsfeed.fps`, and `obsfeed.height` configure the
 endpoint.
 
 Import `deploy/obs/Cynthia.json` into OBS or create a Media Source using:
@@ -57,19 +57,20 @@ not restart the bot or its macros. Stalled daemon processes are monitored
 separately. Capture freeze recovery is covered in
 [operations](operations.md#health-and-logs).
 
-The overlay synchronization cog compares the OBS-displayed video against
-recent capture thumbnails while OBS is streaming or recording. Consistent
-matches gradually adjust the input and scene overlay delay. It does not change
-the WebRTC delay or OBS's internal video buffer. Ambiguous or static scenes
+The OBS daemon's overlay synchronization worker compares the OBS-displayed
+video against recent capture thumbnails while OBS is streaming or recording.
+Consistent matches gradually adjust the input and scene overlay delay. The
+worker does not change the WebRTC delay or OBS's internal video buffer.
+Ambiguous or static scenes
 retain the last measured delay; disconnects and source restarts fall back to
 configured values.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `obs_auto_sync` | `true` | Measure video age and adjust overlay timing automatically. |
-| `obs_feed_delay_ms` | `1000` | Fixed holdback for the OBS feed. |
-| `obs_overlay_lag_ms` | `1700` | Additional fallback delay for overlays. |
-| `stream_delay_ms` | `1000` | Browser video holdback for smoother audio. |
+| `obs.auto_sync` | `true` | Measure video age and adjust overlay timing automatically. |
+| `obsfeed.delay_ms` | `1000` | Fixed holdback for the OBS feed. |
+| `obs.overlay_lag_ms` | `1700` | Additional fallback delay for overlays. |
+| `cystream.delay_ms` | `1000` | Browser video holdback for smoother audio. |
 
 `/api/stream_stats` reports effective stream and overlay measurements. A
 custom `?lag=<ms>` on the OBS input pane is a separate delay; remove manual
@@ -88,12 +89,12 @@ Optional safeguards are controlled by:
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `twitch_bitrate_kbps` | `6000` | OBS Simple-mode output bitrate. |
-| `twitch_restart_hours` | `24` | Restart long broadcasts; `0` disables. |
-| `twitch_no_signal_stop_minutes` | `10` | Stop after prolonged capture no-signal; `0` disables. |
-| `capture_freeze_seconds` | `120` | Reset a capture card whose image freezes while frames continue; `0` disables. |
-| `twitch_reboot_message` | Fixed text | Message sent on restart/reboot while streaming; empty disables. |
-| `twitch_goodbye_message` | Fixed text | Message before shutdown ends the stream; empty skips the message. |
+| `obs.bitrate_kbps` | `6000` | OBS Simple-mode output bitrate. |
+| `obs.restart_hours` | `24` | Restart long broadcasts; `0` disables. |
+| `obs.no_signal_stop_minutes` | `10` | Stop after prolonged capture no-signal; `0` disables. |
+| `uvc.freeze_seconds` | `120` | Reset a capture card whose image freezes while frames continue; `0` disables. |
+| `twitch.reboot_message` | Fixed text | Message sent on restart/reboot while streaming; empty disables. |
+| `twitch.goodbye_message` | Fixed text | Message before shutdown ends the stream; empty skips the message. |
 
 ## Twitch authorization, metadata, and clips
 
@@ -114,15 +115,15 @@ bot account. A rollback to a version that expects drive-stored tokens requires
 moving the files back.
 
 The bot changes title/category after a recognized game or hunt remains stable
-for `twitch_info_confirm_seconds` (default 60 seconds). `twitch_auto_info`
-enables this behavior, and `twitch_categories` maps game titles to category
+for `twitch.info_confirm_seconds` (default 60 seconds). `twitch.auto_info`
+enables this behavior, and `twitch.categories` maps game titles to category
 names or IDs when Twitch uses a different name. The previously applied pair is
 recorded in `twitch_channel.json`, so a restart does not reapply it. The bot
 does not continuously overwrite manual Twitch edits.
 
-When the hunt's possible-shiny stop fires, `twitch_auto_clip` can create a
+When the hunt's possible-shiny stop fires, `twitch.auto_clip` can create a
 30-second clip after the event reaches the delayed Twitch feed. The delay uses
-the effective OBS overlay delay plus `twitch_clip_delay_seconds` (default 10
+the effective OBS overlay delay plus `twitch.clip_delay_seconds` (default 10
 seconds). Clipping requires the `clips:edit` scope; authorize again if that
 scope was not approved.
 
@@ -138,7 +139,7 @@ Discord DMs by default. Messages from the channel owner, the authorized bot
 account, and StreamElements are excluded. Other bots are not excluded.
 
 Use owner-only `/twitch notifychat on:true` or `on:false` in DMs. The setting,
-`twitch_forward_chat`, is saved with the bot configuration on shutdown. When
+`twitch.forward_chat`, is saved with the bot configuration on shutdown. When
 enabled, forwarding runs both live and offline; when disabled, nothing is
 forwarded, even while live. It is independent of every `/llm switch` and
 requires neither OBS nor Twitch authorization to read chat. Authorize the
@@ -155,6 +156,6 @@ Discord deliveries are logged, not retried.
 The local web service hosts the viewer and API. Do not expose it directly
 without a reverse proxy and access controls. If proxying, preserve streaming
 and WebRTC transport behavior and allow the endpoints listed in
-[the API guide](development.md#http-api-and-streamelements). `webrtc_hosts`
+[the API guide](development.md#http-api-and-streamelements). `webrtc.hosts`
 advertises public viewer hosts; it does not replace firewall or proxy
 configuration.

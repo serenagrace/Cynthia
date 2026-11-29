@@ -1,0 +1,14 @@
+[Unit]
+Description=Cynthia Discord bot, managed by the recovery guardian
+After=network-online.target cynthia-guardian.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/srv/usr/cynthia
+Environment=CYNTHIA_GUARDIAN_SOCKET=/run/cynthia-guardian/guardian.sock
+ExecStart=/srv/usr/cynthia/env/bin/cynthia --config config.yaml --perms perms.yaml
+Restart=no
+KillMode=control-group
+TimeoutStopSec=310

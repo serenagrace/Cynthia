@@ -34,7 +34,89 @@ when Cynthia source/package files are modified or the checkout is not on
 `origin/master`; this is evaluated at startup against the local ref, so fetch
 the upstream branch before using it as a release check.
 
-## systemd and tmux example
+## Independent recovery guardian
+
+The guardian is an optional, separately supervised process. It watches the
+bot's event-loop heartbeat and capture progress, controls OBS directly, and
+holds lifecycle and stream-recovery intent in a private local state directory.
+It does not use Cynthia's manager or media-ring locks. Its systemd unit is
+separate from both the bot and OBS, so a bot restart does not itself stop OBS.
+
+The guardian allows 300 seconds for cleanup before terminating a stuck bot.
+After bounded local recovery attempts fail, it requests at most one automatic
+host reboot per hour; the limit is persisted across boots. An explicitly
+requested graceful reboot is handed to the guardian before cleanup, followed
+by a normal reboot and a forced attempt if normal reboot stalls. Forced reboot
+can lose unsaved data. A completely hung kernel or a shutdown that has already
+killed the guardian cannot be guaranteed to recover without a working hardware
+watchdog. Check the host's watchdog configuration independently; merely
+having `/dev/watchdog0` does not prove that it works.
+
+When live capture is unhealthy or its health is unknown, the guardian allows
+ten seconds for recovery, switches OBS to a self-contained BRB scene, and
+silences audio.
+After five minutes on BRB it stops the stream. If OBS cannot be controlled,
+the dedicated OBS service is stopped as a last resort. Following a reboot,
+only a confirmed prior live intent may resume, initially on BRB; an intentional
+shutdown or stream stop must not resume automatically. OBS and its WebSocket
+must be on the local host, and OBS must not be configured to start streaming
+automatically on launch. Scene and mute recovery is conservative when the
+guardian detects missing events or an intervention. OBS does not identify who
+caused an event: an operator action that exactly races a matching guardian
+change can be mistaken for the guardian's own action and overwritten during
+automatic restoration. Live output is rechecked before a managed reboot (or
+before emergency OBS containment); if it cannot be confirmed, automatic
+resume is disabled. Stream status is observed rather than transactional, so an
+external stop racing that last check and the host failure could be missed.
+
+### Installation and rollback
+
+The repository includes four **sample** units:
+`cynthia-guardian.service`, `cynthia-guardian-failed.service`,
+`cynthia-bot.service`, and `cynthia-obs.service`. Installing them is an
+operator action; changing the checkout does not replace an installed service.
+Guardian scripts and sample units require a repository checkout; they are not
+included in the Python wheel or source distribution.
+Plan a broadcast outage, back up the existing unit and configuration, and
+review the paths in each file. Set `User=` in the OBS unit to the account that
+owns the OBS profile and scene collection. The guardian and bot run as root;
+the OBS account still needs the headless-display permissions described below.
+Keep `.env` and all credentials in the working directory, never on the drive.
+
+Stop the old tmux-based unit and verify that its bot and OBS processes have
+exited before enabling these units: running both supervision schemes would
+create competing owners. Install all four reviewed files into
+`/etc/systemd/system/`, run `sudo systemctl daemon-reload`, then enable and
+start `cynthia-obs.service` and `cynthia-guardian.service`. The guardian starts
+`cynthia-bot.service`; do not separately enable an automatic bot restart loop.
+If systemd exhausts guardian restarts, the failed-guardian unit stops the
+dedicated OBS service and requests an automatic reboot under the same persistent
+hourly limit. During the cooldown, OBS remains stopped and operator
+intervention may be needed. If the persistent state is unreadable, the
+fallback requests an OBS stop but does not bypass the reboot limit.
+An intentional stop of the guardian is not a failure: stop the broadcast
+and OBS first.
+
+Check `sudo systemctl status cynthia-guardian cynthia-bot cynthia-obs` and
+`sudo /srv/usr/cynthia/env/bin/python -m tools.guardianctl status` from the
+checkout. After an intentional `/shutdown`, use
+`sudo /srv/usr/cynthia/env/bin/python -m tools.guardianctl start` from the
+checkout to permit the bot to start again. The guardian state lives under
+`/var/lib/cynthia-guardian/`, outside the drive; do not delete or edit it to
+bypass the reboot limit.
+
+If the failure helper stopped OBS and the host did not reboot, resolve the
+guardian failure and confirm it is healthy before manually starting
+`cynthia-obs.service`. The guardian does not restart the OBS unit after
+containment.
+
+To roll back, first stop the broadcast, then stop the guardian-managed bot,
+OBS, and guardian. Disable the two enabled guardian units and restore the
+previously backed-up tmux service. Start only one supervision scheme. Retain
+the guardian state and configuration backups; do not reset them as part of
+rollback.
+
+## Legacy systemd and tmux example
 
 `deploy/` provides sample systemd and tmux files. The service starts the bot in
 tmux and opens a second window for headless OBS:
@@ -115,7 +197,7 @@ host reboot was performed for the static-site deployment.
 
 ## Health and logs
 
-- Owner `/status` checks the configured `status_services`, configured
+- Owner `/status` checks the configured `bot.status_services`, configured
   `STATUS_HOSTS` (or its default hosts), and drive availability.
 - `/cynx status` checks the companion Pi separately; see
   [CyNX diagnostics](cynx.md#troubleshooting).
@@ -186,10 +268,10 @@ Bluetooth devices while the bot runs. The drop-in is under `/run`; the stock
 | --- | --- |
 | Bot exits at startup | Confirm `.env`, `config.yaml`, and `perms.yaml` exist; check the Python version and service log. |
 | Slash command missing | Check startup sync logs, guild `allowed_commands`, Discord permissions, and any command-specific privilege check. |
-| Macros are not saved | Check that `drive_path` or `DRIVE_PATH` points to a writable directory and the drive is enabled. |
+| Macros are not saved | Check that `bot.drive_path` or `DRIVE_PATH` points to a writable directory and the drive is enabled. |
 | Bluetooth does not pair | Open Change Grip/Order on the Switch, check adapter state and other Bluetooth users, and consult the [NXBT fork](https://github.com/serenagrace/nxbt). |
 | No capture video | Check the device with `v4l2-ctl`, user access, cables, and the UVC daemon log. |
-| OBS feed is absent | Confirm OBS is open (unless `obs_feed: always`), the configured UDP port matches, and the host has an NVIDIA GPU and `ffmpeg` with `h264_nvenc`. |
+| OBS feed is absent | Confirm OBS is open (unless `obsfeed.enabled: always`), the configured UDP port matches, and the host has an NVIDIA GPU and `ffmpeg` with `h264_nvenc`. |
 | Music cannot play | Check the bot is in the caller's voice channel, the command is enabled, and FFmpeg/Opus are installed. |
 
 For Switch and macro behavior see [Switch control](switch-control.md); for

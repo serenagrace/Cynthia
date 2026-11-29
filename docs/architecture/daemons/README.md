@@ -3,7 +3,7 @@
 ## What belongs here
 
 Daemon subclasses are process workers below `cynthia/daemons/`. At bot startup,
-`DMan` scans direct Python modules in this directory, imports them, finds
+`DMan` scans Python modules and packages in this directory, imports them, finds
 subclasses of `Daemon`, and constructs all discovered classes. Daemon behavior
 is therefore opt-out/configuration-driven rather than a manual registration
 list.
@@ -25,8 +25,11 @@ supports snapshots for restartable workers.
 | [`cystream.py` — `CYStream`](cystream.md) | Serve local video, audio, overlays, and status APIs. |
 | [`nxbt.py` — `NXBTDaemon`](nxbt.md) | Own the selected controller backend and macro playback. |
 | [`cynx.py` — `CyNXDaemon`](cynx.md) | Discover and manage the wired CyNX network session. |
+| [`obs/` — `OBSDaemon`](obs.md) | Own OBS control, layouts, recording, restream and overlay synchronization. |
+| [`twitch/` — `TwitchDaemon`](twitch.md) | Own Twitch API/authentication, chat, forwarding policy, metadata and clips. |
+| [`llm/` — `LLMDaemon`](llm.md) | Own model execution, filtering, memory, teaching and speech synthesis. |
 
-`dman.py`, `daemon.py`, and `frames.py` are support modules rather than
+`dman.py`, `daemon.py`, `service.py`, and `frames.py` are support modules rather than
 discovered daemon subclasses. They are documented separately because changes
 there affect every worker.
 
@@ -41,9 +44,19 @@ before changing process lifecycle or shared data.
 Use the base class and manager conventions rather than creating unmanaged
 processes. Pass only needed rings/arguments to `Daemon`, check the process
 namespace's `run` flag in worker loops, close sockets/processes/threads on
-shutdown, and use the shared `uns` namespace or queues for cross-process
-communication. Avoid treating a daemon manager proxy as a substitute for
-thread-safe ownership of sockets.
+shutdown. Use asynchronous operations for control requests and events; retain
+shared rings for high-volume media and small shared snapshots for readers.
+Avoid treating a daemon manager proxy as a substitute for thread-safe ownership
+of sockets. See [daemon IPC](ipc.md).
+
+`ServiceDaemon` provides a child-owned `ServiceContext`, an explicit operation
+registry, readiness and configuration updates. Declare required daemon names
+with `REQUIRES`; DMan rejects missing dependencies and cycles. Keep external
+service availability separate from IPC readiness. A missing OBS application
+must not prevent the Twitch service from receiving offline chat.
+
+Creating a cog or daemon, or adding substantial bot-process functionality,
+requires explicit user approval outside explicitly enabled autopilot mode.
 
 Add configuration defaults in `cynthia/context/defaults.py`, expose runtime
 changes through the appropriate service/command, and document the setting in

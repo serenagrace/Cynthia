@@ -7,16 +7,16 @@ worker; protocol client in `cynthia/utils/cynx.py`.
 
 `CyNXDaemon` is the sole owner of the bot-side CyNX command and macro sockets.
 It discovers the Pi on active IPv4 broadcast addresses, validates the offer,
-authenticates both channels, sends status heartbeats, and translates queued
-controller IPC requests into protocol calls. `NXBTDaemon` uses
-`CyNXController` as an adapter, so macro parsing and playback position remain
+authenticates both channels, sends status heartbeats, and translates direct
+controller IPC requests into protocol calls. `NXBTDaemon` uses its peer
+controller adapter, so macro parsing and playback position remain
 in the existing controller worker.
 
 ## IPC and delivery invariants
 
-`DMan` supplies an input queue, a manager-backed reply map, and a bounded error
-alert queue. The client process services no more than 32 queued IPC records per
-loop turn and owns all network sockets. A controller step uses the second,
+`DMan` supplies stable socket endpoints; NXBT sends commands directly to CyNX.
+The CyNX worker owns all network sockets, and notifications use the bounded
+child-to-bot event path. A controller step uses the second,
 sequential macro channel: one step is in flight, it must receive a matching
 session and step ID, and `accepted` must precede `completed`. The server's
 completion ledger lets the client resume the same session without replaying a
@@ -45,22 +45,23 @@ starting connection-loss recovery. Unexpected channel loss still uses the
 normal reconnect grace and recovery path.
 
 For intentional `disconnect` and `release`, a fresh, confident
-`change_grip_order` match adds `skip_cleanup: true` to the owner command. This
+`change_grip_order` or dimmed `afk_change_grip_order` match adds
+`skip_cleanup: true` to the owner command. This
 skips only menu-navigation inputs; the Pi still cancels active work,
 neutralizes input, and unbinds USB. Uncertain or stale CV omits the flag, and
 unexpected network-loss recovery is unchanged.
 
 ## Configuration and extension
 
-`cynx_enabled`, `cynx_auto_connect`, command/macro ports, heartbeat/discovery timing, and
+`cynx.enabled`, `cynx.auto_connect`, command/macro ports, heartbeat/discovery timing, and
 `CYNX_PASSPHRASE` are supplied to this daemon from `Context`. Discovery is LAN
 broadcast, not a configured static host. Do not log the shared passphrase; the
 error relay redacts it and remembers up to 256 error IDs per worker run. New
 error events continue to enter local logs; owner alerts throttle identical
-messages for 60 seconds, and the manager-backed alert queue is bounded to 100
-items.
+messages for 60 seconds, and the child-owned notification queue is bounded to
+100 items.
 
-`cynx_auto_connect` controls initial USB intent, not network discovery.
+`cynx.auto_connect` controls initial USB intent, not network discovery.
 Manual connect/disconnect updates that intent; explicitly connected controllers
 can still recover from a later network interruption.
 

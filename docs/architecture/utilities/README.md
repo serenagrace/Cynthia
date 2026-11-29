@@ -28,9 +28,12 @@ files, never on the Drive.
 | `cynthia/utils/nxbt_utils.py` | Controller setup/cleanup, macro parsing and input execution support. |
 | `cynthia/utils/cynx.py` | CyNX discovery, authenticated clients, and step protocol. |
 | `cynthia/utils/streamcfg.py` | Shared capture/stream configuration and no-signal checks. |
-| `cynthia/utils/obs.py`, `obslayout.py` | OBS websocket state and layout helpers. |
+| `cynthia/utils/ipc.py` | Bounded asynchronous local requests/replies and peer failure handling. |
 | `cynthia/utils/music.py` | Per-guild music manager/player access. |
-| `cynthia/utils/twitchapi.py`, `twitchchat.py` | Twitch API and chat clients. |
+
+OBS and Twitch clients/layout code now live with their owners under
+`cynthia/daemons/obs/` and `cynthia/daemons/twitch/`. The complete local model
+system lives under `cynthia/daemons/llm/`.
 | `cynthia/utils/encounters.py` | Encounter timing/logging used by Switch hunting. |
 | `cynthia/utils/strings.py`, `snowflake.py`, `types.py`, `embeds.py` | Shared formatting, Discord types/IDs, and embed helpers. |
 | `cynthia/utils/log.py`, `logger.py` | Logging setup and shared log helpers. |

@@ -2,10 +2,10 @@
 
 import asyncio
 import logging
-import multiprocessing
 import os
 import time
-from queue import Empty
+from collections import deque
+from queue import Empty, Queue
 
 import nxbt
 
@@ -23,6 +23,7 @@ from cynthia.utils.encounters import (
     average_interval_ms,
     marker_line,
 )
+from cynthia.utils.ipc import DaemonUnavailable
 from cynthia.utils.log import setup_logging
 from cynthia.utils.nxbt_utils import (
     Macro,
@@ -39,15 +40,55 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
 
+class WorkerState:
+    """Keep control state local while publishing read-only snapshots."""
+
+    def __init__(self, snapshot):
+        object.__setattr__(self, "_snapshot", snapshot)
+        for key in (
+            "done",
+            "loop",
+            "connect",
+            "disconnect",
+            "connected",
+            "backend",
+            "requested_backend",
+            "allow_auto_cynx",
+            "playing",
+            "pause",
+            "stop",
+            "epoch",
+        ):
+            object.__setattr__(self, key, getattr(snapshot, key))
+
+    @property
+    def run(self):
+        return self._snapshot.run
+
+    def __setattr__(self, key, value):
+        object.__setattr__(self, key, value)
+        setattr(self._snapshot, key, value)
+
+
+PeerController = CyNXController
+
+
 class NXBTDaemon(Daemon):
     """Execute queued macros through CyNX USB or NXBT Bluetooth."""
 
+    PERSISTED_STATE = ("encounter_state",)
     POLL_RATE = 0.5
     GRACE_PERIOD = 5.0
     WATCHDOG_DEFAULT_TIMEOUT = 60 * 10
     ENCOUNTER_GRACE = 5.0
     WATCHDOG_AVERAGE_FACTOR = 2
+    # Cleanup may wait 20s for the CyNX disconnect acknowledgment
+    WORKER_STOP_SECONDS = 25
     WATCHDOG_MIN_SAMPLES = 15
+    IPC_SERVICE = True
+    WORKER_IPC = True
+    CONFIG_SECTION = "nxbt"
+    OPTIONAL_PEERS = ("CyNXDaemon", "CVDaemon")
 
     @staticmethod
     def watchdog_timeout(drive, log_name):
@@ -78,17 +119,18 @@ class NXBTDaemon(Daemon):
 
     def __init__(self, dman):
         """Create daemon state, its work queue, and the worker process."""
-        self.cynx_requests = getattr(dman, "cynx_requests", None)
-        self.cynx_replies = getattr(dman, "cynx_replies", None)
 
-        def loop(ns, uns, tqueue, macro_tree, drive):
+        def loop(snapshot, uns, drive):
             """Run the NXBT worker process until its shared run flag clears."""
+            ns = self._control = WorkerState(snapshot)
+            tqueue = Queue()
+            macro_tree = {}
             logger = logging.getLogger(__name__)
             steps_logger = logging.getLogger(f"{__name__}.steps")
             setup_logging()
             bluetooth = None
             nx = None
-            pi = CyNXController(self.cynx_requests, self.cynx_replies, uns)
+            pi = PeerController(self.context, uns)
             controller = None
             playing_gen = None
             playing = None
@@ -128,9 +170,7 @@ class NXBTDaemon(Daemon):
                 nonlocal nx, bluetooth, controller
                 select_backend(name)
                 if name == "cynx":
-                    result = await cynx_request(
-                        self.cynx_requests, self.cynx_replies, "connect", timeout=20
-                    )
+                    result = await cynx_request(self.context, "connect", timeout=20)
                     nx, controller = pi, 0
                     connected = bool(result.get("switch_connected"))
                     if connected:
@@ -139,9 +179,7 @@ class NXBTDaemon(Daemon):
                 if getattr(uns, "cynx_network_connected", False) and (
                     getattr(uns, "cynx_status", {}).get("spoofing")
                 ):
-                    await cynx_request(
-                        self.cynx_requests, self.cynx_replies, "disconnect", timeout=20
-                    )
+                    await cynx_request(self.context, "disconnect", timeout=20)
                 if bluetooth is None:
                     bluetooth = nxbt.Nxbt()
                 nx = bluetooth
@@ -151,9 +189,7 @@ class NXBTDaemon(Daemon):
             async def disconnect_backend():
                 nonlocal controller
                 if ns.backend == "cynx":
-                    await cynx_request(
-                        self.cynx_requests, self.cynx_replies, "disconnect", timeout=20
-                    )
+                    await cynx_request(self.context, "disconnect", timeout=20)
                     controller = None
                     return True
                 return await nxbt_disconnect(nx, controller, uns=uns)
@@ -181,7 +217,9 @@ class NXBTDaemon(Daemon):
                         "CyNX disconnected; resumed controller playback over Bluetooth."
                     )
                     uns.nxbt_connection_lost = False
+                    self._connect_failed = False
                     uns.controller_error = ""
+                    await self.context.notify(uns.controller_notice, alert=True)
                     return True
                 select_backend("none")
                 ns.pause = True
@@ -189,9 +227,11 @@ class NXBTDaemon(Daemon):
                 playing_gen = None
                 controller = None
                 uns.nxbt_connection_lost = True
+                self._connect_failed = True
                 uns.controller_error = (
                     "CyNX disconnected and Bluetooth fallback failed."
                 )
+                await self.context.notify(uns.controller_error, alert=True)
                 return False
 
             def sync_hunt_marker(shutdown=False):
@@ -261,10 +301,12 @@ class NXBTDaemon(Daemon):
                         uns.controller_error = ""
                         uns.nxbt_connection_lost = False
                         uns.nxbt_connect_failed = False
+                        self._connect_failed = False
                         return True
                     else:
                         # Never connected, so this isn't a lost connection
                         uns.nxbt_connect_failed = True
+                        self._connect_failed = True
                         logger.error("Couldn't connect the controller.")
                         if name == "nxbt" and nx is not None:
                             await nxbt_disconnect(nx, controller, uns=uns)
@@ -308,6 +350,7 @@ class NXBTDaemon(Daemon):
                         if now - disconnected_since >= NXBTDaemon.GRACE_PERIOD:
                             disconnected_since = None
                             uns.nxbt_connection_lost = True
+                            self._connect_failed = True
                             uns.controller_error = "Bluetooth controller disconnected."
                             logger.error("Connection lost, disconnecting controller.")
                             await nxbt_disconnect(nx, controller, uns=uns)
@@ -318,6 +361,9 @@ class NXBTDaemon(Daemon):
                             playing_gen = None
                             ns.epoch += 1
                             ns.stop = True
+                            await self.context.notify(
+                                "Bluetooth controller disconnected.", alert=True
+                            )
                         else:
                             await asyncio.sleep(NXBTDaemon.POLL_RATE)
                         return True
@@ -349,8 +395,13 @@ class NXBTDaemon(Daemon):
                     elif now - watchdog_since >= watchdog_timeout:
                         logger.warning("Watchdog triggered, restarting macro.")
                         playing_gen = playing.walk()
-                        uns.watchdog_triggered = True
-                        # The flag above is cleared once reported; these persist
+                        asyncio.create_task(
+                            self.context.notify(
+                                "Hunt watchdog triggered: no encounter for too long, "
+                                "restarted the current macro.",
+                                alert=True,
+                            )
+                        )
                         uns.watchdog_count = getattr(uns, "watchdog_count", 0) + 1
                         uns.watchdog_at = now
                         watchdog_since = now
@@ -359,12 +410,12 @@ class NXBTDaemon(Daemon):
 
                 # Loop the macro from the start a grace period after an encounter
                 if (
-                    uns.encounter_reset
+                    self._encounter_reset
                     and ns.loop
                     and ns.connected
                     and not ns.pause
                     and not ns.stop
-                    and not uns.nxbt_daemon_stop
+                    and not self._encounter_active
                     and playing_gen is not None
                 ):
                     if last_encounter != reset_seen_encounter:
@@ -392,14 +443,16 @@ class NXBTDaemon(Daemon):
                             _input = next(playing_gen)
                             steps_logger.debug(f"Playing {str(_input)}")
                             try:
-                                next_step = await _input.play(nx, controller, uns=uns)
+                                next_step = await _input.play(
+                                    nx, controller, uns=uns, peer=self.context
+                                )
                             except CyNXUnavailable as error:
                                 if not await fallback(error.ready_at):
                                     return
                                 next_step = None
                                 if not error.completed:
                                     next_step = await _input.play(
-                                        nx, controller, uns=uns
+                                        nx, controller, uns=uns, peer=self.context
                                     )
                             if next_step is not None:
                                 playing_gen = next_step.walk()
@@ -420,6 +473,7 @@ class NXBTDaemon(Daemon):
                                 f"Controller playback stopped: {error}"
                             )
                             playing_gen = None
+                            await self.context.notify(uns.controller_notice, alert=True)
                         return
                 elif playing_gen is not None:
                     ns.playing = False
@@ -462,6 +516,7 @@ class NXBTDaemon(Daemon):
                 nonlocal playing_gen
                 Macro.bind_macro_tree(macro_tree)
                 load_macros(drive)
+                self._queue = tqueue
                 try:
                     os.setpriority(os.PRIO_PROCESS, 0, -20)
                 except PermissionError:
@@ -483,24 +538,27 @@ class NXBTDaemon(Daemon):
                     if ns.pause or not ns.connected:
                         await asyncio.sleep(NXBTDaemon.POLL_RATE)
                         continue
-                    if uns.nxbt_daemon_stop:
+                    if self._encounter_active:
                         await Macro("hold c").play(nx, controller)
                         ns.pause = True
                         continue
                     await play_next()
                 await cleanup()
 
-            asyncio.run(main_task())
+            try:
+                asyncio.run(main_task())
+            finally:
+                self._queue = None
 
-        self.tqueue = multiprocessing.Queue()
-        macro_tree = dman.manager.dict()
-        Macro.bind_macro_tree(macro_tree)
-        super().__init__(dman, self.tqueue, macro_tree, dman.drive)
+        Macro.bind_macro_tree({})
+        load_macros(dman.drive)
+        super().__init__(dman, dman.drive)
         self.ns.done = False
         self.ns.loop = False
         self.ns.connect = False
         self.ns.disconnect = False
         self.uns.nxbt_daemon_stop = False
+        self.ns.encounter_state = {"active": False, "ids": []}
         self.uns.pressed_buttons = []
         self.ns.connected = False
         self.ns.backend = "none"
@@ -513,7 +571,6 @@ class NXBTDaemon(Daemon):
         self.uns.controller_notice = ""
         self.uns.nxbt_connection_lost = False
         self.uns.nxbt_connect_failed = False
-        self.uns.watchdog_triggered = False
         self.uns.watchdog_count = 0
         self.uns.watchdog_at = None
         # Ternary branches that mean the macro got lost and is recovering
@@ -527,8 +584,6 @@ class NXBTDaemon(Daemon):
             dman.context.config.get("encounter_reset", True)
         )
         self.uns.last_encounter_time = None
-        self.uns.match_scene_id = None
-        self.uns.scene_matched = False
         self.ns.playing = False
         self.ns.pause = True
         self.ns.stop = False
@@ -536,88 +591,232 @@ class NXBTDaemon(Daemon):
         self.loop = loop
         self.start(daemon=False)
 
-    def queue(self, macro):
-        """Add a macro definition to the playback queue."""
-        self.tqueue.put((self.ns.epoch, str(macro)))
+    @property
+    def operations(self):
+        return {
+            "queue": self.queue,
+            "stop": self.stop,
+            "pause": self.pause,
+            "unpause": self.unpause,
+            "set_loop": self.set_loop,
+            "connect": self.connect,
+            "disconnect": self.disconnect,
+            "clear_queue": self.clear_queue,
+            "define_macro": self.define_macro,
+            "encounter": self.encounter,
+            "status": self.status,
+        }
 
-    def stop(self):
-        """Stop playback, pause execution, and invalidate everything queued."""
-        self.ns.epoch += 1
-        self.ns.stop = True
+    async def status(self):
+        result = await self.worker_status()
+        control = getattr(self, "_control", None) if self._queue is not None else None
+        return {
+            **result,
+            "connected": bool(control and control.connected),
+            "paused": bool(control is None or control.pause),
+            "playing": bool(control and control.playing),
+            "backend": control.backend if control is not None else "none",
+        }
+
+    async def initialize_control(self):
+        self._queue = None
+        state = self.ns.encounter_state
+        self._encounter_active = bool(state["active"])
+        self._encounter_ids = deque(state["ids"], maxlen=256)
+        self._connect_failed = False
+        self.uns.nxbt_daemon_stop = self._encounter_active
+        self._apply_live_settings()
+
+    def _apply_live_settings(self):
+        config = self.context.config
+        self._encounter_reset = bool(config.get("encounter_reset", True))
+        self.context.failsafe_macros = [
+            str(name).replace("-", "_")
+            for name in config.get("failsafe_macros", None) or []
+        ]
+        self.uns.encounter_reset = self._encounter_reset
+        self.uns.failsafe_macros = self.context.failsafe_macros
+
+    async def configured(self, previous):
+        self._apply_live_settings()
+        hot = {"encounter_reset", "failsafe_macros"}
+        old = self._applied_worker_settings.get("nxbt", {}) or {}
+        settings = self.context.config.dict()
+        new = settings.get("nxbt", {}) or {}
+        old_auto = (self._applied_worker_settings.get("cynx", {}) or {}).get(
+            "auto_connect"
+        )
+        new_auto = (settings.get("cynx", {}) or {}).get("auto_connect")
+        return {
+            "restart_required": {k: v for k, v in old.items() if k not in hot}
+            != {k: v for k, v in new.items() if k not in hot}
+            or old_auto != new_auto
+        }
+
+    def worker_arguments(self):
+        self.ns.connected = False
+        self.ns.backend = "none"
+        self.ns.playing = False
         self.ns.pause = True
+        self.ns.stop = False
         self.ns.loop = False
-        if self.cynx_requests is not None:
-            self.cynx_requests.put({"id": None, "command": "stop"})
+        self.ns.connect = False
+        self.ns.disconnect = False
+        self.ns.epoch += 1
+        self.uns.controller_backend = "none"
+        old = self._applied_worker_settings.get("cynx", {}) or {}
+        new = self.context.config.dict().get("cynx", {}) or {}
+        if old.get("auto_connect") != new.get("auto_connect"):
+            self.ns.allow_auto_cynx = bool(
+                self.context.config.get("cynx_auto_connect", True)
+            )
+        return self._args
 
-    def unpause(self):
-        """Resume playback and clear pending stop notifications."""
-        self.ns.pause = False
+    async def restart_worker(self):
+        result = await super().restart_worker()
+        desired = self.context.config.dict().get("cynx", {}) or {}
+        applied = dict(self._applied_worker_settings.get("cynx", {}) or {})
+        if "auto_connect" in desired:
+            applied["auto_connect"] = desired["auto_connect"]
+        else:
+            applied.pop("auto_connect", None)
+        self._applied_worker_settings["cynx"] = applied
+        pending = (await self.configured(self.context.config.dict()))[
+            "restart_required"
+        ]
+        self.ns.configuration_pending = pending
+        if not pending:
+            self.ns.config_revision = getattr(self.ns, "desired_revision", 0)
+        return {**result, "restart_required": pending}
+
+    async def _ready_control(self):
+        if self._queue is None or self._worker_restarting or self._worker.done():
+            raise DaemonUnavailable("Controller worker is not ready.")
+        return self._control
+
+    async def queue(self, macro):
+        state = await self._ready_control()
+        if not isinstance(macro, str):
+            raise ValueError("Macro must be text.")
+        self._queue.put((state.epoch, macro))
+
+    async def define_macro(self, name, macro):
+        await self._ready_control()
+        if not isinstance(name, str) or not isinstance(macro, str):
+            raise ValueError("Macro name and definition must be text.")
+        key = name.lower()
+        previous = Macro._macro_tree.get(key)
+        Macro._macro_tree[key] = macro
+        try:
+            save_macros(self.context.drive)
+        except BaseException:
+            if previous is None:
+                Macro._macro_tree.pop(key, None)
+            else:
+                Macro._macro_tree[key] = previous
+            raise
+
+    async def encounter(self, event_id, active):
+        await self._ready_control()
+        if not isinstance(event_id, str) or not isinstance(active, bool):
+            raise ValueError("Invalid encounter event.")
+        if event_id not in self._encounter_ids:
+            self._encounter_ids.append(event_id)
+            self._encounter_active = active
+            self.ns.encounter_state = {
+                "active": active,
+                "ids": list(self._encounter_ids),
+            }
+            self.uns.nxbt_daemon_stop = active
+        return {"active": self._encounter_active}
+
+    async def stop(self):
+        state = await self._ready_control()
+        state.epoch += 1
+        state.stop = True
+        state.pause = True
+        state.loop = False
+        try:
+            await cynx_request(self.context, "stop", timeout=10)
+        except (CyNXError, OSError):
+            logger.debug("CyNX stop unavailable", exc_info=True)
+
+    async def unpause(self):
+        state = await self._ready_control()
+        state.pause = False
+        self._encounter_active = False
+        self.ns.encounter_state = {"active": False, "ids": list(self._encounter_ids)}
         self.uns.nxbt_daemon_stop = False
-        self.uns.messaged = False
 
-    def pause(self):
-        """Pause playback without clearing the queue."""
-        self.ns.pause = True
+    async def pause(self):
+        state = await self._ready_control()
+        state.pause = True
 
-    def set_loop(self, *, loop=True):
-        """Set whether completed macros are added back to the queue."""
-        self.ns.loop = loop
+    async def set_loop(self, *, loop=True):
+        state = await self._ready_control()
+        state.loop = loop
         if loop:
-            self.ns.pause = True
+            state.pause = True
 
     async def connect(self, backend=None):
         """Request a controller connection and wait for its result."""
+        state = await self._ready_control()
         if backend is not None and backend not in ("cynx", "nxbt"):
             raise ValueError("Unknown controller backend.")
-        if self.ns.connected:
-            if backend is None or self.ns.backend == backend:
+        if state.connected:
+            if backend is None or state.backend == backend:
                 return True
-            self.stop()
+            await self.stop()
             if not await self.disconnect():
                 return False
-        self.ns.requested_backend = backend or "auto"
-        self.ns.allow_auto_cynx = backend != "nxbt"
-        self.ns.connect = True
+        state.requested_backend = backend or "auto"
+        state.allow_auto_cynx = backend != "nxbt"
+        state.connect = True
         self.uns.nxbt_connect_failed = False
         self.uns.nxbt_connection_lost = False
+        self._connect_failed = False
 
         try:
             async with asyncio.timeout(30):
-                while not (
-                    self.ns.connected
-                    or self.uns.nxbt_connect_failed
-                    or self.uns.nxbt_connection_lost
-                ):
+                while not (state.connected or self._connect_failed):
                     await asyncio.sleep(5)
         except TimeoutError:
+            state.connect = False
             return False
-        return self.ns.connected
+        except asyncio.CancelledError:
+            state.connect = False
+            raise
+        return state.connected
 
     async def disconnect(self, backend=None):
         """Request a controller disconnection and wait for completion."""
-        if backend == "cynx" and self.ns.backend != "cynx":
+        state = await self._ready_control()
+        if backend == "cynx" and state.backend != "cynx":
             try:
-                await cynx_request(
-                    self.cynx_requests, self.cynx_replies, "disconnect", timeout=20
-                )
+                await cynx_request(self.context, "disconnect", timeout=20)
                 return True
             except (OSError, CyNXError):
                 return False
-        if backend == "nxbt" and self.ns.backend != "nxbt":
+        if backend == "nxbt" and state.backend != "nxbt":
             return True
-        self.ns.allow_auto_cynx = False
-        self.stop()
-        if (
-            self.ns.backend != "cynx" or not self.ns.connected
-        ) and self.cynx_requests is not None:
-            self.cynx_requests.put({"id": None, "command": "disconnect"})
-        self.ns.disconnect = True
+        state.allow_auto_cynx = False
+        await self.stop()
+        if state.backend != "cynx" or not state.connected:
+            try:
+                await cynx_request(self.context, "disconnect", timeout=20)
+            except (OSError, CyNXError):
+                pass
+        state.disconnect = True
         try:
             async with asyncio.timeout(45):
-                while self.ns.connected:
+                while state.connected:
                     await asyncio.sleep(1)
         except TimeoutError:
+            state.disconnect = False
             return False
+        except asyncio.CancelledError:
+            state.disconnect = False
+            raise
         return True
 
     @property
@@ -632,12 +831,13 @@ class NXBTDaemon(Daemon):
 
     async def clear_queue(self):
         """Stop playback, wait for the queue to clear, and resume the daemon."""
-        self.stop()
+        state = await self._ready_control()
+        await self.stop()
         try:
             async with asyncio.timeout(30):
-                while self.ns.stop:
+                while state.stop:
                     await asyncio.sleep(1)
         except TimeoutError:
             return False
-        self.unpause()
+        await self.unpause()
         return True

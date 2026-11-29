@@ -8,12 +8,12 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from aiohttp import web
 
-import cynthia.utils.twitchapi as twitchapi
-from cynthia.bot.cogs.twitchinfo import ChannelInfoTracker, TwitchInfoCog
+import cynthia.daemons.twitch.api as twitchapi
+from cynthia.daemons.twitch import ChannelInfoTracker, TwitchDaemon
+from cynthia.daemons.twitch.api import TwitchAPI
+from cynthia.daemons.twitch.chat import TwitchChat
 from cynthia.utils.drive import Drive
 from cynthia.utils.namespace import Namespace
-from cynthia.utils.twitchapi import TwitchAPI
-from cynthia.utils.twitchchat import TwitchChat
 
 
 def confirmed(tracker, game, hunt, start):
@@ -65,12 +65,16 @@ def test_tracker_only_changes_the_channel_for_a_new_game_or_hunt():
 
 
 def make_cog(tmp_path, ns, hunt=None, api=None, config=None):
-    cog = TwitchInfoCog.__new__(TwitchInfoCog)
-    cog.bot = SimpleNamespace(
-        dman=SimpleNamespace(running_daemons={"CVDaemon": SimpleNamespace(ns=ns)}),
+    cog = TwitchDaemon.__new__(TwitchDaemon)
+    cog.context = SimpleNamespace(
+        namespaces={"CVDaemon": ns},
         args=SimpleNamespace(hunt=hunt),
         drive=Drive(tmp_path),
         config=config or {},
+        uns=SimpleNamespace(),
+        env={},
+        request=AsyncMock(return_value={"streaming": True}),
+        notify=AsyncMock(),
     )
     cog.api = api
     cog.tracker = ChannelInfoTracker(60)
@@ -83,16 +87,14 @@ def test_unloading_after_daemon_shutdown_still_cancels_pending_clip(error):
         def __setattr__(self, key, value):
             raise error("Manager already stopped")
 
-    cog = TwitchInfoCog.__new__(TwitchInfoCog)
-    cog.bot = SimpleNamespace(dman=SimpleNamespace(uns=ClosedNamespace()))
-    cog.check = SimpleNamespace(cancel=Mock())
-    cog.publish_live = SimpleNamespace(cancel=Mock())
-    cog.clip_task = SimpleNamespace(cancel=Mock())
-    cog.chat_task = cog.forward_task = None
-    asyncio.run(cog.cog_unload())
-    cog.check.cancel.assert_called_once()
-    cog.publish_live.cancel.assert_called_once()
-    cog.clip_task.cancel.assert_called_once()
+    async def run():
+        cog = TwitchDaemon.__new__(TwitchDaemon)
+        cog.context = SimpleNamespace(uns=ClosedNamespace())
+        cog.clip_task = asyncio.create_task(asyncio.Event().wait())
+        await cog.shutdown()
+        assert cog.clip_task.cancelled()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("live", [False, True])
@@ -112,23 +114,24 @@ def test_chat_forwarding_uses_only_its_switch_and_excludes_accounts(
         delivered = asyncio.Event()
         messages = []
 
-        async def send(embed):
-            messages.append(embed)
+        async def send(message):
+            messages.append(message)
             if len(messages) == 2:
                 delivered.set()
 
-        bot = SimpleNamespace(
+        context = SimpleNamespace(
             env={"TWITCH_CHANNEL": "#Streamer"},
             config=Namespace({"twitch_forward_chat": enabled, "llm_enabled": False}),
             drive=Drive(tmp_path),
-            messenger=SimpleNamespace(msg_owner=AsyncMock(side_effect=send)),
-            wait_until_ready=AsyncMock(),
-            obs=SimpleNamespace(status=Mock(return_value={"streaming": live})),
+            notify=AsyncMock(side_effect=send),
+            request=AsyncMock(return_value={"streaming": live}),
+            uns=SimpleNamespace(),
         )
-        cog = TwitchInfoCog(bot)
+        cog = TwitchDaemon.__new__(TwitchDaemon)
+        cog.context = context
+        await cog.initialize()
         cog.api = SimpleNamespace(login="owner")
-        bot.twitch_chat_api = SimpleNamespace(login="CyNtHiABoT", authorized=False)
-        cog.sync_chat_forwarding()
+        cog.bot_api = SimpleNamespace(login="CyNtHiABoT", authorized=False)
         await asyncio.sleep(0)
         message = {"login": "viewer", "user": "Viewer", "text": "hello"}
         if enabled:
@@ -145,21 +148,26 @@ def test_chat_forwarding_uses_only_its_switch_and_excludes_accounts(
                 )
             readers[0].handle(":tmi.twitch.tv CLEARCHAT #streamer")
             await asyncio.wait_for(delivered.wait(), 1)
-            assert [embed.title for embed in messages] == [
+            assert [message["title"] for message in messages] == [
                 "Twitch chat: nightbot",
                 "Twitch chat: viewer",
             ]
-            assert all(embed.description == "@everyone hello" for embed in messages)
-            assert all(embed.footer.text == "#Streamer" for embed in messages)
+            assert all(
+                message["description"] == "@everyone hello" for message in messages
+            )
+            assert all(message["footer"]["text"] == "#Streamer" for message in messages)
+            assert all(
+                message["url"] == "https://twitch.tv/Streamer" for message in messages
+            )
         else:
-            assert not readers
+            # Overlay/LLM still share one reader while DMs are disabled.
+            assert len(readers) == 1
             cog.queue_chat("message", message)
             await asyncio.sleep(0)
             assert not messages
-        bot.obs.status.assert_not_called()
+        context.request.assert_not_awaited()
         pending = [task for task in (cog.chat_task, cog.forward_task) if task]
-        bot.config.set("twitch_forward_chat", False)
-        cog.sync_chat_forwarding()
+        await cog.shutdown()
         await asyncio.gather(*pending, return_exceptions=True)
         assert all(task.cancelled() for task in pending)
 
@@ -175,38 +183,28 @@ def test_chat_forwarding_toggle_discards_pending_messages_and_unloads(
     monkeypatch.setattr(TwitchChat, "run", read)
 
     async def run():
-        ready = asyncio.Event()
         delivered = asyncio.Event()
-        bot = SimpleNamespace(
+        context = SimpleNamespace(
             env={"TWITCH_CHANNEL": "streamer"},
             config=Namespace({}),
             drive=Drive(tmp_path),
-            messenger=SimpleNamespace(
-                msg_owner=AsyncMock(side_effect=lambda _: delivered.set())
-            ),
-            wait_until_ready=ready.wait,
-            dman=SimpleNamespace(uns=SimpleNamespace()),
+            notify=AsyncMock(side_effect=lambda _: delivered.set()),
+            uns=SimpleNamespace(),
         )
-        cog = TwitchInfoCog(bot)
-        cog.check = SimpleNamespace(start=Mock(), cancel=Mock())
-        cog.publish_live = SimpleNamespace(start=Mock(), cancel=Mock())
-        await cog.cog_load()
+        cog = TwitchDaemon.__new__(TwitchDaemon)
+        cog.context = context
+        await cog.initialize()
         cog.queue_chat("message", {"login": "viewer", "user": "V", "text": "old"})
-        await asyncio.sleep(0)
-        bot.messenger.msg_owner.assert_not_awaited()
-        old_tasks = (cog.chat_task, cog.forward_task)
-        bot.config.set("twitch_forward_chat", False)
-        cog.sync_chat_forwarding()
+        old_tasks = (cog.forward_task,)
+        cog.sync_forwarding(on=False)
         await asyncio.gather(*old_tasks, return_exceptions=True)
-        bot.config.set("twitch_forward_chat", True)
-        cog.sync_chat_forwarding()
-        ready.set()
+        cog.sync_forwarding(on=True)
         cog.queue_chat("message", {"login": "viewer", "user": "V", "text": "new"})
         await asyncio.wait_for(delivered.wait(), 1)
-        assert bot.messenger.msg_owner.await_count == 1
-        assert bot.messenger.msg_owner.await_args.args[0].description == "new"
+        assert context.notify.await_count == 1
+        assert context.notify.await_args.args[0]["description"] == "new"
         pending = (cog.chat_task, cog.forward_task)
-        await cog.cog_unload()
+        await cog.shutdown()
         assert all(task.cancelled() for task in pending)
 
     asyncio.run(run())
@@ -221,29 +219,29 @@ def test_chat_forwarding_survives_a_failed_discord_delivery(tmp_path, monkeypatc
     async def run():
         delivered = asyncio.Event()
 
-        async def send(embed):
-            if embed.description == "first":
+        async def send(message):
+            if message["description"] == "first":
                 raise RuntimeError("Discord unavailable")
             delivered.set()
 
-        bot = SimpleNamespace(
+        context = SimpleNamespace(
             env={"TWITCH_CHANNEL": "streamer"},
             config=Namespace({}),
             drive=Drive(tmp_path),
-            wait_until_ready=AsyncMock(),
-            messenger=SimpleNamespace(msg_owner=AsyncMock(side_effect=send)),
+            notify=AsyncMock(side_effect=send),
+            uns=SimpleNamespace(),
         )
-        cog = TwitchInfoCog(bot)
-        cog.sync_chat_forwarding()
+        cog = TwitchDaemon.__new__(TwitchDaemon)
+        cog.context = context
+        await cog.initialize()
         for text in ("first", "second"):
             cog.queue_chat(
                 "message", {"login": "viewer", "user": "Viewer", "text": text}
             )
         await asyncio.wait_for(delivered.wait(), 1)
-        assert bot.messenger.msg_owner.await_count == 2
+        assert context.notify.await_count == 2
         pending = (cog.chat_task, cog.forward_task)
-        bot.config.set("twitch_forward_chat", False)
-        cog.sync_chat_forwarding()
+        await cog.shutdown()
         await asyncio.gather(*pending, return_exceptions=True)
 
     asyncio.run(run())
@@ -460,7 +458,7 @@ def test_create_clip_reports_unconfirmed_publication(tmp_path, monkeypatch):
 def test_clipping_needs_a_new_authorization_without_the_clip_scope(
     tmp_path, monkeypatch
 ):
-    from cynthia.utils.twitchapi import TwitchAuthError
+    from cynthia.daemons.twitch.api import TwitchAuthError
 
     monkeypatch.chdir(tmp_path)
     api = TwitchAPI("client", None)
@@ -546,7 +544,7 @@ def test_tokens_use_working_directory_not_drive(tmp_path, monkeypatch):
 def test_bot_chat_without_scope_requests_bot_authorization(tmp_path, monkeypatch):
     import pytest
 
-    from cynthia.utils.twitchapi import TwitchAuthError
+    from cynthia.daemons.twitch.api import TwitchAuthError
 
     monkeypatch.chdir(tmp_path)
     bot = TwitchAPI("client", None, chat=True)
@@ -570,10 +568,10 @@ def test_cog_clips_a_new_shiny_once_it_reaches_the_live_stream(tmp_path):
 
     uns = SimpleNamespace(nxbt_daemon_stop=True)
     cog = make_cog(tmp_path, None, hunt="cresselia", api=FakeAPI())
-    cog.bot.dman.uns = uns
-    cog.bot.config = {"twitch_clip_delay_seconds": 0}
+    cog.context.uns = uns
+    cog.context.config = {"twitch_clip_delay_seconds": 0}
     assert cog.clip_delay() == 0
-    cog.bot.config = {
+    cog.context.config = {
         "obs_feed_delay_ms": 1000,
         "obs_overlay_lag_ms": 1700,
         "twitch_clip_delay_seconds": 10,
@@ -582,9 +580,7 @@ def test_cog_clips_a_new_shiny_once_it_reaches_the_live_stream(tmp_path):
     uns.obs_overlay_sync = {"delay_ms": 3400, "at": time.monotonic()}
     assert cog.clip_delay() == 13.4
     uns.obs_overlay_sync = None
-    cog.bot.config = {"twitch_clip_delay_seconds": 0}
-    cog.bot.obs = Mock(status=Mock(return_value={"streaming": True}))
-    cog.bot.messenger = SimpleNamespace(msg_owner=AsyncMock())
+    cog.context.config = {"twitch_clip_delay_seconds": 0}
     cog.shiny_seen = None
     cog.clip_task = None
 
@@ -604,12 +600,12 @@ def test_cog_clips_a_new_shiny_once_it_reaches_the_live_stream(tmp_path):
     asyncio.run(run())
 
     assert clips == ["Shiny Cresselia!"]
-    text = cog.bot.messenger.msg_owner.await_args.args[0]
+    text = cog.context.notify.await_args.args[0]
     assert text == "🎬 Clipped the shiny: https://twitch.tv/x/clip/c"
 
 
 def test_needs_authorization_for_missing_scopes_or_a_dead_token(tmp_path, monkeypatch):
-    from cynthia.utils.twitchapi import TwitchAuthError
+    from cynthia.daemons.twitch.api import TwitchAuthError
 
     monkeypatch.chdir(tmp_path)
     api = TwitchAPI("client", None)
@@ -637,7 +633,7 @@ def test_needs_authorization_for_missing_scopes_or_a_dead_token(tmp_path, monkey
 def test_refresh_keeps_tokens_without_the_client_secret_and_identity_when_revoked(
     tmp_path, monkeypatch
 ):
-    from cynthia.utils.twitchapi import TwitchAuthError
+    from cynthia.daemons.twitch.api import TwitchAuthError
 
     monkeypatch.chdir(tmp_path)
     replies = []
@@ -682,3 +678,511 @@ def test_refresh_keeps_tokens_without_the_client_secret_and_identity_when_revoke
     assert identity == {"user_id": "99", "login": "cynthiabot"}
     saved = json.loads((tmp_path / twitchapi.CHAT_TOKEN_FILE).read_text())
     assert saved == identity
+
+
+def test_shared_chat_cursor_preserves_deletions_and_separates_pane_filtering(tmp_path):
+    async def run():
+        daemon = make_cog(tmp_path, None)
+        daemon.context.config = Namespace({"twitch_forward_chat": False})
+        await daemon.initialize()
+        chat = TwitchChat("channel", listener=daemon.queue_chat)
+        chat.handle("@id=one;user-id=1 :viewer!v@host PRIVMSG #channel :first")
+        chat.handle("@id=two;user-id=2 :other!o@host PRIVMSG #channel :second")
+        first = daemon.chat_since(limit=1)
+        assert first["cursor"] == 1 and not first["reset"]
+        daemon.chat_clear(message_id="two")
+        assert [m["id"] for m in daemon.chat_messages()] == ["one"]
+        assert len(daemon.context.uns.twitch_chat_messages) == 2
+        assert daemon.chat_since(first["cursor"])["events"][0]["kind"] == "message"
+        chat.handle("@target-msg-id=one :tmi.twitch.tv CLEARMSG #channel :first")
+        events = daemon.chat_since(first["cursor"])
+        assert [(e["kind"], e["data"].get("id")) for e in events["events"]] == [
+            ("message", "two"),
+            ("delete", "one"),
+        ]
+        assert [m["id"] for m in daemon.context.uns.twitch_chat_messages] == ["two"]
+        chat.handle(":tmi.twitch.tv CLEARCHAT #channel")
+        assert daemon.chat_since(events["cursor"])["events"][0]["data"] == {}
+        assert daemon.context.uns.twitch_chat_messages == []
+        for number in range(510):
+            chat.handle(f"@id={number} :viewer!v@host PRIVMSG #channel :hello")
+        result = daemon.chat_since(0, limit=10000)
+        assert result["reset"] and len(result["events"]) == 500
+        assert len(daemon.context.uns.twitch_chat_messages) == 50
+        assert daemon.chat_since(result["cursor"])["events"] == []
+        assert daemon.chat_since(result["cursor"] + 1)["reset"]
+        await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_chat_cursor_recovers_after_restart_even_when_new_sequence_is_larger(tmp_path):
+    async def run():
+        daemon = make_cog(tmp_path, None)
+        await daemon.initialize()
+        chat = TwitchChat("channel", listener=daemon.queue_chat)
+        chat.handle("@id=old :viewer!v@host PRIVMSG #channel :old process")
+        old = daemon.chat_since()
+        await daemon.shutdown()
+        await daemon.initialize()
+        for number in range(3):
+            chat.handle(f"@id=new{number} :viewer!v@host PRIVMSG #channel :new process")
+        restarted = daemon.chat_since(old["cursor"], generation=old["generation"])
+        assert restarted["reset"]
+        assert restarted["generation"] != old["generation"]
+        assert [event["data"]["id"] for event in restarted["events"]] == [
+            "new0",
+            "new1",
+            "new2",
+        ]
+        assert restarted["cursor"] == 3
+        future = daemon.chat_since(100, generation=restarted["generation"])
+        assert future["reset"] and future["cursor"] == 3
+        assert len(future["events"]) == 3
+        await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_chat_tail_discards_disabled_listening_backlog_and_overflow(tmp_path):
+    async def run():
+        daemon = make_cog(tmp_path, None)
+        await daemon.initialize()
+        chat = TwitchChat("channel", listener=daemon.queue_chat)
+        first = daemon.chat_since()
+        for number in range(510):
+            chat.handle(f"@id={number} :viewer!v@host PRIVMSG #channel :while disabled")
+        skipped = daemon.chat_since(
+            first["cursor"], generation=first["generation"], tail=True
+        )
+        assert skipped["reset"] and skipped["cursor"] == 510
+        assert skipped["events"] == []
+        chat.handle("@id=new :viewer!v@host PRIVMSG #channel :after enabling")
+        next_batch = daemon.chat_since(
+            skipped["cursor"], generation=skipped["generation"]
+        )
+        assert not next_batch["reset"]
+        assert [event["data"]["id"] for event in next_batch["events"]] == ["new"]
+        await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_config_updates_preserve_forwarding_exclusions_and_chat_clears(
+    tmp_path, monkeypatch
+):
+    from cynthia.utils.config import Config
+
+    async def read(chat):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(TwitchChat, "run", read)
+
+    async def run():
+        daemon = make_cog(tmp_path, None)
+        daemon.context.config = Config({"twitch_forward_chat": True})
+        daemon.context.env = {"TWITCH_CHANNEL": "Streamer"}
+        await daemon.initialize()
+        daemon.api = SimpleNamespace(login="owner")
+        daemon.bot_api = SimpleNamespace(login="CyNtHiABoT", authorized=False)
+        reader = daemon.chat
+
+        def receive(prefix):
+            for login in (
+                "Streamer",
+                "OWNER",
+                "cynthiabot",
+                "StReAmElEmEnTs",
+                "nightbot",
+                "viewer",
+            ):
+                reader.handle(
+                    f"@id={prefix}-{login};user-id={login.lower()} "
+                    f":{login}!v@host PRIVMSG #streamer :{prefix}"
+                )
+
+        receive("first")
+        await asyncio.sleep(0)
+        assert [
+            call.args[0]["title"] for call in daemon.context.notify.await_args_list
+        ] == ["Twitch chat: nightbot", "Twitch chat: viewer"]
+        daemon.chat_clear(login="viewer")
+        daemon.context.config.update({"twitch": {"forward_chat": False}})
+        await daemon.configured()
+        receive("disabled")
+        await asyncio.sleep(0)
+        assert daemon.context.notify.await_count == 2
+        assert daemon.chat is reader
+        daemon.context.config.update({"twitch": {"forward_chat": True}})
+        await daemon.configured()
+        pending = asyncio.all_tasks()
+        receive("enabled")
+        assert asyncio.all_tasks() == pending
+        await asyncio.sleep(0)
+        assert [
+            call.args[0]["description"]
+            for call in daemon.context.notify.await_args_list
+        ] == ["first", "first", "enabled", "enabled"]
+        visible = [message["id"] for message in daemon.chat_messages()]
+        assert "first-viewer" not in visible and "enabled-viewer" in visible
+        reader.handle(
+            "@target-user-id=viewer :tmi.twitch.tv CLEARCHAT #streamer :VIEWER"
+        )
+        assert not any(
+            m["login"] == "viewer" for m in daemon.context.uns.twitch_chat_messages
+        )
+        cursor = daemon.chat_since(tail=True)
+        assert daemon.events[-1]["data"] == {"login": "viewer", "user_id": "viewer"}
+        daemon.chat_clear()
+        assert daemon.chat_messages() == []
+        reader.handle("@id=future :viewer!v@host PRIVMSG #streamer :future")
+        assert [message["id"] for message in daemon.chat_messages()] == ["future"]
+        assert [
+            event["data"]["id"]
+            for event in daemon.chat_since(
+                cursor["cursor"], generation=cursor["generation"]
+            )["events"]
+        ] == ["future"]
+        await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_auth_flow_is_child_owned_and_polled_without_long_ipc_requests(tmp_path):
+    async def run():
+        daemon = make_cog(tmp_path, None)
+        await daemon.initialize()
+        approved = asyncio.Event()
+
+        async def finish(flow):
+            assert flow["device_code"] == "private-device-code"
+            await approved.wait()
+            return "bot"
+
+        api = SimpleNamespace(
+            start_device_flow=AsyncMock(
+                return_value={
+                    "device_code": "private-device-code",
+                    "verification_uri": "https://example.com",
+                    "user_code": "PUBLIC",
+                    "expires_in": 1800,
+                    "interval": 5,
+                }
+            ),
+            finish_device_flow=AsyncMock(side_effect=finish),
+        )
+        daemon.bot_api = api
+        flow = await daemon.auth_begin(chat=True)
+        assert "device_code" not in flow
+        flow_id = flow["flow_id"]
+        assert (await daemon.auth_finish(flow_id)) == {"pending": True, "chat": True}
+        assert (await daemon.auth_finish(flow_id))["pending"]
+        await asyncio.sleep(0)
+        approved.set()
+        await asyncio.sleep(0)
+        assert await daemon.auth_finish(flow_id) == {
+            "pending": False,
+            "chat": True,
+            "login": "bot",
+        }
+        api.finish_device_flow.assert_awaited_once()
+        assert flow_id not in daemon.flows
+        with pytest.raises(twitchapi.TwitchAPIError, match="expired"):
+            await daemon.auth_finish(flow_id)
+        flow = await daemon.auth_begin(chat=True)
+        await daemon.auth_finish(flow["flow_id"])
+        task = daemon.flows[flow["flow_id"]]["task"]
+        assert daemon.auth_cancel(flow["flow_id"])
+        await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+        await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("obs", [False, True, None])
+def test_announce_is_independent_of_llm_and_preserves_bot_account(tmp_path, obs):
+    async def run():
+        daemon = make_cog(tmp_path, None)
+        daemon.context.config = Namespace(
+            {
+                "llm_enabled": False,
+                "twitch_reboot_message": "  Back   soon! ",
+            }
+        )
+        daemon.context.env = {"TWITCH_CHANNEL": "streamer"}
+        # Do not initialize a network reader for this operation-only test.
+        daemon.api = SimpleNamespace(
+            tokens={"user_id": "42"},
+            login="streamer",
+            authorized=True,
+        )
+        daemon.bot_api = SimpleNamespace(
+            login="bot",
+            authorized=False,
+            send_chat_message=AsyncMock(return_value="post"),
+        )
+        if obs is None:
+            daemon.context.request.side_effect = RuntimeError("OBS unavailable")
+        else:
+            daemon.context.request.return_value = {"streaming": obs}
+        assert await daemon.announce("twitch_reboot_message") is (obs is not False)
+        if obs is False:
+            daemon.bot_api.send_chat_message.assert_not_awaited()
+        else:
+            daemon.bot_api.send_chat_message.assert_awaited_once_with(
+                "Back soon!", reply_to=None, broadcaster_id="42"
+            )
+
+    asyncio.run(run())
+
+
+def test_discord_auth_adapter_polls_flow_id_only(monkeypatch):
+    from cynthia.bot.applications import twitch as app
+
+    interaction = SimpleNamespace(
+        client=SimpleNamespace(
+            dman=SimpleNamespace(
+                request=AsyncMock(
+                    side_effect=[
+                        {"pending": True, "chat": True},
+                        {"pending": False, "chat": True, "login": "bot"},
+                    ]
+                )
+            )
+        ),
+        user=SimpleNamespace(send=AsyncMock()),
+    )
+    monkeypatch.setattr(app.asyncio, "sleep", AsyncMock())
+    asyncio.run(app.finish_auth(interaction, {"flow_id": "flow", "interval": 5}))
+    assert interaction.client.dman.request.await_count == 2
+    for call in interaction.client.dman.request.await_args_list:
+        assert call.args == ("TwitchDaemon", "auth_finish")
+        assert call.kwargs == {"timeout": 30, "flow_id": "flow"}
+    interaction.user.send.assert_awaited_once_with(
+        "✅ Chat bot authorized for **bot**."
+    )
+
+
+@pytest.mark.parametrize("stream", [None, {"title": "Hunt", "type": "live"}])
+def test_public_live_state_uses_twitch_result_without_obs(stream):
+    from cynthia.bot.applications import twitch as app
+
+    interaction = SimpleNamespace(
+        client=SimpleNamespace(
+            env={"TWITCH_CHANNEL": "streamer"},
+            dman=SimpleNamespace(
+                request=AsyncMock(
+                    side_effect=[
+                        {"authorized": True},
+                        stream,
+                    ]
+                )
+            ),
+        )
+    )
+    live, fields = asyncio.run(app.live_state(interaction))
+    assert live is bool(stream)
+    assert fields == ([("Title", "Hunt", False)] if stream else [])
+    assert all(
+        call.args[0] == "TwitchDaemon"
+        for call in interaction.client.dman.request.await_args_list
+    )
+
+
+@pytest.mark.parametrize(
+    "action", ["notifychat", "clearchat", "authorize", "status", "remove", "clear"]
+)
+def test_discord_adapters_acknowledge_before_stalled_ipc(action):
+    from cynthia.bot.applications import twitch as app
+
+    async def run():
+        acknowledged = asyncio.Event()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        state = SimpleNamespace(twitch_chat_messages=[])
+
+        async def request(peer, operation, **kwargs):
+            assert (
+                acknowledged.is_set()
+            ), "IPC was awaited before Discord acknowledgment"
+            entered.set()
+            await release.wait()
+            if operation == "status":
+                return {"configured": True, "streaming": False, "recording": False}
+            if operation == "auth_begin":
+                raise TimeoutError("Twitch approval unavailable")
+            return []
+
+        interaction = SimpleNamespace(
+            client=SimpleNamespace(
+                config=Namespace({}),
+                env={"TWITCH_CHANNEL": "streamer"},
+                dman=SimpleNamespace(uns=state, request=AsyncMock(side_effect=request)),
+            ),
+            user=SimpleNamespace(id=10),
+            response=SimpleNamespace(
+                defer=AsyncMock(side_effect=lambda **kwargs: acknowledged.set()),
+                send_message=AsyncMock(),
+                edit_message=AsyncMock(),
+            ),
+            followup=SimpleNamespace(send=AsyncMock()),
+            edit_original_response=AsyncMock(),
+        )
+        if action == "notifychat":
+            callback = app.notifychat.callback(interaction, True)
+        elif action == "clearchat":
+            callback = app.clearchat.callback(interaction, "Viewer")
+        elif action == "authorize":
+            callback = app.authorize(interaction)
+        elif action == "status":
+            callback = app.status.callback(interaction)
+        else:
+            view = app.ChatPaneView(10, state)
+            view.messages._values = ["one"]
+            callback = (
+                view.remove_message(interaction)
+                if action == "remove"
+                else view.clear_all.callback(interaction)
+            )
+        task = asyncio.create_task(callback)
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            interaction.response.defer.assert_awaited_once()
+            assert not task.done()
+            interaction.response.send_message.assert_not_awaited()
+            interaction.response.edit_message.assert_not_awaited()
+            release.set()
+            await asyncio.wait_for(task, 1)
+            if action in ("remove", "clear"):
+                interaction.edit_original_response.assert_awaited_once()
+                updated_view = interaction.edit_original_response.await_args.kwargs[
+                    "view"
+                ]
+                assert (
+                    isinstance(updated_view, app.ChatPaneView)
+                    if action == "remove"
+                    else updated_view is None
+                )
+            else:
+                interaction.followup.send.assert_awaited_once()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_twitch_child(tmp_path, monkeypatch):
+    import multiprocessing
+    import tempfile
+
+    from cynthia.utils.config import Config
+    from cynthia.utils.ipc import Client, DaemonUnavailable, Server
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    with multiprocessing.Manager() as manager:
+        endpoints = {
+            "OBSDaemon": str(tmp_path / "obs.sock"),
+            "TwitchDaemon": str(tmp_path / "twitch.sock"),
+        }
+        dman = SimpleNamespace(
+            context=SimpleNamespace(
+                config=Config(
+                    {
+                        "twitch": {
+                            "auto_info": False,
+                            "auto_clip": False,
+                            "forward_chat": False,
+                        }
+                    }
+                ),
+                env=Namespace({}),
+                args=Namespace({"hunt": None}),
+                drive_path=None,
+            ),
+            uns=manager.Namespace(),
+            namespaces=manager.dict(),
+            pending_state={},
+            ring=None,
+            native_ring=None,
+            audio_ring=None,
+            endpoints=endpoints,
+        )
+
+        async def run():
+            dependency_ready = AsyncMock(return_value={"ready": True})
+            obs = Server(endpoints["OBSDaemon"], {"ready": dependency_ready})
+            await obs.start()
+            daemon = None
+            try:
+                daemon = TwitchDaemon(dman)
+                client = Client(endpoints, backoff=0)
+                async with asyncio.timeout(5):
+                    while True:
+                        try:
+                            ready = await client.request(
+                                "TwitchDaemon", "ready", timeout=0.5
+                            )
+                            break
+                        except (DaemonUnavailable, TimeoutError):
+                            await asyncio.sleep(0.05)
+                assert ready == {"ready": True, "daemon": "TwitchDaemon"}
+                dependency_ready.assert_awaited_once()
+                assert daemon.process.pid != os.getpid()
+                assert daemon.process.is_alive()
+                status = await client.request("TwitchDaemon", "status", timeout=1)
+                assert status["configured"] is False
+                assert status["authorized"] is False and status["channel"] is None
+                batch = await client.request("TwitchDaemon", "chat_since", timeout=1)
+                assert batch["cursor"] == 0 and batch["events"] == []
+                assert batch["generation"] and not batch["reset"]
+                updated = await client.request(
+                    "TwitchDaemon",
+                    "configure",
+                    timeout=1,
+                    revision=7,
+                    settings={
+                        "twitch": {
+                            "forward_chat": True,
+                            "info_confirm_seconds": 2,
+                        }
+                    },
+                )
+                assert updated == {"revision": 7}
+                assert daemon.ns.config_revision == 7
+                assert (
+                    await client.request("TwitchDaemon", "sync_forwarding", timeout=1)
+                    is False
+                )
+                assert (
+                    await client.request(
+                        "TwitchDaemon",
+                        "chat_since",
+                        timeout=1,
+                        cursor=batch["cursor"],
+                        generation=batch["generation"],
+                    )
+                    == batch
+                )
+                daemon.ns.run = False
+                await asyncio.to_thread(daemon.process.join, 3)
+                assert not daemon.process.is_alive()
+                assert daemon.process.exitcode == 0 and daemon.ns.done
+                assert not (tmp_path / "twitch.sock").exists()
+                assert not (tmp_path / twitchapi.TOKEN_FILE).exists()
+                assert not (tmp_path / twitchapi.CHAT_TOKEN_FILE).exists()
+            finally:
+                if daemon is not None:
+                    if daemon.process.is_alive():
+                        daemon.ns.run = False
+                        await asyncio.to_thread(daemon.process.join, 1)
+                    if daemon.process.is_alive():
+                        daemon.process.kill()
+                        await asyncio.to_thread(daemon.process.join, 2)
+                    daemon.close()
+                await obs.close()
+
+        asyncio.run(run())

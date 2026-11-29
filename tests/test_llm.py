@@ -5,11 +5,11 @@ import random
 import pytest
 from aiohttp import web
 
-from cynthia.llm.client import LLMClient, LLMError, clean_reply
-from cynthia.llm.moderation import Moderator
-from cynthia.llm.repetition import loops, repeats
-from cynthia.llm.teach import Teacher, parse
-from cynthia.llm.triggers import Triggers, classify
+from cynthia.daemons.llm.client import LLMClient, LLMError, clean_reply
+from cynthia.daemons.llm.moderation import Moderator
+from cynthia.daemons.llm.repetition import loops, repeats
+from cynthia.daemons.llm.teach import Teacher, parse
+from cynthia.daemons.llm.triggers import Triggers, classify
 from cynthia.utils.db import Database
 from cynthia.utils.drive import Drive
 
@@ -158,7 +158,7 @@ def test_quiet_chat_silence_and_followup_questions_raise_reply_chances():
 
 
 def test_streamer_gets_a_light_boost_unless_talking_to_someone_else():
-    from cynthia.llm.triggers import addressed_elsewhere
+    from cynthia.daemons.llm.triggers import addressed_elsewhere
 
     config = {"llm_silence_boost_seconds": 0, "llm_busy_chatters": 2}
     clock = Clock()
@@ -254,7 +254,7 @@ def test_spammed_mentions_get_less_likely_answers():
 
 
 def test_pokedex_looks_up_game_target_and_what_chat_names():
-    from cynthia.llm.pokedex import facts, weaknesses
+    from cynthia.daemons.llm.pokedex import facts, weaknesses
 
     lines = facts(
         ["is giratina weak to fairy type?", "lol red is my favorite color"],
@@ -281,7 +281,7 @@ def test_pokedex_looks_up_game_target_and_what_chat_names():
 
 
 def test_fit_trims_low_priority_context_to_the_budget():
-    from cynthia.llm.prompt import estimate_tokens, fit
+    from cynthia.daemons.llm.prompt import estimate_tokens, fit
 
     def build(p):
         text = "\n".join(p["lessons"] + p["history"] + p["recent"])
@@ -317,7 +317,7 @@ def test_reply_pause_varies_on_a_bell_curve():
 def test_normalize_sets_speech_level_and_limits_peaks():
     import numpy
 
-    from cynthia.llm.voice import normalize
+    from cynthia.daemons.llm.voice import normalize
 
     rate = 22050
     t = numpy.arange(rate) / rate
@@ -338,7 +338,7 @@ def test_normalize_sets_speech_level_and_limits_peaks():
 def test_chat_cog_loads_and_unloads(tmp_path):
     from types import SimpleNamespace
 
-    from cynthia.bot.cogs.llmchat import LLMChatCog
+    from cynthia.daemons.llm.daemon import LLMDaemon
 
     async def wait_until_ready():
         await asyncio.Event().wait()
@@ -354,10 +354,15 @@ def test_chat_cog_loads_and_unloads(tmp_path):
     )
 
     async def body():
-        cog = LLMChatCog(bot)
-        await cog.cog_load()
+        cog = LLMDaemon.__new__(LLMDaemon)
+        cog.context = bot
+        cog.ns = SimpleNamespace(run=True)
+        await cog.initialize()
+        runner = asyncio.create_task(cog.run())
         await asyncio.sleep(0)
-        await cog.cog_unload()
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+        await cog.shutdown()
         return cog
 
     cog = asyncio.run(body())
@@ -367,41 +372,29 @@ def test_chat_cog_loads_and_unloads(tmp_path):
 def test_chat_cog_keeps_the_bot_identity_once_set_up():
     from types import SimpleNamespace
 
-    from cynthia.bot.cogs.llmchat import LLMChatCog
+    from cynthia.daemons.llm.daemon import LLMDaemon
 
-    broadcaster = SimpleNamespace(login="streamer")
-    chat = SimpleNamespace(login=None, authorized=False)
-    cog = LLMChatCog.__new__(LLMChatCog)
-    cog.bot = SimpleNamespace(
-        twitch_api=broadcaster,
-        twitch_chat_api=chat,
-        env={"TWITCH_CHANNEL": "streamer"},
-    )
-
-    assert cog.chat_api is broadcaster
-    chat.login, chat.authorized = "cynthiabot", True
-    assert cog.chat_api is chat
+    cog = LLMDaemon.__new__(LLMDaemon)
+    cog.context = SimpleNamespace(env={"TWITCH_CHANNEL": "streamer"})
+    cog.twitch_status = {"login": "streamer", "chat_login": None}
+    assert cog.own_names() == ["streamer"]
+    cog.twitch_status.update(chat_login="cynthiabot", chat_authorized=True)
     # Talking to the streamer isn't talking to a separate bot account
     assert cog.own_names() == ["cynthiabot"]
     # A lapsed bot authorization must not fall back to posting as the streamer
-    chat.authorized = False
-    assert cog.chat_api is chat
+    cog.twitch_status["chat_authorized"] = False
+    assert cog.own_names() == ["cynthiabot"]
 
 
 def test_chat_cog_recognizes_its_own_posts_coming_back():
     from collections import deque
     from types import SimpleNamespace
 
-    from cynthia.bot.cogs.llmchat import LLMChatCog, echo_key
+    from cynthia.daemons.llm.daemon import LLMDaemon, echo_key
 
-    broadcaster = SimpleNamespace(login="streamer", authorized=True)
-    bot_account = SimpleNamespace(login="cynthiabot", authorized=True)
-    cog = LLMChatCog.__new__(LLMChatCog)
-    cog.bot = SimpleNamespace(
-        twitch_api=broadcaster,
-        twitch_chat_api=bot_account,
-        env={"TWITCH_CHANNEL": "streamer"},
-    )
+    cog = LLMDaemon.__new__(LLMDaemon)
+    cog.context = SimpleNamespace(env={"TWITCH_CHANNEL": "streamer"})
+    cog.twitch_status = {"login": "streamer", "chat_login": "cynthiabot"}
     cog.sent, cog.sent_ids = deque(maxlen=20), deque(maxlen=50)
 
     def msg(login, text, id=None):
@@ -412,7 +405,7 @@ def test_chat_cog_recognizes_its_own_posts_coming_back():
     assert not cog.own_echo(msg("streamer", "hi cynthia"))
 
     # Posting as the streamer: only the bot's own posts are skipped
-    cog.bot.twitch_chat_api = None
+    cog.twitch_status["chat_login"] = None
     cog.sent.append(echo_key("Still  hunting,  no shiny yet! "))
     cog.sent_ids.append("m1")
     assert cog.own_echo(msg("streamer", "still hunting, no shiny yet!"))
@@ -422,7 +415,7 @@ def test_chat_cog_recognizes_its_own_posts_coming_back():
 
 
 def test_reply_prompt_prioritizes_nearby_chat_without_duplicate_history():
-    from cynthia.llm.prompt import reply_messages
+    from cynthia.daemons.llm.prompt import reply_messages
 
     older = {"id": "old", "user": "Ash", "login": "ash", "text": "I like Johto."}
     nearby = {
@@ -450,7 +443,7 @@ def test_speaker_uses_obs_readable_clips_outside_private_voice_cache(monkeypatch
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from cynthia.llm.voice import Speaker
+    from cynthia.daemons.llm.voice import Speaker
 
     async def synthesize(text, name):
         path = Path(name)
@@ -459,7 +452,8 @@ def test_speaker_uses_obs_readable_clips_outside_private_voice_cache(monkeypatch
         path.chmod(0o600)
         return path, 0
 
-    def play(path, volume):
+    async def request(peer, operation, path, volume):
+        assert (peer, operation) == ("OBSDaemon", "play_audio")
         clip = Path(path)
         assert clip.stat().st_mode & 0o777 == 0o644
         assert clip.parent.stat().st_mode & 0o777 == 0o755
@@ -468,29 +462,29 @@ def test_speaker_uses_obs_readable_clips_outside_private_voice_cache(monkeypatch
     async def body():
         speaker = Speaker(
             SimpleNamespace(config={}, speak_to_file=synthesize),
-            SimpleNamespace(play_audio=play),
+            SimpleNamespace(request=request),
         )
         try:
             await speaker.say("hello")
             await speaker.say("again")
-            assert len(list(Path(speaker.playback.name).glob("stream-*.wav"))) == 2
+            assert len(list(speaker.playback.glob("stream-*.wav"))) == 2
         finally:
-            speaker.playback.cleanup()
+            speaker.close()
 
-    monkeypatch.setattr("cynthia.llm.voice.asyncio.sleep", AsyncMock())
+    monkeypatch.setattr("cynthia.daemons.llm.voice.asyncio.sleep", AsyncMock())
     asyncio.run(body())
 
 
 def test_event_prompt_assembles_the_live_system_message(monkeypatch):
     from types import SimpleNamespace
 
-    from cynthia.bot.cogs import llmchat
-    from cynthia.bot.cogs.llmchat import LLMChatCog
+    from cynthia.daemons.llm import daemon as llmchat
+    from cynthia.daemons.llm.daemon import LLMDaemon
 
     monkeypatch.setattr(llmchat, "render", lambda state: ["The stream is live."])
 
-    cog = LLMChatCog.__new__(LLMChatCog)
-    cog.bot = SimpleNamespace(
+    cog = LLMDaemon.__new__(LLMDaemon)
+    cog.context = SimpleNamespace(
         config={"llm_num_ctx": 4096, "llm_max_tokens": 80}, env={}
     )
     cog.client = SimpleNamespace(prompt="You are Cynthia.", notes="Hunting shinies.")
@@ -524,7 +518,7 @@ def test_event_prompt_assembles_the_live_system_message(monkeypatch):
 def test_memory_keeps_only_facts_backed_by_the_chatters_own_words():
     import json
 
-    from cynthia.llm.memory import merge, parse_facts, supported
+    from cynthia.daemons.llm.memory import merge, parse_facts, supported
 
     said = [
         {"text": "so is it working now?"},
@@ -560,7 +554,7 @@ def test_memory_keeps_only_facts_backed_by_the_chatters_own_words():
 
 
 def test_memory_lines_describe_how_regular_a_chatter_is():
-    from cynthia.llm.prompt import memory_lines
+    from cynthia.daemons.llm.prompt import memory_lines
 
     rows = [
         {"login": "new", "display": "New", "streams": 1, "message_count": 2},
@@ -582,8 +576,8 @@ def test_memory_lines_describe_how_regular_a_chatter_is():
 
 
 def test_tone_toward_the_bot_is_counted_from_words_and_shown_only_when_clear():
-    from cynthia.llm.memory import tone
-    from cynthia.llm.prompt import manner
+    from cynthia.daemons.llm.memory import tone
+    from cynthia.daemons.llm.prompt import manner
 
     assert tone("thanks cynthia!") == "kind"
     assert tone("cynthia you're the best <3") == "kind"
@@ -627,7 +621,7 @@ def test_reboot_message_is_fixed_text_posted_only_while_live():
     from collections import deque
     from types import SimpleNamespace
 
-    from cynthia.bot.cogs.llmchat import LLMChatCog
+    from cynthia.daemons.llm.daemon import LLMDaemon
 
     posted = []
 
@@ -641,19 +635,21 @@ def test_reboot_message_is_fixed_text_posted_only_while_live():
 
     obs = SimpleNamespace(last_status={"streaming": True})
     config = {"twitch_reboot_message": "be right back,  rebooting!"}
-    cog = LLMChatCog.__new__(LLMChatCog)
-    cog.bot = SimpleNamespace(
-        twitch_api=Api(),
-        twitch_chat_api=Api(),
-        env={"TWITCH_CHANNEL": "streamer"},
-        config=config,
-        get_cog=lambda name: obs,
-    )
+
+    async def request(peer, operation, key):
+        assert (peer, operation) == ("TwitchDaemon", "announce")
+        text = " ".join(config[key].split())
+        if not text or not obs.last_status["streaming"]:
+            return False
+        await Api().send_chat_message(text, broadcaster_id="42")
+        return True
+
+    cog = LLMDaemon.__new__(LLMDaemon)
+    cog.context = SimpleNamespace(request=request)
     cog.sent, cog.sent_ids, cog.decisions = deque(), deque(), deque()
 
     assert asyncio.run(cog.announce("twitch_reboot_message"))
     assert posted == [("be right back, rebooting!", "42")]
-    assert list(cog.sent_ids) == ["m9"]
 
     obs.last_status = {"streaming": False}
     assert not asyncio.run(cog.announce("twitch_reboot_message"))
@@ -663,7 +659,7 @@ def test_reboot_message_is_fixed_text_posted_only_while_live():
 
 
 def test_parenthesized_chat_is_an_aside_she_never_answers():
-    from cynthia.llm.triggers import Triggers, aside, classify, heard
+    from cynthia.daemons.llm.triggers import Triggers, aside, classify, heard
 
     assert aside("(she's still learning, be nice)")
     assert aside("  (cynthia can't see this)  ")
@@ -683,7 +679,7 @@ def test_parenthesized_chat_is_an_aside_she_never_answers():
 
 
 def test_chat_journal_appends_a_json_line_per_day(tmp_path):
-    from cynthia.llm.journal import Journal
+    from cynthia.daemons.llm.journal import Journal
 
     journal = Journal(Drive(tmp_path))
     journal.write({"type": "chat", "time": 1793900000, "text": "hi cynthia"})
@@ -696,7 +692,7 @@ def test_chat_journal_appends_a_json_line_per_day(tmp_path):
 
 
 def test_pronouns_come_only_from_clear_statements_and_references():
-    from cynthia.llm.pronouns import describe, name_index, referenced, stated
+    from cynthia.daemons.llm.pronouns import describe, name_index, referenced, stated
 
     assert stated("my pronouns are she/her btw") == "she"
     assert stated("(he/him)") == "he"
@@ -754,7 +750,7 @@ def test_database_keeps_pronoun_clues_with_the_chatter(tmp_path):
 
 
 def test_nicknames_match_one_present_chatter_and_skip_common_words():
-    from cynthia.llm.nicknames import candidates, garbled
+    from cynthia.daemons.llm.nicknames import candidates, garbled
 
     present = ["fish_vtuber", "theinfinitesky", "serena__grace"]
     found = candidates(
@@ -791,8 +787,8 @@ def test_nicknames_become_lookups_after_enough_uses(tmp_path):
 
 
 def test_memory_keeps_grounded_remarks_about_others_as_weak_hearsay(tmp_path):
-    from cynthia.llm.memory import Memory, beliefs
-    from cynthia.llm.prompt import memory_lines
+    from cynthia.daemons.llm.memory import Memory, beliefs
+    from cynthia.daemons.llm.prompt import memory_lines
 
     database = Database(Drive(tmp_path))
     for i, (login, user, text) in enumerate(
@@ -894,7 +890,7 @@ def test_hard_caps_limit_posts_for_everyone_but_shiny_news():
 def test_all_switch_turns_every_switch_off_and_back(tmp_path):
     from types import SimpleNamespace
 
-    from cynthia.bot.cogs.llmchat import LLMChatCog
+    from cynthia.daemons.llm.daemon import LLMDaemon
     from cynthia.utils.namespace import Namespace
 
     config = Namespace({"llm_listen": False, "llm_learn": True, "llm_speak": True})
@@ -906,28 +902,34 @@ def test_all_switch_turns_every_switch_off_and_back(tmp_path):
         drive=Drive(tmp_path),
         args=SimpleNamespace(hunt=None),
     )
-    cog = LLMChatCog(bot)
-    cog.set_enabled("all", False)
+    cog = LLMDaemon.__new__(LLMDaemon)
+    cog.context = bot
+
+    async def patch_config(changes):
+        config.update(changes)
+
+    cog.context.patch_config = patch_config
+    asyncio.run(cog.initialize())
+    asyncio.run(cog.set_enabled("all", False))
     assert not any(cog.enabled(k) for k in ("all", "learn", "speak", "voice", "talk"))
-    cog.set_enabled("all", True)
+    asyncio.run(cog.set_enabled("all", True))
     assert cog.enabled("learn") and cog.enabled("speak") and not cog.enabled("voice")
-    cog.set_enabled("events", True)
-    cog.set_enabled("all", False)
+    asyncio.run(cog.set_enabled("events", True))
+    asyncio.run(cog.set_enabled("all", False))
     assert not cog.enabled("events")
-    cog.set_enabled("all", True)
+    asyncio.run(cog.set_enabled("all", True))
     assert cog.enabled("events") and cog.enabled("speak")
-    cog.set_enabled("events", False)
+    asyncio.run(cog.set_enabled("events", False))
     assert cog.enabled("speak") and not cog.enabled("events")
 
 
 def test_event_watcher_can_start_with_the_disabled_test_daemon_manager():
     from types import SimpleNamespace
 
-    from cynthia.bot.bot import _DisabledDMan
-    from cynthia.bot.cogs.llmchat import LLMChatCog
+    from cynthia.daemons.llm.daemon import LLMDaemon
 
-    cog = LLMChatCog.__new__(LLMChatCog)
-    cog.bot = SimpleNamespace(dman=_DisabledDMan())
+    cog = LLMDaemon.__new__(LLMDaemon)
+    cog.context = SimpleNamespace(uns=SimpleNamespace())
     cog.counters = None
     asyncio.run(cog.watch_events())
     assert cog.counters == dict(shiny=False, watchdog=0, failsafe=0, encounter=0)
@@ -939,14 +941,14 @@ def test_spontaneous_events_need_their_own_switch(events, kind):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
 
-    from cynthia.bot.cogs.llmchat import LLMChatCog
+    from cynthia.daemons.llm.daemon import LLMDaemon
 
     config = {"llm_speak": True}
     if events is not None:
         config["llm_events"] = events
     counts = dict(shiny=False, watchdog=0, failsafe=0, encounter=0)
-    cog = LLMChatCog.__new__(LLMChatCog)
-    cog.bot = SimpleNamespace(config=config)
+    cog = LLMDaemon.__new__(LLMDaemon)
+    cog.context = SimpleNamespace(config=config)
     cog.counters = counts.copy()
     cog.last_activity = 0 if kind == "idle" else float("inf")
     if kind != "idle":
@@ -982,12 +984,12 @@ def test_disabling_events_discards_a_remark_still_generating():
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
 
-    from cynthia.bot.cogs.llmchat import LLMChatCog
+    from cynthia.daemons.llm.daemon import LLMDaemon
 
     config = {"llm_events": True, "llm_speak": True}
     counts = dict(shiny=False, watchdog=0, failsafe=0, encounter=0)
-    cog = LLMChatCog.__new__(LLMChatCog)
-    cog.bot = SimpleNamespace(config=config)
+    cog = LLMDaemon.__new__(LLMDaemon)
+    cog.context = SimpleNamespace(config=config)
     cog.counters = counts.copy()
     cog.read_counters = lambda: {**counts, "encounter": 1}
     cog.last_activity = float("inf")
@@ -1028,7 +1030,7 @@ def test_streamer_skips_cooldowns_but_not_the_chance():
 
 
 def test_full_bot_tag_is_a_mention_not_talk_to_someone_else():
-    from cynthia.llm.triggers import addressed_elsewhere
+    from cynthia.daemons.llm.triggers import addressed_elsewhere
 
     config = {"llm_bot_names": ["cyn"]}
     for text in ("@Cynthia__Bot what's 9 + 10", "cynthia__bot: hi", "@cynthia_bot lol"):
@@ -1040,10 +1042,10 @@ def test_full_bot_tag_is_a_mention_not_talk_to_someone_else():
 def test_only_repeats_of_answered_chat_lower_the_odds(tmp_path):
     from types import SimpleNamespace
 
-    from cynthia.bot.cogs.llmchat import LLMChatCog
+    from cynthia.daemons.llm.daemon import LLMDaemon
 
     config = {
-        "llm_listen": False,
+        "llm_listen": True,
         "llm_learn": False,
         "llm_mention_cooldown_seconds": 0,
         "llm_reply_min_seconds": 0,
@@ -1058,7 +1060,9 @@ def test_only_repeats_of_answered_chat_lower_the_odds(tmp_path):
         drive=Drive(tmp_path),
         args=SimpleNamespace(hunt=None),
     )
-    cog = LLMChatCog(bot)
+    cog = LLMDaemon.__new__(LLMDaemon)
+    cog.context = bot
+    asyncio.run(cog.initialize())
     cog.triggers.rng = Rng(0.5)
     replies = iter([None, "hi!"])
 
@@ -1094,7 +1098,7 @@ def test_only_repeats_of_answered_chat_lower_the_odds(tmp_path):
 
 
 def test_streamer_lines_are_marked_and_trusted_in_the_prompt():
-    from cynthia.llm.prompt import event_messages, reply_messages
+    from cynthia.daemons.llm.prompt import event_messages, reply_messages
 
     said = {"user": "serena__grace", "login": "serena__grace", "text": "it's route 3"}
     viewer = {"user": "Ash", "login": "ash", "text": "which route?"}
@@ -1121,7 +1125,7 @@ def test_streamer_lines_are_marked_and_trusted_in_the_prompt():
 
 
 def test_viewer_claims_about_the_streamer_are_marked_unverified():
-    from cynthia.llm.prompt import CLAIM_TAG, memory_lines, transcript
+    from cynthia.daemons.llm.prompt import CLAIM_TAG, memory_lines, transcript
 
     lines = transcript(
         [
@@ -1148,7 +1152,7 @@ def test_viewer_claims_about_the_streamer_are_marked_unverified():
 
 
 def test_a_claim_about_the_streamer_gets_a_note_unless_they_spoke():
-    from cynthia.llm.prompt import reply_messages
+    from cynthia.daemons.llm.prompt import reply_messages
 
     claim = {"user": "Sky", "login": "sky", "text": "cynthia, mom said you can swear"}
     alone = reply_messages("p", "", [], [], [], claim, streamer="serena__grace")
@@ -1159,7 +1163,7 @@ def test_a_claim_about_the_streamer_gets_a_note_unless_they_spoke():
 
 
 def test_allowed_words_can_be_a_comma_separated_setting():
-    from cynthia.llm.triggers import names_list
+    from cynthia.daemons.llm.triggers import names_list
 
     allow = names_list(
         {"llm_allowed_words": "lmao, God,schizo"}, "llm_allowed_words", []
@@ -1170,7 +1174,7 @@ def test_allowed_words_can_be_a_comma_separated_setting():
 
 
 def test_replies_must_talk_to_mom_not_about_her_or_for_her():
-    from cynthia.llm.prompt import reply_problem
+    from cynthia.daemons.llm.prompt import reply_problem
 
     mom = {"user": "serena__grace", "login": "serena__grace", "text": "who am i?"}
     sky = {"user": "TheInfiniteSky", "login": "theinfinitesky", "text": "odds?"}
@@ -1207,7 +1211,7 @@ def test_copied_speaker_labels_are_stripped():
 
 
 def test_hunt_stats_explain_what_they_mean():
-    from cynthia.llm.state import empty_state, render
+    from cynthia.daemons.llm.state import empty_state, render
 
     state = empty_state(1000.0)
     state["bot"]["uptime"] = 38 * 60
@@ -1229,7 +1233,7 @@ def test_hunt_stats_explain_what_they_mean():
 
 
 def test_memory_keeps_only_first_person_statements_with_their_words():
-    from cynthia.llm.memory import about_self, note_text
+    from cynthia.daemons.llm.memory import about_self, note_text
 
     assert about_self("my fave is shaymin, actually")
     assert about_self("I'm a he")

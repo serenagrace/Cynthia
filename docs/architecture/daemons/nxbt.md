@@ -28,9 +28,10 @@ For CyNX, this worker sends commands through the CyNX daemon and delays
 Bluetooth fallback until the Pi has completed its recovery/detach window.
 For each new wired connection, `cynx_connect_setup` waits for fresh CV data and
 plays `A`, wait, `A`, wait, `B`, wait, `HOME` only on a confident
-`change_grip_order` match. Setup completes before playback resumes and does
+`change_grip_order` or dimmed `afk_change_grip_order` match. Setup completes
+before playback resumes and does
 not block the separate transport's heartbeats. Missing or stale CV skips the
-setup inputs. `cynx_auto_connect: false` disables unsolicited startup connection,
+setup inputs. `cynx.auto_connect: false` disables unsolicited startup connection,
 without disabling manual connect or discovery.
 Both wired and Bluetooth disconnect also check fresh CV before menu cleanup:
 when Change Grip/Order is already open, navigation is skipped but the
@@ -46,7 +47,8 @@ switched to CyNX.
 The looping watchdog derives a timeout from encounter intervals, with a
 10-minute minimum and at least twice the measured average. Encounter-reset
 logic can restart a loop five seconds after an encounter. Possible shiny
-detection pauses the macro and exposes an alert signal for `StatusCog`.
+detection pauses the macro through a CV-to-NXBT IPC event; the CV daemon sends
+the owner's preview notice through the bot's bounded event endpoint.
 
 ## Safe changes and tests
 

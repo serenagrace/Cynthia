@@ -5,7 +5,7 @@ import contextlib
 import logging
 import time
 from collections import deque
-from queue import Empty, Full
+from types import SimpleNamespace
 
 from cynthia.utils.cynx import (
     CyNXClient,
@@ -13,8 +13,8 @@ from cynthia.utils.cynx import (
     CyNXRejected,
     CyNXStopped,
     CyNXUnavailable,
-    request,
 )
+from cynthia.utils.embeds import error_embed
 from cynthia.utils.log import setup_logging
 from cynthia.utils.nxbt_utils import shows_change_grip_order
 
@@ -23,14 +23,15 @@ from .daemon import Daemon
 logger = logging.getLogger(__name__)
 
 
-async def run_client(ns, uns, queue, replies, settings, passphrase, alerts=None):
+async def run_client(ns, uns, settings, passphrase, *, bridge, notify=None):
     """Keep socket ownership in one process while servicing playback IPC."""
     jobs = {}
+    want_connected = bool(getattr(ns, "want_connected", False))
     seen_errors = deque(maxlen=256)
     recent_alerts = deque(maxlen=64)
 
     def relay_errors(state):
-        if alerts is None:
+        if notify is None:
             return
         for error in state.get("errors", []):
             if not isinstance(error, dict) or not isinstance(error.get("message"), str):
@@ -50,14 +51,9 @@ async def run_client(ns, uns, queue, replies, settings, passphrase, alerts=None)
             ):
                 continue
             recent_alerts.append((message, now))
-            item = {"message": message[:1500]}
-            try:
-                alerts.put_nowait(item)
-            except Full:
-                with contextlib.suppress(Empty):
-                    alerts.get_nowait()
-                with contextlib.suppress(Full):
-                    alerts.put_nowait(item)
+            embed = error_embed(message[:1500], title="CyNX Controller Error")
+            embed.set_footer(text="Use /cynx status for controller details.")
+            asyncio.create_task(notify(embed.to_dict(), alert=True))
 
     def publish(state):
         relay_errors(state)
@@ -77,16 +73,15 @@ async def run_client(ns, uns, queue, replies, settings, passphrase, alerts=None)
     client = CyNXClient(settings, passphrase=passphrase, publish=publish)
 
     async def handle(item, job_key):
+        nonlocal want_connected
+        jobs[job_key] = asyncio.current_task()
         command = item["command"]
-        request_id = item.get("id")
         try:
             if command == "step":
                 result = await client.play_step(item["step"], item["duration"])
             else:
-                if command == "connect":
-                    ns.want_connected = True
-                elif command == "disconnect":
-                    ns.want_connected = False
+                if command == "disconnect":
+                    want_connected = ns.want_connected = False
                 if not client.ready:
                     raise CyNXUnavailable(
                         "CyNX is not connected.",
@@ -98,6 +93,8 @@ async def run_client(ns, uns, queue, replies, settings, passphrase, alerts=None)
                 ):
                     fields["skip_cleanup"] = True
                 result = await client.command(command, **fields)
+                if command == "connect":
+                    want_connected = ns.want_connected = True
             response = {"ok": True, "result": result}
         except CyNXUnavailable as error:
             response = {
@@ -118,18 +115,13 @@ async def run_client(ns, uns, queue, replies, settings, passphrase, alerts=None)
             if command == "step" and ns.run:
                 client.mark_lost("Controller request was cancelled.")
                 await client.close()
-            return
+            raise
         except Exception as error:
             logger.exception("CyNX request failed")
             response = {"ok": False, "kind": "error", "error": str(error)}
         finally:
             jobs.pop(job_key, None)
-        if request_id is not None:
-            replies[request_id] = response
-
-    def start_job(item):
-        key = item.get("id") or object()
-        jobs[key] = asyncio.create_task(handle(item, key))
+        return response
 
     async def maintain():
         while ns.run:
@@ -156,7 +148,7 @@ async def run_client(ns, uns, queue, replies, settings, passphrase, alerts=None)
                     continue
                 backend = getattr(uns, "controller_backend", "none")
                 if (
-                    ns.want_connected
+                    want_connected
                     and not state.get("spoofing")
                     and backend in ("none", "cynx")
                 ):
@@ -187,32 +179,20 @@ async def run_client(ns, uns, queue, replies, settings, passphrase, alerts=None)
                     )
                 await asyncio.sleep(settings.get("cynx_discovery_interval", 2.0))
 
+    bridge.loop = asyncio.get_running_loop()
+    bridge.handle = handle
     heartbeat = asyncio.create_task(maintain())
     try:
         while ns.run:
-            for _ in range(32):
-                try:
-                    item = queue.get_nowait()
-                except Empty:
-                    break
-                if item["command"] == "cancel_request":
-                    old_id = item["request_id"]
-                    old = jobs.pop(old_id, None)
-                    if old is not None:
-                        old.cancel()
-                    replies.pop(old_id, None)
-                    if client.ready:
-                        start_job({"id": None, "command": "stop"})
-                else:
-                    start_job(item)
             if heartbeat.done():
                 heartbeat.result()
             await asyncio.sleep(0.025)
     finally:
         heartbeat.cancel()
-        for job in list(jobs.values()):
+        pending = list(jobs.values())
+        for job in pending:
             job.cancel()
-        await asyncio.gather(heartbeat, *list(jobs.values()), return_exceptions=True)
+        await asyncio.gather(heartbeat, *pending, return_exceptions=True)
         if client.ready:
             with contextlib.suppress(OSError, CyNXError):
                 fields = {}
@@ -222,24 +202,35 @@ async def run_client(ns, uns, queue, replies, settings, passphrase, alerts=None)
         await client.close()
         publish({"network_connected": False, "reconnecting": False, "error": ""})
         ns.done = True
+        bridge.loop = None
 
 
 class CyNXDaemon(Daemon):
     """Expose checked Pi commands while a child process handles discovery."""
 
-    def __init__(self, dman):
-        settings = {
-            key: value
-            for key, value in dman.context.config.items()
-            if key.startswith("cynx_")
+    IPC_SERVICE = True
+    WORKER_IPC = True
+    CONFIG_SECTION = "cynx"
+
+    @staticmethod
+    def settings(config):
+        return {
+            "cynx_" + key: config.get("cynx_" + key, default)
+            for key, default in {
+                "enabled": True,
+                "auto_connect": True,
+                "command_port": 3140,
+                "macro_port": 3141,
+                "discovery_timeout": 1.0,
+                "discovery_interval": 2.0,
+                "heartbeat_interval": 1.0,
+            }.items()
         }
-        self.requests = dman.cynx_requests
-        self.replies = dman.cynx_replies
-        self.alerts = dman.cynx_alerts
+
+    def __init__(self, dman):
+        settings = self.settings(dman.context.config)
         passphrase = dman.context.env.get("CYNX_PASSPHRASE", "") or ""
-        super().__init__(
-            dman, self.requests, self.replies, settings, passphrase, self.alerts
-        )
+        super().__init__(dman, settings, passphrase)
         self.ns.available = False
         self.ns.done = False
         self.ns.want_connected = bool(settings.get("cynx_auto_connect", True))
@@ -252,25 +243,83 @@ class CyNXDaemon(Daemon):
         self.uns.cynx_error = ""
         self.start()
 
-    @staticmethod
-    def loop(ns, uns, queue, replies, settings, passphrase, alerts):
+    def worker_arguments(self):
+        settings = self.settings(self.context.config)
+        old = self._applied_worker_settings.get("cynx", {}) or {}
+        current = self.context.config.dict().get("cynx", {}) or {}
+        if old.get("auto_connect") != current.get("auto_connect"):
+            self.ns.want_connected = bool(settings["cynx_auto_connect"])
+        return settings, self._args[1]
+
+    async def restart_worker(self):
+        result = await super().restart_worker()
+        desired = self.context.config.dict().get("cynx", {}) or {}
+        applied = dict(self._applied_worker_settings.get("cynx", {}) or {})
+        for key in (
+            name.removeprefix("cynx_") for name in self.settings(self.context.config)
+        ):
+            if key in desired:
+                applied[key] = desired[key]
+            else:
+                applied.pop(key, None)
+        self._applied_worker_settings["cynx"] = applied
+        pending = applied != desired
+        self.ns.configuration_pending = pending
+        if not pending:
+            self.ns.config_revision = getattr(self.ns, "desired_revision", 0)
+        return {**result, "restart_required": pending}
+
+    def loop(self, ns, uns, settings, passphrase):
         setup_logging()
+        self._bridge = SimpleNamespace(loop=None, handle=None)
         if not settings.get("cynx_enabled", True):
             while ns.run:
-                try:
-                    item = queue.get_nowait()
-                    if item.get("id") is not None:
-                        replies[item["id"]] = {
-                            "ok": False,
-                            "kind": "unavailable",
-                            "error": "CyNX discovery is disabled in config.yaml.",
-                        }
-                except Empty:
-                    pass
                 time.sleep(0.1)
             ns.done = True
             return
-        asyncio.run(run_client(ns, uns, queue, replies, settings, passphrase, alerts))
+        asyncio.run(
+            run_client(
+                ns,
+                uns,
+                settings,
+                passphrase,
+                bridge=self._bridge,
+                notify=self.context.notify,
+            )
+        )
 
-    async def command(self, command):
-        return await request(self.requests, self.replies, command, timeout=30)
+    @property
+    def operations(self):
+        return {"command": self.command, "status": self.status}
+
+    async def status(self):
+        return {
+            **await self.worker_status(),
+            "connected": bool(self.ns.available),
+            "reconnecting": bool(self.uns.cynx_reconnecting),
+        }
+
+    async def command(self, command, step=None, duration=None):
+        if command not in {
+            "step",
+            "connect",
+            "disconnect",
+            "status",
+            "stop",
+            "release",
+            "reboot",
+            "restart",
+        }:
+            raise ValueError("Unsupported CyNX command.")
+        bridge = getattr(self, "_bridge", None)
+        if bridge is None or bridge.loop is None:
+            return {"ok": False, "kind": "unavailable", "error": "CyNX is unavailable."}
+        item = {"command": command, "step": step, "duration": duration}
+        future = asyncio.run_coroutine_threadsafe(
+            bridge.handle(item, object()), bridge.loop
+        )
+        try:
+            return await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            future.cancel()
+            raise

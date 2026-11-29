@@ -1,18 +1,15 @@
 """Cog that updates Discord activity and publishes user status."""
 
 import asyncio
-import io
 import itertools
 import json
 import re
 import time
 import unicodedata
-from queue import Empty, Full
 
 import discord
 from discord.ext import commands, tasks
 
-from cynthia.utils.embeds import error_embed
 from cynthia.utils.encounters import (
     average_interval_ms,
     encounter_log_name,
@@ -139,44 +136,10 @@ class StatusCog(commands.Cog):
             activity = next(self.status_cycle)
         await self.bot.change_presence(activity=activity)
 
-    async def report_controller_events(self):
-        """Deliver controller alerts even when computer vision is unavailable."""
-        if not getattr(self.bot, "is_ready", lambda: True)():
-            return
-        if getattr(self.bot.dman.uns, "nxbt_connection_lost", False):
-            await self.bot.messenger.msg_owner(
-                getattr(self.bot.dman.uns, "controller_error", "")
-                or "Connection to the Nintendo Switch controller was lost!",
-                alert=True,
-            )
-            self.bot.dman.uns.nxbt_connection_lost = False
-        notice = getattr(self.bot.dman.uns, "controller_notice", "")
-        if notice:
-            await self.bot.messenger.msg_owner(notice, alert=True)
-            self.bot.dman.uns.controller_notice = ""
-        alerts = getattr(self.bot.dman, "cynx_alerts", None)
-        if alerts is not None:
-            for _ in range(3):
-                try:
-                    error = alerts.get_nowait()
-                except Empty:
-                    break
-                embed = error_embed(error["message"], title="CyNX Controller Error")
-                embed.set_footer(text="Use /cynx status to check the controller.")
-                try:
-                    await self.bot.messenger.msg_owner(embed, alert=True)
-                except (discord.HTTPException, discord.ClientException):
-                    try:
-                        alerts.put_nowait(error)
-                    except Full:
-                        pass
-                    break
-
     async def get_status(self):
         """Build Discord and rich-presence status from computer-vision state."""
         bot_activity = None
         user_activity = None
-        await self.report_controller_events()
 
         def tryload(bot):
             """Return the computer-vision daemon namespace when available."""
@@ -282,33 +245,6 @@ class StatusCog(commands.Cog):
             bot_activity = discord.CustomActivity(name=self.bot.vars.status.text)
         else:
             bot_activity = None
-        shiny_stop = getattr(self.bot.dman.uns, "nxbt_daemon_stop", False)
-        if getattr(self.bot.dman.uns, "watchdog_triggered", False):
-            self.bot.dman.uns.watchdog_triggered = False
-            await self.bot.messenger.msg_owner(
-                "Hunt watchdog triggered: no encounter for too long, "
-                "restarted the current macro.",
-                alert=True,
-            )
-        recovered = getattr(self.bot.dman.uns, "quick_settings_recovered", 0)
-        if recovered:
-            self.bot.dman.uns.quick_settings_recovered = 0
-            await self.bot.messenger.msg_owner(
-                f"Quick settings menu opened by a stretched HOME press "
-                f"({recovered}x); closed it and retried.",
-                alert=True,
-            )
-        if shiny_stop:
-            messaged = getattr(self.bot.dman.uns, "messaged", False)
-            if not messaged:
-                embed, buffer = ns.embed, ns.png
-                io_buf = io.BytesIO(buffer)
-                io_buf.seek(0)
-                png = discord.File(fp=io_buf, filename="frame.png")
-                await self.bot.messenger.msg_owner(
-                    "Possible shiny found!", embed=embed, file=png, alert=True
-                )
-                self.bot.dman.uns.messaged = True
         return bot_activity, user_activity
 
     @set_status.before_loop

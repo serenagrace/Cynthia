@@ -7,6 +7,8 @@ from pathlib import Path
 
 import discord.app_commands
 
+from cynthia.utils.ipc import IPCError
+
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
@@ -29,6 +31,9 @@ class CommandTree(discord.app_commands.CommandTree):
 
     async def on_error(self, interaction, error):
         """Send a safe interaction error and log unexpected failures."""
+        original = getattr(error, "original", error)
+        if isinstance(original, IPCError):
+            error = discord.app_commands.CheckFailure(str(original))
         # Commands may raise a CheckFailure themselves when a service is missing
         if isinstance(error, discord.app_commands.CommandInvokeError) and isinstance(
             error.original, discord.app_commands.CheckFailure

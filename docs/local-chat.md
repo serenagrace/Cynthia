@@ -3,7 +3,7 @@
 Cynthia can read Twitch chat and generate replies through a local model served
 by [Ollama](https://ollama.com). This integration is optional. It is not a
 hosted model API: model inference and configuration use the configured Ollama
-server (`llm_url`, default `http://127.0.0.1:11434`).
+server (`llm.url`, default `http://127.0.0.1:11434`).
 
 ## Install Ollama
 
@@ -89,7 +89,7 @@ All `/llm` controls are owner-oriented; use them in the owner's DMs.
 | `/llm tts`, `/voices`, `/setvoice` | Test speech and inspect/select Piper voices. |
 | `/llm reset`, `/status` | Clear the test conversation or inspect Ollama/GPU state. |
 
-The master `llm_enabled` switch disables all behavior. `listen` and `learn`
+The master `llm.enabled` switch disables all behavior. `listen` and `learn`
 default on; `speak`, spontaneous `events`, `voice`, and owner free-form `talk`
 default off. Prompt/context edits made with commands are saved to
 `config.yaml` at shutdown.
@@ -132,18 +132,18 @@ See `config.example.yaml` for the defaults. The most useful groups are:
 
 | Settings | Purpose |
 | --- | --- |
-| `llm_url`, `llm_model`, `llm_num_ctx` | Ollama location, model, and context size. Larger contexts use more memory. |
-| `llm_enabled`, `llm_listen`, `llm_learn`, `llm_speak`, `llm_events`, `llm_voice`, `llm_owner_talk` | Master and behavior switches. |
-| `llm_system_prompt`, `llm_context` | Persona and extra notes. |
-| `llm_reply_*_chance`, `llm_followup_seconds`, `llm_streamer_*` | Reply eligibility and streamer-specific behavior. |
-| `llm_reply_*_seconds`, `llm_user_cooldown_seconds`, `llm_mention_cooldown_seconds` | Overall and per-user pacing. |
-| `llm_max_posts_per_minute`, `llm_max_posts_per_10_minutes` | Hard chat rate caps; `0` disables the respective cap. |
-| `llm_event_*`, `llm_idle_minutes` | Event and idle remarks. |
-| `llm_allowed_words`, `llm_blocked_words`, `llm_notify_filtered` | Filter exceptions/additions and owner notifications. |
-| `llm_memory_*`, `llm_*_history` | Memory update cadence and context history. |
-| `llm_max_tokens`, `llm_temperature` | Reply length and sampling behavior. |
-| `tts_voice`, `tts_loudness`, `tts_speed` | Piper voice and output level. |
+| `llm.url`, `llm.model`, `llm.num_ctx` | Ollama location, model, and context size. Larger contexts use more memory. |
+| `llm.enabled`, `llm.listen`, `llm.learn`, `llm.speak`, `llm.events`, `llm.voice.enabled`, `llm.owner_talk` | Master and behavior switches. |
+| `llm.system_prompt`, `llm.context` | Persona and extra notes. |
+| `llm.reply_*_chance`, `llm.followup_seconds`, `llm.streamer_*` | Reply eligibility and streamer-specific behavior. |
+| `llm.reply_*_seconds`, `llm.user_cooldown_seconds`, `llm.mention_cooldown_seconds` | Overall and per-user pacing. |
+| `llm.max_posts_per_minute`, `llm.max_posts_per_10_minutes` | Hard chat rate caps; `0` disables the respective cap. |
+| `llm.event_*`, `llm.idle_minutes` | Event and idle remarks. |
+| `llm.allowed_words`, `llm.blocked_words`, `llm.notify_filtered` | Filter exceptions/additions and owner notifications. |
+| `llm.memory_*`, `llm.*_history` | Memory update cadence and context history. |
+| `llm.max_tokens`, `llm.temperature` | Reply length and sampling behavior. |
+| `llm.voice.name`, `llm.voice.loudness`, `llm.voice.speed` | Piper voice and output level. |
 
-The default `llm_model` is `llama3.2:3b`; the default context size is 4096
+The default `llm.model` is `llama3.2:3b`; the default context size is 4096
 tokens, temperature 0.85, and maximum reply length 80 tokens. Tune settings
 gradually and monitor `/llm log`, `/llm state`, and owner alerts.

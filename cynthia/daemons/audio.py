@@ -224,6 +224,10 @@ def drain_stderr(proc, errors):
 class AudioDaemon(Daemon):
     """Read PCM from the capture card and publish it with capture timestamps."""
 
+    IPC_SERVICE = True
+    WORKER_IPC = True
+    CONFIG_SECTION = "audio"
+
     def __init__(self, dman):
         """Resolve the capture device and start the capture process."""
 
@@ -231,12 +235,15 @@ class AudioDaemon(Daemon):
             """Keep a capture running, restarting it if it fails or stalls."""
             if not device:
                 logger.warning("No audio capture device found; will keep looking.")
+            uns.audio_device = device
+            uns.audio_capturing = False
             failures = 0
             while ns.run:
                 if not device:
                     # The card may enumerate after startup or be plugged in later
                     time.sleep(RETRY_SECONDS)
                     device = find_audio_device(env)
+                    uns.audio_device = device
                     continue
                 if not audio_wanted(uns):
                     # Nobody is listening, so leave the capture device alone
@@ -248,6 +255,7 @@ class AudioDaemon(Daemon):
                     stderr=subprocess.PIPE,
                     bufsize=0,
                 )
+                uns.audio_capturing = True
                 (logger.debug if failures else logger.info)(
                     "Capturing audio from `%s`", device
                 )
@@ -298,6 +306,7 @@ class AudioDaemon(Daemon):
                             )
                 finally:
                     _stop(proc)
+                    uns.audio_capturing = False
                 if not ns.run:
                     break
                 if not audio_wanted(uns):
@@ -326,3 +335,26 @@ class AudioDaemon(Daemon):
         )
         self.loop = loop
         self.start()
+
+    def worker_arguments(self):
+        return (find_audio_device(self.context.env), self.context.env)
+
+    @property
+    def operations(self):
+        return {"status": self.status, "restart": self.restart}
+
+    async def status(self):
+        return {
+            "device": getattr(self.context.uns, "audio_device", None),
+            "capturing": bool(getattr(self.context.uns, "audio_capturing", False)),
+        }
+
+    async def restart(self):
+        await self.restart_worker()
+        return {"restarted": True}
+
+    async def configured(self, previous):
+        return {
+            "restart_required": self._settings.get("audio", {})
+            != self.context.config.dict().get("audio", {})
+        }

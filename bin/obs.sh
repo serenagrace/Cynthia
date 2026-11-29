@@ -33,7 +33,11 @@ while true; do
         echo "No GPU display available; using Xvfb with software rendering" >&2
         xvfb-run -a -s "-screen 0 1920x1080x24" obs --disable-shutdown-check --minimize-to-tray
     fi
-    case $? in
+    status=$?
+    if [ "${1:-}" = "--once" ]; then
+        exit "$status"
+    fi
+    case "$status" in
         0|130|143)
             break
             ;;
