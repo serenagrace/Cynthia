@@ -20,7 +20,9 @@ drive when logging is enabled.
 
 Use `/shutdown` to stop the bot cleanly. The bot saves configuration and
 permissions on exit and stops its managed daemons. `/restart` exits through
-the wrapper so the bot can start again. `/reboot` requests a host reboot.
+the wrapper so the bot can start again. `/reboot` waits for Cynthia cleanup
+before requesting a host reboot by default. Set `graceful: false` to request
+the OS reboot without waiting for Cynthia cleanup.
 These lifecycle commands are privileged and some control commands are only
 available in owner DMs. Check Discord command access and bot permissions before
 relying on them.
@@ -46,7 +48,9 @@ The guardian allows 300 seconds for cleanup before terminating a stuck bot.
 After bounded local recovery attempts fail, it requests at most one automatic
 host reboot per hour; the limit is persisted across boots. An explicitly
 requested graceful reboot is handed to the guardian before cleanup, followed
-by a normal reboot and a forced attempt if normal reboot stalls. Forced reboot
+by a normal reboot and a forced attempt if normal reboot stalls. A non-graceful
+reboot skips waiting for Cynthia cleanup but still requests a normal OS reboot;
+the guardian does not escalate that request to a forced reboot. Forced recovery
 can lose unsaved data. A completely hung kernel or a shutdown that has already
 killed the guardian cannot be guaranteed to recover without a working hardware
 watchdog. Check the host's watchdog configuration independently; merely

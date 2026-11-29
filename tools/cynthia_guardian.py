@@ -382,14 +382,15 @@ class Supervisor:
         if phase == "requested":
             if lifecycle.get("force"):
                 await self._confirm_resume()
-                self._save_lifecycle(phase="force_sent", force_at=now, force_attempts=1)
-                await self.services.reboot(force=True)
+                self._save_lifecycle(phase="normal_sent", normal_at=now)
+                await self.services.reboot()
             elif bot_state in {"inactive", "failed"} or now - since >= CLEANUP_SECONDS:
                 await self._confirm_resume()
                 self._save_lifecycle(phase="normal_sent", normal_at=now)
                 await self.services.reboot()
         elif (
             phase == "normal_sent"
+            and not lifecycle.get("force")
             and now - lifecycle.get("normal_at", now) >= REBOOT_FORCE_SECONDS
         ):
             self._save_lifecycle(phase="force_sent", force_at=now, force_attempts=1)

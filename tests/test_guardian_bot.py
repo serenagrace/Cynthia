@@ -62,6 +62,27 @@ def test_lifecycle_guardian_acknowledgement(monkeypatch, action, force, ack):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("with_guardian", [False, True])
+def test_reboot_defaults_to_graceful_cleanup(monkeypatch, with_guardian):
+    assert next(p for p in control.reboot.parameters if p.name == "graceful").default
+
+    async def run():
+        guard = SimpleNamespace(intent=AsyncMock()) if with_guardian else None
+        ctx = interaction(guard)
+        monkeypatch.setattr(control, "announce_reboot", AsyncMock())
+        spawn = AsyncMock()
+        monkeypatch.setattr(control.asyncio, "create_subprocess_exec", spawn)
+
+        await control.reboot.callback(ctx)
+
+        ctx.client.__aexit__.assert_awaited_once()
+        spawn.assert_not_awaited()
+        if guard:
+            guard.intent.assert_awaited_once_with("reboot", force=False)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("ack", [True, False])
 def test_shutdown_always_stops_stream_after_guardian_attempt(monkeypatch, ack):
     async def run():
