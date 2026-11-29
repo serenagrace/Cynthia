@@ -1,5 +1,8 @@
 """Discord commands for Nintendo Switch control and macro playback."""
 
+import logging
+from contextlib import AsyncExitStack
+
 import discord
 import nxbt
 from discord import app_commands
@@ -13,11 +16,14 @@ from cynthia.utils.auth import (
     privileged_only,
 )
 from cynthia.utils.cynx import CyNXError
-from cynthia.utils.embeds import make_embed
+from cynthia.utils.embeds import error_embed, make_embed
 from cynthia.utils.encounters import encounter_log_name
+from cynthia.utils.ipc import IPCError
 from cynthia.utils.nxbt_utils import Input, Macro, submit_macro
 from cynthia.utils.onmessage import OnMessage
 from cynthia.utils.preview import preview_file
+
+logger = logging.getLogger(__name__)
 
 
 async def connect_controller(interaction, backend=None):
@@ -326,14 +332,26 @@ async def get_macro(interaction: discord.Interaction, macro: str):
 
 @app_commands.command()
 @app_commands.default_permissions(attach_files=True)
-@daemon_running("CVDaemon")
 async def show(interaction: discord.Interaction):
     """Send the latest frame captured by the computer-vision daemon."""
     await interaction.response.defer()
 
-    preview = await interaction.client.dman.request("CVDaemon", "preview", timeout=10)
-    async with preview_file(interaction.client.dman, preview) as stream:
-        embed = discord.Embed.from_dict(preview["embed"])
+    async with AsyncExitStack() as stack:
+        try:
+            preview = await interaction.client.dman.request(
+                "CVDaemon", "preview", timeout=10
+            )
+            stream = await stack.enter_async_context(
+                preview_file(interaction.client.dman, preview)
+            )
+            embed = discord.Embed.from_dict(preview["embed"])
+        except (IPCError, OSError, ValueError, KeyError, TypeError):
+            logger.exception("Could not retrieve the capture preview.")
+            await interaction.followup.send(
+                embed=error_embed("Capture preview is unavailable. Try again shortly."),
+                ephemeral=True,
+            )
+            return
         png = discord.File(fp=stream, filename="frame.png")
         try:
             await interaction.followup.send(embed=embed, file=png)

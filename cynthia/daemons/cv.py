@@ -778,7 +778,7 @@ class CVDaemon(Daemon):
     async def preview(self):
         with self._cv_lock:
             preview = self._cv_state["preview"]
-        if not preview or not isinstance(preview["png"], bytes):
+        if not preview or not isinstance(preview["png"], bytes) or not preview["png"]:
             raise DaemonUnavailable("No CV preview frame is available yet.")
         if len(preview["png"]) <= MAX_PREVIEW_BYTES:
             return preview
