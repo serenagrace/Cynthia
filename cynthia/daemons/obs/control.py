@@ -7,6 +7,7 @@ import time
 
 import obsws_python as obsws
 from obsws_python.error import OBSSDKError, OBSSDKRequestError
+from websocket import WebSocketException
 
 from cynthia.utils.streamcfg import size_for
 
@@ -92,7 +93,7 @@ class OBSControl:
                         password=self.password,
                         timeout=5,
                     )
-                except (OBSSDKError, OSError) as e:
+                except (OBSSDKError, OSError, WebSocketException) as e:
                     raise OBSError(
                         f"Can't reach OBS at {self.host}:{self.port} ({e}). "
                         "Open OBS and enable Tools > WebSocket Server Settings."
@@ -105,7 +106,7 @@ class OBSControl:
                         "OBS can't do that while it is streaming or recording."
                     ) from e
                 raise OBSError(str(e)) from e
-            except (OBSSDKError, OSError) as e:
+            except (OBSSDKError, OSError, WebSocketException) as e:
                 self.close()
                 raise OBSError(f"Lost the OBS connection: {e}") from e
 

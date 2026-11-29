@@ -32,6 +32,183 @@ def uns(**values):
     return SimpleNamespace(**{**state, **values})
 
 
+def test_obs_control_reconnects_after_websocket_disconnect(monkeypatch):
+    from websocket import WebSocketConnectionClosedException
+
+    from cynthia.daemons.obs.control import OBSError
+
+    first, second = Mock(), Mock()
+    first.set_video_settings.side_effect = WebSocketConnectionClosedException(
+        "Connection to remote host was lost."
+    )
+    second.set_video_settings.return_value = None
+    clients = Mock(side_effect=[first, second])
+    monkeypatch.setattr("cynthia.daemons.obs.control.obsws.ReqClient", clients)
+    control = OBSControl()
+
+    with pytest.raises(OBSError, match="Lost the OBS connection"):
+        control.set_video(1080, 60)
+    first.set_video_settings.assert_called_once()
+    first.base_client.ws.close.assert_called_once()
+    assert not control.connected
+
+    control.set_video(1080, 60)
+    second.set_video_settings.assert_called_once()
+    assert clients.call_count == 2
+
+
+def test_obs_control_reports_websocket_error_during_connect(monkeypatch):
+    from websocket import WebSocketConnectionClosedException
+
+    from cynthia.daemons.obs.control import OBSError
+
+    monkeypatch.setattr(
+        "cynthia.daemons.obs.control.obsws.ReqClient",
+        Mock(side_effect=WebSocketConnectionClosedException("closed")),
+    )
+    with pytest.raises(OBSError, match="Can't reach OBS"):
+        OBSControl().status()
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_obs_poll_waits_for_stable_connection_before_preparing(monkeypatch, active):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from cynthia.daemons.obs import daemon as obs_module
+
+    async def exercise():
+        daemon = obs_daemon()
+        daemon.ns = SimpleNamespace(run=True)
+        daemon.was_connected = False
+        daemon._prepare_after = None
+        daemon.status = AsyncMock(
+            return_value={"streaming": active, "recording": False}
+        )
+        daemon._set_active = AsyncMock()
+        daemon.restart_due = Mock(return_value=False)
+        daemon.no_signal_due = Mock(return_value=False)
+        daemon._output = AsyncMock()
+        daemon._apply_layout_quietly = AsyncMock()
+        task = asyncio.create_task(daemon._poll_loop())
+        try:
+            await asyncio.sleep(0.03)
+            assert daemon.status.await_count >= 2
+            daemon._output.assert_not_awaited()
+            daemon._apply_layout_quietly.assert_not_awaited()
+            await asyncio.sleep(0.12)
+            assert daemon._output.await_count == (0 if active else 1)
+            daemon._apply_layout_quietly.assert_awaited_once()
+        finally:
+            daemon.ns.run = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    monkeypatch.setattr(obs_module, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(obs_module, "OBS_STARTUP_GRACE_SECONDS", 0.08)
+    asyncio.run(exercise())
+
+
+def test_obs_poll_restarts_startup_grace_after_disconnect(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from cynthia.daemons.obs import daemon as obs_module
+    from cynthia.daemons.obs.control import OBSError
+
+    async def exercise():
+        daemon = obs_daemon()
+        daemon.ns = SimpleNamespace(run=True)
+        daemon.was_connected = False
+        daemon._prepare_after = None
+        disconnect = False
+        reconnected = asyncio.Event()
+
+        async def status():
+            nonlocal disconnect
+            if disconnect:
+                disconnect = False
+                raise OBSError("Lost the OBS connection")
+            if not daemon.was_connected:
+                reconnected.set()
+            return {"streaming": False, "recording": False}
+
+        daemon.status = status
+        daemon._set_active = AsyncMock()
+        daemon.restart_due = Mock(return_value=False)
+        daemon.no_signal_due = Mock(return_value=False)
+        daemon._output = AsyncMock()
+        daemon._apply_layout_quietly = AsyncMock()
+        task = asyncio.create_task(daemon._poll_loop())
+        try:
+            await asyncio.wait_for(reconnected.wait(), 1)
+            reconnected.clear()
+            await asyncio.sleep(0.06)
+            disconnect = True
+            await asyncio.wait_for(reconnected.wait(), 1)
+            await asyncio.sleep(0.04)
+            daemon._output.assert_not_awaited()
+            await asyncio.sleep(0.1)
+            daemon._output.assert_awaited_once()
+            daemon._apply_layout_quietly.assert_awaited_once()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    monkeypatch.setattr(obs_module, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(obs_module, "OBS_STARTUP_GRACE_SECONDS", 0.1)
+    asyncio.run(exercise())
+
+
+def test_obs_poll_survives_disconnect_during_video_setup(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from cynthia.daemons.obs import daemon as obs_module
+    from cynthia.daemons.obs.control import OBSError
+
+    async def exercise():
+        daemon = obs_daemon()
+        daemon.ns = SimpleNamespace(run=True)
+        daemon.was_connected = False
+        daemon._prepare_after = None
+        failed = asyncio.Event()
+        prepared = asyncio.Event()
+        daemon.obs.connected = True
+
+        async def status():
+            daemon.obs.connected = True
+            return {"streaming": False, "recording": False}
+
+        async def output(*args):
+            if not failed.is_set():
+                daemon.obs.connected = False
+                failed.set()
+                raise OBSError("Lost the OBS connection")
+            prepared.set()
+
+        daemon.status = status
+        daemon._set_active = AsyncMock()
+        daemon.restart_due = Mock(return_value=False)
+        daemon.no_signal_due = Mock(return_value=False)
+        daemon._output = AsyncMock(side_effect=output)
+        daemon._apply_layout_quietly = AsyncMock()
+        task = asyncio.create_task(daemon._poll_loop())
+        try:
+            await asyncio.wait_for(failed.wait(), 1)
+            daemon._apply_layout_quietly.assert_not_awaited()
+            await asyncio.wait_for(prepared.wait(), 1)
+            assert not task.done()
+            daemon._apply_layout_quietly.assert_awaited_once()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    monkeypatch.setattr(obs_module, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(obs_module, "OBS_STARTUP_GRACE_SECONDS", 0.02)
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize(
     "fps, windows, restart",
     [
@@ -991,10 +1168,11 @@ def test_stuck_output_degrades_until_worker_actually_finishes(monkeypatch, cance
         release.set()
 
 
-def test_obs_daemon_propagates_poll_failure():
+def test_obs_daemon_propagates_poll_failure(monkeypatch):
     import asyncio
     from unittest.mock import AsyncMock
 
+    monkeypatch.setattr("cynthia.daemons.obs.daemon.OBS_STARTUP_GRACE_SECONDS", 0)
     daemon = obs_daemon()
     daemon.ns = SimpleNamespace(run=True)
     daemon.was_connected = False

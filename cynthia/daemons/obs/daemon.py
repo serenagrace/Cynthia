@@ -22,6 +22,7 @@ from .overlaysync import CHECK_SECONDS, SAMPLE_SECONDS, OverlaySync
 logger = logging.getLogger(__name__)
 
 POLL_SECONDS = 2.0
+OBS_STARTUP_GRACE_SECONDS = 10
 DEFAULT_RESTART_HOURS = 24
 STOP_TIMEOUT_SECONDS = 60
 DEFAULT_NO_SIGNAL_STOP_MINUTES = 10
@@ -45,6 +46,7 @@ class OBSDaemon(ServiceDaemon):
         self._output_stalled = False
         self.overlay = OverlaySync(config)
         self.was_connected = False
+        self._prepare_after = None
         self.last_status = None
         self.restart_task = None
         self.no_signal_since = None
@@ -300,6 +302,7 @@ class OBSDaemon(ServiceDaemon):
                 if self.was_connected:
                     logger.info("Lost the OBS connection.")
                 self.was_connected = False
+                self._prepare_after = None
                 self.last_status = None
                 await self._set_active(False)
             except Exception:
@@ -316,6 +319,12 @@ class OBSDaemon(ServiceDaemon):
                 if not self.was_connected:
                     self.was_connected = True
                     logger.info("Connected to OBS.")
+                    self._prepare_after = time.monotonic() + OBS_STARTUP_GRACE_SECONDS
+                if (
+                    self._prepare_after is not None
+                    and time.monotonic() >= self._prepare_after
+                ):
+                    self._prepare_after = None
                     if not active:
                         try:
                             await self._output(self._apply_video)
@@ -323,7 +332,10 @@ class OBSDaemon(ServiceDaemon):
                             logger.warning(
                                 "Couldn't prepare OBS video settings: %s", error
                             )
-                    await self._apply_layout_quietly()
+                    if self.obs.connected:
+                        await self._apply_layout_quietly()
+                    else:
+                        self.was_connected = False
             await asyncio.sleep(POLL_SECONDS)
 
     async def _apply_layout_quietly(self):
