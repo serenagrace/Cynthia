@@ -1,10 +1,22 @@
 # Cynthia contributor instructions
 
+## Branches and releases
+
+- Never commit or push directly to Cynthia `master`. Commit to `development`;
+  the user opens and merges the pull request. Publish the core release only
+  after that merge. Plugin repositories may receive direct `master` pushes
+  when requested. Release tags are immutable.
+- Personal cross-repository setup and workflow instructions are maintained in
+  `~/.copilot/copilot-instructions.md`; keep this repository's instructions
+  focused on contributor-wide Cynthia facts.
+
 ## Setup and validation
 
 - The package requires **Python 3.11** (`requires-python=">=3.11,<3.12"` in `pyproject.toml`). Install core with `python -m pip install -e ".[dev]"` for development, or `python -m pip install -e .` to run it. Optional subsystem packages and runtimes belong to their plugin repositories; see `docs/plugins.md` and each plugin's README. The `cynthia` console entry point resolves to `cynthia.__main__:main`.
 - Run the bot with `cynthia --config config.yaml --perms perms.yaml`. It reads `DISCORD_BOT_TOKEN` (required) and `OTP_SECRET` (optional) from the repository-root `.env`. `config.yaml` must exist; nested values are recursively merged over `context.defaults.Defaults`.
 - Format Python with `bin/black.sh`; it runs Black over the repository using the `py311` target. There is a pytest suite in `tests/` (`python -m pytest`; `-m "not discord_live"` skips the live-bot checks). `cynthia/bot/applications/test.py` defines Discord test commands, not Python tests.
+- Exclude `discord_live` unless a live Discord run is explicitly requested;
+  that test changes the configured test guild and synchronizes commands.
 
 ## Architecture
 

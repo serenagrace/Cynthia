@@ -1,12 +1,11 @@
 # Copy to plugins.toml. Listing a repository authorizes execution of its code.
-# List every required plugin explicitly; see docs/plugins.md.
-plugins = [
-    # "your-account/example",
-    # { repository = "your-account/cynthia-example", name = "example", ref = "main" },
-]
+# Development host: one repository per line, optionally quoted.
+# Dependencies are declared by repository in plugin manifests, not guessed.
+# "your-account/example"
 
-# Alternatively, replace the array above with explicitly named entries:
+# Older hosts (2.0.3+) accept: plugins = ["your-account/example"]
+# Advanced options: use TOML instead of the plain list:
 # [[plugins]]
 # name = "example"
 # repository = "https://github.com/your-account/cynthia-example"
-# ref = "main" # Optional branch, tag, or full commit; default: remote HEAD.
+# ref = "v1.0.0" # Optional release tag or full commit; default: latest stable tag.

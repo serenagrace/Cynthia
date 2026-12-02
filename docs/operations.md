@@ -36,28 +36,28 @@ when Cynthia source/package files are modified or the checkout is not on
 `origin/master`; this is evaluated at startup against the local ref, so fetch
 the upstream branch before using it as a release check.
 
-## Independent recovery guardian
+## Independent recovery Rowan
 
-The cynthia-obs plugin provides the optional, separately supervised guardian.
+The cynthia-obs plugin provides the optional, separately supervised Rowan.
 It watches the
 bot's event-loop heartbeat and capture progress, controls OBS directly, and
 holds lifecycle and stream-recovery intent in a private local state directory.
 It does not use Cynthia's manager or media-ring locks. Its systemd unit is
 separate from both the bot and OBS, so a bot restart does not itself stop OBS.
 
-The guardian allows 300 seconds for cleanup before terminating a stuck bot.
+The Rowan allows 300 seconds for cleanup before terminating a stuck bot.
 After bounded local recovery attempts fail, it requests at most one automatic
 host reboot per hour; the limit is persisted across boots. An explicitly
-requested graceful reboot is handed to the guardian before cleanup, followed
+requested graceful reboot is handed to the Rowan before cleanup, followed
 by a normal reboot and a forced attempt if normal reboot stalls. A non-graceful
 reboot skips waiting for Cynthia cleanup but still requests a normal OS reboot;
-the guardian does not escalate that request to a forced reboot. Forced recovery
+the Rowan does not escalate that request to a forced reboot. Forced recovery
 can lose unsaved data. A completely hung kernel or a shutdown that has already
-killed the guardian cannot be guaranteed to recover without a working hardware
+killed the Rowan cannot be guaranteed to recover without a working hardware
 watchdog. Check the host's watchdog configuration independently; merely
 having `/dev/watchdog0` does not prove that it works.
 
-When live capture is unhealthy or its health is unknown, the guardian allows
+When live capture is unhealthy or its health is unknown, the Rowan allows
 ten seconds for recovery, switches OBS to a self-contained BRB scene, and
 silences audio.
 After five minutes on BRB it stops the stream. If OBS cannot be controlled,
@@ -66,9 +66,9 @@ only a confirmed prior live intent may resume, initially on BRB; an intentional
 shutdown or stream stop must not resume automatically. OBS and its WebSocket
 must be on the local host, and OBS must not be configured to start streaming
 automatically on launch. Scene and mute recovery is conservative when the
-guardian detects missing events or an intervention. OBS does not identify who
-caused an event: an operator action that exactly races a matching guardian
-change can be mistaken for the guardian's own action and overwritten during
+Rowan detects missing events or an intervention. OBS does not identify who
+caused an event: an operator action that exactly races a matching Rowan
+change can be mistaken for the Rowan's own action and overwritten during
 automatic restoration. Live output is rechecked before a managed reboot (or
 before emergency OBS containment); if it cannot be confirmed, automatic
 resume is disabled. Stream status is observed rather than transactional, so an
@@ -77,18 +77,20 @@ external stop racing that last check and the host failure could be missed.
 ### Installation and rollback
 
 The Cynthia and cynthia-obs repositories include four **sample** units:
-`cynthia-guardian.service`, `cynthia-guardian-failed.service`,
+`cynthia-rowan.service`, `cynthia-rowan-failed.service`,
 `cynthia-bot.service`, and cynthia-obs's `deploy/cynthia-obs.service`. Installing
 them is an operator action; updating a plugin does not replace an installed unit.
-The guardian and failed-guardian units are owned by cynthia-obs; the bot unit
-is owned by Cynthia. Guardian code is included in the cynthia-obs Python
+The Rowan and failed-Rowan units are owned by cynthia-obs; the bot unit
+is owned by Cynthia. Rowan code is included in the cynthia-obs Python
 package and runs independently of the bot. The plugin manager copies the
 sample units from the plugin checkout, not from its wheel.
 Plan a broadcast outage, back up the existing unit and configuration, and
 review the paths in each file. Set `User=` in the OBS unit to the account that
-owns the OBS profile and scene collection. The guardian and bot run as root;
+owns the OBS profile and scene collection. The Rowan and bot run as root;
 the OBS account still needs the headless-display permissions described below.
 Keep `.env` and all credentials in the working directory, never on the drive.
+Set `CYNTHIA_ROWAN_SOCKET=/run/cynthia-rowan/rowan.sock` in the bot service
+environment so it connects to Rowan's local socket.
 Before restarting an existing OBS unit, install the updated Cynthia and
 cynthia-obs plugin. On startup, the plugin manager copies the OBS launcher and
 deployment files into the working directory. Existing files are never
@@ -100,47 +102,54 @@ Stop the old tmux-based unit and verify that its bot and OBS processes have
 exited before enabling these units: running both supervision schemes would
 create competing owners. Install all four reviewed files into
 `/etc/systemd/system/`, run `sudo systemctl daemon-reload`, then enable and
-start `cynthia-obs.service` and `cynthia-guardian.service`. The guardian starts
+start `cynthia-obs.service` and `cynthia-rowan.service`. The Rowan starts
 `cynthia-bot.service`; do not separately enable an automatic bot restart loop.
-If systemd exhausts guardian restarts, the failed-guardian unit stops the
+If systemd exhausts Rowan restarts, the failed-Rowan unit stops the
 dedicated OBS service and requests an automatic reboot under the same persistent
 hourly limit. During the cooldown, OBS remains stopped and operator
 intervention may be needed. If the persistent state is unreadable, the
 fallback requests an OBS stop but does not bypass the reboot limit.
-An intentional stop of the guardian is not a failure: stop the broadcast
+An intentional stop of the Rowan is not a failure: stop the broadcast
 and OBS first.
 
-Check `sudo systemctl status cynthia-guardian cynthia-bot cynthia-obs` and
-`sudo /srv/usr/cynthia/env/bin/python -m cynthia_obs.guardian.ctl status`.
+Check `sudo systemctl status cynthia-rowan cynthia-bot cynthia-obs` and
+`sudo /srv/usr/cynthia/env/bin/python -m cynthia_obs.rowan.ctl status`.
 After an intentional `/shutdown`, use
-`sudo /srv/usr/cynthia/env/bin/python -m cynthia_obs.guardian.ctl start`
-to permit the bot to start again. The guardian state lives under
-`/var/lib/cynthia-guardian/`, outside the drive; do not delete or edit it to
+`sudo /srv/usr/cynthia/env/bin/python -m cynthia_obs.rowan.ctl start`
+to permit the bot to start again. The Rowan state lives under
+`/var/lib/cynthia-rowan/`, outside the drive; do not delete or edit it to
 bypass the reboot limit.
 
 If the failure helper stopped OBS and the host did not reboot, resolve the
-guardian failure and confirm it is healthy before manually starting
-`cynthia-obs.service`. The guardian does not restart the OBS unit after
+Rowan failure and confirm it is healthy before manually starting
+`cynthia-obs.service`. The Rowan does not restart the OBS unit after
 containment.
 
-To roll back, first stop the broadcast, then stop the guardian-managed bot,
-OBS, and guardian. Disable the two enabled guardian units and restore the
+To roll back, first stop the broadcast, then stop the Rowan-managed bot,
+OBS, and Rowan. Disable the two enabled Rowan units and restore the
 previously backed-up tmux service or matching OBS unit and checkout. For an
-older guardian restore its core checkout and both old unit files together;
-the old `tools.*` module paths are no longer present in the new core. Start
-only one supervision scheme. Retain the guardian state and configuration
-backups; do not reset them as part of rollback. Removing cynthia-obs from
+older deployment, restore its matching package, core checkout and unit files
+together. Start only one supervision scheme. Retain the Rowan state and
+configuration backups; do not reset them as part of rollback. Removing cynthia-obs from
 `plugins.toml` removes unchanged managed deployment files on the next startup,
 but does not disable or remove an installed systemd unit; stop and manage that
 unit separately before removing the plugin.
 
-For an existing guardian installation, plan a broadcast outage and stop OBS
-and both guardian-managed processes before changing versions. Install the new
-plugin package and verify its modules import in the service's Python, then
-review and install **both** plugin guardian units together before restarting.
-Never leave an old `tools.*` unit pointing at a new core checkout. The socket,
-state path, lock, and on-disk state schema remain compatible; retain the state
-and reboot cooldown. Plugin deployment copying does not overwrite locally
+For an existing Guardian installation, plan a broadcast outage and stop OBS,
+the bot, and Guardian before changing versions. Install the matching Rowan-capable
+core and plugin together. Guardian module and class names and
+`CYNTHIA_GUARDIAN_SOCKET` are no longer supported. Replace the old bot unit's
+environment and ordering, and install both Rowan units; disable the old
+`cynthia-guardian` and `cynthia-guardian-failed` units. The socket moves from
+`/run/cynthia-guardian/guardian.sock` to `/run/cynthia-rowan/rowan.sock`.
+While all supervisors are stopped, migrate
+`/var/lib/cynthia-guardian/state.json` to
+`/var/lib/cynthia-rowan/state.json`, retaining its private ownership,
+permissions, and reboot cooldown. The lock name also changes, so do not run
+old and new supervisors concurrently. OBS's automatically managed BRB scene
+and sources use new Rowan names; resolve any pending BRB recovery before
+upgrading and review the scene collection after the upgrade. Plugin deployment
+copying does not overwrite locally
 modified files or installed systemd units: inspect conflicts and replace both
 units explicitly as an operator, then reload systemd. Test the failure unit
 and monitoring procedure in a controlled environment before relying on them.

@@ -9,6 +9,7 @@ from cynthia.plugins import PluginError
 from cynthia.utils.embeds import error_embed, make_embed
 
 logger = logging.getLogger(__name__)
+PLUGIN_POLL_SECONDS = 15 * 60
 
 
 class PluginUpdates(discord.ui.View):
@@ -46,7 +47,9 @@ class PluginUpdates(discord.ui.View):
         if str(interaction.user.id) == self.owner:
             return True
         await interaction.response.send_message(
-            "Only the bot owner can update plugins.", ephemeral=True
+            "Only the bot owner can update plugins.",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
         return False
 
@@ -57,25 +60,33 @@ class PluginUpdates(discord.ui.View):
         await interaction.response.defer(ephemeral=True, thinking=True)
         if name in self.busy or button.disabled:
             await interaction.followup.send(
-                "This update is already being staged.", ephemeral=True
+                "This update is already being staged.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         self.busy.add(name)
         try:
             await asyncio.to_thread(self.manager.stage_update, name, commit)
         except PluginError as error:
-            await interaction.followup.send(embed=error_embed(error), ephemeral=True)
+            await interaction.followup.send(
+                embed=error_embed(error),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
         except Exception:
             logger.exception("Could not stage plugin %s.", name)
             await interaction.followup.send(
                 embed=error_embed("Could not stage the update. Check the bot logs."),
                 ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
         else:
             button.disabled = True
             await interaction.followup.send(
                 f"Update for {name} staged. Restart Cynthia to install and activate it.",
                 ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             if interaction.message is not None:
                 try:
@@ -142,28 +153,207 @@ class PluginUpdates(discord.ui.View):
                     logger.warning("Could not refresh plugin update buttons.")
 
 
-async def report_plugins(bot):
-    """DM plugin errors and update offers once after Discord becomes ready."""
+class CoreUpdate(PluginUpdates):
+    """Stage core independently of the plugin Stage all action."""
+
+    def __init__(self, manager, owner, commit):
+        super().__init__(manager, owner, ())
+        self.commit = commit
+        self.staging = False
+        button = discord.ui.Button(
+            label="Stage core", style=discord.ButtonStyle.primary
+        )
+        button.callback = self.stage_core
+        self.add_item(button)
+
+    async def stage_core(self, interaction):
+        if not await self.interaction_check(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        button = self.children[0]
+        if self.staging or button.disabled:
+            await interaction.followup.send(
+                "This core update is already being staged.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        self.staging = True
+        try:
+            await asyncio.to_thread(self.manager.stage_core_update, self.commit)
+        except PluginError as error:
+            await interaction.followup.send(
+                embed=error_embed(error),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except Exception:
+            logger.exception("Could not stage the Cynthia core update.")
+            await interaction.followup.send(
+                embed=error_embed("Could not stage core. Check the bot logs."),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        else:
+            button.disabled = True
+            await interaction.followup.send(
+                "Cynthia core update staged. Restart Cynthia to install it. "
+                "The running process is unchanged.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            message = interaction.message or self.message
+            if message is not None:
+                try:
+                    await message.edit(view=self)
+                except discord.HTTPException:
+                    logger.warning("Could not refresh the core update button.")
+        finally:
+            self.staging = False
+
+
+async def poll_plugins(bot):
+    """Check release candidates without changing the running plugin set."""
+    while True:
+        await asyncio.sleep(PLUGIN_POLL_SECONDS)
+        try:
+            await asyncio.to_thread(bot.plugins.poll)
+            await report_plugins(bot, startup=False)
+        except Exception:
+            logger.exception("Could not check for plugin updates.")
+
+
+async def report_plugins(bot, *, startup=True, force=False, interaction=None):
+    """Report startup results or current offers; automatic offers are session-unique."""
     manager = bot.plugins
-    if not manager.errors and not manager.updates:
+    seen = getattr(bot, "_plugin_offers_reported", None)
+    if seen is None:
+        seen = bot._plugin_offers_reported = set()
+    incompatible = getattr(manager, "incompatible", {})
+    offers = [
+        (name, commit)
+        for name, commit in manager.updates.items()
+        if name not in incompatible and (force or (name, commit) not in seen)
+    ]
+    seen_core = getattr(bot, "_core_offers_reported", None)
+    if seen_core is None:
+        seen_core = bot._core_offers_reported = set()
+    core = getattr(manager, "core", {}) or {}
+    core_offer = core.get("offer")
+    if core_offer and (
+        not core_offer.get("commit")
+        or (not force and core_offer["commit"] in seen_core)
+    ):
+        core_offer = None
+    warnings = incompatible if force else {}
+    seen_errors = getattr(bot, "_plugin_errors_reported", None)
+    if seen_errors is None:
+        seen_errors = bot._plugin_errors_reported = set()
+    errors = {
+        name: reason
+        for name, reason in manager.errors.items()
+        if force or (name, reason) not in seen_errors
+    }
+    installed = [
+        (name, manager.active[name].version)
+        for name in getattr(manager, "installed", ())
+        if startup and name in manager.active
+    ]
+    if (
+        not errors
+        and not offers
+        and not installed
+        and not core_offer
+        and not warnings
+        and interaction is None
+    ):
         return
     try:
-        owner = await bot.fetch_user(int(bot.owner))
-        if manager.errors:
-            lines = [f"**{name}**: {reason}" for name, reason in manager.errors.items()]
+        if interaction is None:
+            owner = await bot.fetch_user(int(bot.owner))
+            send = owner.send
+        else:
+
+            async def send(**kwargs):
+                return await interaction.followup.send(
+                    **kwargs, ephemeral=True, wait=True
+                )
+
+        if interaction is not None:
+            pending = sum(
+                bool(receipt.get("pending"))
+                for receipt in getattr(manager, "_state", {}).values()
+            )
+            core_summary = ""
+            if core_offer:
+                core_summary += "\nA Cynthia core update is also available."
+            if core.get("pending"):
+                pending_core = core["pending"]
+                version = pending_core.get("version") or pending_core.get("commit")
+                core_summary += f"\nCore staged: {version or 'yes'}."
+            await send(
+                embed=make_embed(
+                    "Plugin refresh",
+                    f"{len(manager.configured)} configured; "
+                    f"{len(offers)} available; {pending} staged; {len(errors)} errors."
+                    "\nChecks only fetch candidates. Restart to apply staged changes."
+                    + core_summary,
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        if errors:
+            lines = [f"**{name}**: {reason}" for name, reason in errors.items()]
             for offset in range(0, len(lines), 10):
-                await owner.send(
+                await send(
                     embed=error_embed(
                         "\n".join(lines[offset : offset + 10])[:4000],
                         title="Plugin loading errors",
                     ),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
-        offers = [
-            (name, commit)
-            for name, commit in manager.updates.items()
-            if name in manager.active
-        ]
+                seen_errors.update(list(errors.items())[offset : offset + 10])
+        if warnings:
+            lines = [f"**{name}**: {reason}" for name, reason in warnings.items()]
+            for offset in range(0, len(lines), 10):
+                await send(
+                    embed=error_embed(
+                        "\n".join(lines[offset : offset + 10])[:4000],
+                        title="Incompatible plugin releases",
+                    ),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+        for offset in range(0, len(installed), 20):
+            await send(
+                embed=make_embed(
+                    "Plugins installed",
+                    "\n".join(
+                        f"**{name}**: {version}"
+                        for name, version in installed[offset : offset + 20]
+                    )[:4000],
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        if core_offer:
+            commit = core_offer["commit"]
+            version = core_offer.get("version") or "unknown"
+            tag = core_offer.get("tag") or version
+            url = core_offer.get("url")
+            release = f"[{tag}]({url})" if url else tag
+            released_at = core_offer.get("released_at")
+            released = f"<t:{int(released_at)}:R>" if released_at else "unavailable"
+            view = CoreUpdate(manager, bot.owner, commit)
+            view.message = await send(
+                embed=make_embed(
+                    "Cynthia core update available",
+                    f"Version: {version}\nRelease: {release}\n"
+                    f"Commit: `{commit[:12]}`\nReleased: {released}\n\n"
+                    "Approval stages core only. Restart to install it. "
+                    "Stage all plugins does not stage core.",
+                ),
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            seen_core.add(commit)
         views, busy = [], set()
         for offset in range(0, len(offers), 20):
             batch = offers[offset : offset + 20]
@@ -179,7 +369,7 @@ async def report_plugins(bot):
                 views=views,
             )
             views.append(view)
-            view.message = await owner.send(
+            view.message = await send(
                 embed=make_embed(
                     "Plugin updates available",
                     description
@@ -188,5 +378,6 @@ async def report_plugins(bot):
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
+            seen.update(batch)
     except Exception:
-        logger.exception("Could not deliver the plugin startup report.")
+        logger.exception("Could not deliver the plugin report.")

@@ -23,10 +23,10 @@ from cynthia.bot.applications import shell as shell_app
 from cynthia.bot.bot import Bot
 from cynthia.context.perms import PermsLoader
 from cynthia.utils.config import Config
-from cynthia.utils.guardian import Guardian, publish_heartbeats
 from cynthia.utils.ipc import Client, DaemonUnavailable, Server
 from cynthia.utils.namespace import Namespace
 from cynthia.utils.onmessage import OnMessage
+from cynthia.utils.rowan import Rowan, publish_heartbeats
 
 
 def _png_fixture(color=b"\x40\x80\xc0\xff"):
@@ -230,11 +230,11 @@ async def _exercise_live_daemon_commands(bot, guild, channel, owner, user, tmp_p
             await asyncio.to_thread(child.join, 5)
 
 
-async def _exercise_live_guardian_notice(channel, tmp_path):
-    """Deliver a fake guardian incident over Discord before acknowledging it."""
+async def _exercise_live_rowan_notice(channel, tmp_path):
+    """Deliver a fake rowan incident over Discord before acknowledging it."""
     acknowledged = asyncio.Event()
     posted = []
-    path = str(tmp_path / "guardian.sock")
+    path = str(tmp_path / "rowan.sock")
 
     async def handle(reader, writer):
         message = json.loads(await reader.readline())
@@ -247,7 +247,7 @@ async def _exercise_live_guardian_notice(channel, tmp_path):
                     else [
                         {
                             "id": "test-incident",
-                            "text": "Cynthia guardian test incident",
+                            "text": "Cynthia rowan test incident",
                         }
                     ]
                 ),
@@ -269,7 +269,7 @@ async def _exercise_live_guardian_notice(channel, tmp_path):
 
     server = await asyncio.start_unix_server(handle, path)
     task = asyncio.create_task(
-        publish_heartbeats(Guardian(path), SimpleNamespace(), deliver)
+        publish_heartbeats(Rowan(path), SimpleNamespace(), deliver)
     )
     try:
         await asyncio.wait_for(acknowledged.wait(), timeout=30)
@@ -575,7 +575,7 @@ def test_test_bot_exercises_live_guild_and_safe_command_callbacks(tmp_path):
             await _exercise_live_daemon_commands(
                 bot, guild, channel, owner, test_user, tmp_path
             )
-            await _exercise_live_guardian_notice(channel, tmp_path)
+            await _exercise_live_rowan_notice(channel, tmp_path)
         finally:
             if added_role and test_user is not None and test_role is not None:
                 await test_user.remove_roles(

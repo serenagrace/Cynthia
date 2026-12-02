@@ -53,7 +53,7 @@ def build_about_embed(client, errors=None):
     plugins = "\n".join(plugin_version_lines(client))
     if plugins:
         if len(plugins) > 1024:
-            plugins = plugins[:990] + "\n... see /plugin_versions"
+            plugins = plugins[:990] + "\n... see /plugin list"
         embed.add_field(name="Plugins:", value=plugins, inline=False)
     if errors:
         embed.add_field(

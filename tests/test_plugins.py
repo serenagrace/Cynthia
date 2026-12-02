@@ -78,14 +78,23 @@ def test_optional_manifest_contracts_are_validated_and_survive_owner_handoff(tmp
 
 def git(path, *args):
     return subprocess.run(
-        ["git", "-C", str(path), *args],
+        [
+            "git",
+            "-c",
+            "tag.gpgSign=false",
+            "-c",
+            "commit.gpgSign=false",
+            "-C",
+            str(path),
+            *args,
+        ],
         check=True,
         capture_output=True,
         text=True,
     ).stdout.strip()
 
 
-def commit(path, contents):
+def commit(path, contents, *, release=True):
     (path / "pyproject.toml").write_text(contents)
     git(path, "add", "pyproject.toml")
     git(
@@ -98,6 +107,9 @@ def commit(path, contents):
         "-m",
         "fixture",
     )
+    if release:
+        number = len(git(path, "tag", "--list").splitlines())
+        git(path, "tag", f"v1.0.{number}")
     return git(path, "rev-parse", "HEAD")
 
 
@@ -117,6 +129,10 @@ def repositories(tmp_path, monkeypatch):
 
     monkeypatch.setattr("cynthia.plugins.importlib.metadata.version", version)
     monkeypatch.setattr("cynthia.plugins.os.geteuid", lambda: 1000)
+    monkeypatch.setattr(
+        PluginManager, "_release_time", staticmethod(lambda *_: 1700000000)
+    )
+    monkeypatch.setattr("cynthia.core_updates.poll_core", lambda manager: None)
 
     def create(name, **kwargs):
         path = tmp_path / f"remote-{name}"
@@ -233,12 +249,397 @@ def test_mixed_shorthand_installs_dependencies_before_dependents(repositories):
     manager = repositories.manager([])
     manager.filename.write_text(
         'plugins = ["example/other", '
-        '{name = "sample", repository = "https://github.com/example/sample.git", ref = "main"}]\n'
+        '{name = "sample", repository = "https://github.com/example/sample.git", ref = "v1.0.0"}]\n'
     )
     manager.prepare()
     assert not manager.errors
     assert set(manager.active) == {"sample", "other"}
     assert repositories.installs == ["sample", "other"]
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        '# Plugins\nexample/sample\n\n"example/other" # Another plugin\n',
+        "\"example/sample\"\n'https://github.com/example/other.git'\n",
+        "https://github.com/example/sample.git\nexample/other # Comment\n",
+    ],
+)
+def test_plain_repository_lists_and_rereading(tmp_path, contents):
+    config = tmp_path / "plugins.toml"
+    config.write_text(contents)
+    manager = PluginManager(config)
+    manager._read_config()
+    assert set(manager.configured) == {"sample", "other"}
+    config.write_text("example/other\n")
+    manager._read_config()
+    assert list(manager.configured) == ["other"]
+
+
+@pytest.mark.parametrize(
+    "repository",
+    [
+        "serenagrace/cynthia-plugin",
+        "https://github.com/serenagrace/cynthia-plugin.git",
+        "https://github.com/SerenaGrace/Cynthia-Plugin",
+    ],
+)
+def test_specific_template_repository_is_never_fetched(tmp_path, repository):
+    config = tmp_path / "plugins.toml"
+    config.write_text(f'plugins = [{{name = "sample", repository = "{repository}"}}]')
+    manager = PluginManager(config)
+    manager._run = Mock()
+    manager.prepare()
+    assert "template" in manager.errors["plugins"]
+    manager._run.assert_not_called()
+
+
+def test_recursive_repository_dependencies_install_in_order(repositories):
+    repositories.create("base")
+    repositories.create("middle", requires=("example/base",))
+    repositories.create("top", requires=("https://github.com/example/middle.git",))
+    manager = repositories.manager([])
+    manager.filename.write_text('"example/top"\n')
+    manager.prepare()
+    assert not manager.errors
+    assert repositories.installs == ["base", "middle", "top"]
+    assert manager.installed == ["base", "middle", "top"]
+    assert manager.filename.read_text() == '"example/top"\n'
+    assert manager.active["top"].requires == ("middle",)
+    restored = PluginManager(manager.filename)
+    restored._restore(manager._snapshot())
+    assert restored.active["middle"].dependency_repositories == {
+        "base": "https://github.com/example/base"
+    }
+
+
+def test_legacy_manifest_can_declare_dependency_repositories(repositories):
+    repositories.create("base")
+    remote = repositories.create("sample", requires=("base",))
+    commit(
+        remote,
+        manifest(requires=("base",))
+        + 'dependency_repositories = {base = "example/base"}\n',
+    )
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert not manager.errors
+    assert repositories.installs == ["base", "sample"]
+
+
+def test_dependency_owner_is_not_guessed(repositories):
+    repositories.create("sample", requires=("missing",))
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert "explicit repository" in manager.errors["sample"]
+    assert "missing" not in manager.configured
+    assert not repositories.installs
+
+
+def test_template_dependency_is_rejected_without_fetching_it(repositories):
+    repositories.create("sample", requires=("serenagrace/cynthia-plugin",))
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert "template" in manager.errors["sample"]
+    assert not (manager.root / "cynthia-plugin").exists()
+    assert not repositories.installs
+
+
+def test_release_poll_ignores_branch_commits_and_prereleases(repositories):
+    remote = repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    original = manager._state["sample"]["commit"]
+    candidate = commit(remote, manifest() + "# Unreleased work\n", release=False)
+    git(remote, "tag", "v2.0.0-rc.1")
+    manager.poll()
+    assert not manager.updates
+    git(remote, "tag", "v1.1.0")
+    manager.poll()
+    assert manager.updates == {"sample": candidate}
+    assert manager.releases["sample"] == "v1.1.0"
+    assert git(manager.root / "sample", "rev-parse", "HEAD") == original
+    assert repositories.installs == ["sample"]
+    assert manager.active["sample"].version == "1.0"
+
+
+def test_live_new_install_and_dependencies_are_only_installed_after_restart(
+    repositories,
+):
+    repositories.create("base")
+    repositories.create("sample", requires=("example/base",))
+    manager = repositories.manager([])
+    manager.prepare()
+    manager.filename.write_text("example/sample\n")
+    manager.poll()
+    assert set(manager.updates) == {"sample", "base"}
+    assert not manager.active
+    assert not repositories.installs
+    expected = manager.updates["sample"]
+    manager.stage_update("sample", expected)
+    assert manager._state["sample"]["pending"] == expected
+    assert not repositories.installs
+    restarted = repositories.manager([("sample", None)])
+    restarted.prepare()
+    assert not restarted.errors
+    assert repositories.installs == ["base", "sample"]
+    assert restarted._state["sample"]["commit"] == expected
+    assert set(restarted.installed) == {"base", "sample"}
+    assert restarted._state["sample"]["released_at"] == 1700000000
+
+
+def test_unstage_new_install_keeps_environment_unchanged(repositories):
+    repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.poll()
+    expected = manager.updates["sample"]
+    manager.stage_update("sample", expected)
+    manager.unstage_update("sample")
+    assert "pending" not in manager._state["sample"]
+    assert manager.updates["sample"] == expected
+    assert not manager.active and not repositories.installs
+
+
+def test_disable_is_persistent_and_only_takes_effect_on_restart(repositories):
+    repositories.create("base")
+    repositories.create("sample", requires=("example/base",))
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    manager.set_enabled("base", False)
+    assert set(manager.active) == {"sample", "base"}
+    assert not manager.is_enabled("base")
+    restarted = repositories.manager([("sample", None)])
+    restarted.prepare()
+    assert not restarted.active
+    assert "base" in restarted.disabled
+    assert "disabled" in restarted.errors["sample"]
+    restarted.set_enabled("base", True)
+    restarted = repositories.manager([("sample", None)])
+    restarted.prepare()
+    assert not restarted.errors
+    assert set(restarted.active) == {"sample", "base"}
+    assert repositories.installs == ["base", "sample"]
+    assert not restarted.installed
+
+
+def test_poll_refuses_dependency_repository_conflicts(repositories):
+    repositories.create("base")
+    repositories.create("sample", requires=("other-owner/base",))
+    manager = repositories.manager([("sample", None), ("base", None)])
+    manager.poll()
+    assert "Conflicting repositories" in manager.errors["base"]
+    assert not manager.updates
+    assert not repositories.installs
+
+
+def test_live_poll_preserves_active_code_when_candidate_manifest_fails(repositories):
+    remote = repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    current = manager._state["sample"]["commit"]
+    commit(remote, manifest().replace("api = 1", "api = 9"))
+    manager.poll()
+    assert "sample" in manager.active
+    assert "sample" in manager.errors
+    assert not manager.updates
+    assert git(manager.root / "sample", "rev-parse", "HEAD") == current
+    commit(remote, manifest() + "# repaired\n")
+    manager.poll()
+    assert not manager.errors
+    assert "sample" in manager.updates
+
+
+def test_initial_install_requires_a_tagged_release(repositories):
+    remote = repositories.create("sample")
+    git(remote, "tag", "--delete", "v1.0.0")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert "release tags" in manager.errors["sample"]
+    assert not repositories.installs
+
+
+def test_branch_refs_cannot_bypass_release_only_updates(repositories):
+    repositories.create("sample")
+    manager = repositories.manager([("sample", "main")])
+    manager.prepare()
+    assert "release tag or full commit" in manager.errors["sample"]
+    assert not repositories.installs
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "",
+        "# My plugins\n",
+        "example/base # Keep this comment\n",
+        'plugins = ["example/base" # Keep this comment\n]\n',
+        'plugins = [{repository="example/base", ref="v1.0.0"}]\n',
+        '[[plugins]]\nrepository = "example/base"\nref = "v1.0.0"\n',
+    ],
+)
+def test_add_validates_before_appending_without_live_install(repositories, contents):
+    repositories.create("base")
+    repositories.create("sample", requires=("example/base",))
+    manager = repositories.manager([])
+    manager.filename.write_text(contents)
+    added = manager.add("https://github.com/example/sample.git")
+    assert added.name == "sample"
+    assert set(manager.updates) == {"base", "sample"}
+    assert not repositories.installs
+    assert not manager.active
+    if "Keep this comment" in contents:
+        assert "Keep this comment" in manager.filename.read_text()
+    manager._read_config()
+    assert "sample" in manager.configured
+    if "ref=" in contents or "ref =" in contents:
+        assert manager.configured["base"].ref == "v1.0.0"
+
+
+def test_add_rejects_incompatible_release_without_editing_config(repositories):
+    remote = repositories.create("sample")
+    commit(
+        remote,
+        manifest().replace("dependencies = []", 'dependencies = ["cynthia>=99"]'),
+    )
+    manager = repositories.manager([])
+    contents = manager.filename.read_text()
+    with pytest.raises(PluginError, match="requires cynthia>=99"):
+        manager.add("example/sample")
+    assert manager.filename.read_text() == contents
+    assert not repositories.installs and not manager.active
+
+
+def test_incompatible_updates_are_not_offered_or_reported_as_errors(repositories):
+    remote = repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    original = manager._state["sample"]["commit"]
+    commit(
+        remote,
+        manifest().replace("dependencies = []", 'dependencies = ["cynthia>=99"]'),
+    )
+    manager.poll()
+    assert not manager.updates and not manager.errors
+    assert "requires cynthia>=99" in manager.incompatible["sample"]
+    assert git(manager.root / "sample", "rev-parse", "HEAD") == original
+    restarted = repositories.manager([("sample", None)])
+    restarted.prepare()
+    assert not restarted.updates and not restarted.errors
+    assert "sample" in restarted.incompatible
+
+
+def test_staging_preserves_other_plugins_changed_on_disk(repositories):
+    remote = repositories.create("sample")
+    repositories.create("other")
+    manager = repositories.manager([("sample", None), ("other", None)])
+    manager.prepare()
+    updated = commit(remote, manifest() + "# Release\n")
+    manager.poll()
+    state_file = manager.root / "state.json"
+    saved = json.loads(state_file.read_text())
+    saved["other"]["enabled"] = False
+    state_file.write_text(json.dumps(saved))
+    manager.stage_update("sample", updated)
+    assert not json.loads(state_file.read_text())["other"]["enabled"]
+
+
+def test_failed_dependency_discovery_preserves_deployed_files(repositories, tmp_path):
+    remote = repositories.create("base")
+    (remote / "bin").mkdir()
+    (remote / "bin/base.sh").write_text("keep")
+    git(remote, "add", "bin")
+    commit(remote, manifest("base", files=["bin/base.sh"]))
+    repositories.create("sample", requires=["example/base"])
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert (tmp_path / "bin/base.sh").read_text() == "keep"
+    (manager.root / "sample/pyproject.toml").write_text("local edits")
+    restarted = repositories.manager([("sample", None)])
+    restarted.prepare()
+    assert "sample" in restarted.errors
+    assert (tmp_path / "bin/base.sh").read_text() == "keep"
+
+
+def test_clean_removes_repos_at_exit_and_reinstalls_same_commit(repositories, tmp_path):
+    remote = repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    original = manager._state["sample"]["commit"]
+    commit(remote, manifest() + "# New release not staged\n")
+    preserved = [
+        manager.filename,
+        tmp_path / ".env",
+        tmp_path / "data.bin",
+        tmp_path / "bin" / "edited.sh",
+    ]
+    for path in preserved[1:]:
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("untouched")
+    before = {path: path.read_bytes() for path in preserved}
+    assert manager.clean() == 1
+    assert (manager.root / "sample").exists()
+    assert manager._state["sample"]["commit"] == original
+    assert "pending" not in manager._state["sample"]
+    manager.cleanup()
+    assert not (manager.root / "sample").exists()
+    assert all(path.read_bytes() == contents for path, contents in before.items())
+    restarted = repositories.manager([("sample", None)])
+    restarted.prepare()
+    assert not restarted.errors
+    assert restarted._state["sample"]["commit"] == original
+    assert repositories.installs == ["sample", "sample"]
+    assert not restarted.installed
+
+
+def test_clean_preserves_explicitly_staged_update(repositories):
+    remote = repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    updated = commit(remote, manifest() + "# Approved release\n")
+    manager.poll()
+    manager.stage_update("sample", updated)
+    manager.clean()
+    manager.cleanup()
+    restarted = repositories.manager([("sample", None)])
+    restarted.prepare()
+    assert not restarted.errors
+    assert restarted._state["sample"]["commit"] == updated
+    assert "pending" not in restarted._state["sample"]
+
+
+def test_clean_does_not_follow_replaced_repository_symlinks(repositories, tmp_path):
+    repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    source = manager.root / "sample"
+    external = tmp_path / "keep"
+    source.rename(external)
+    source.symlink_to(external, target_is_directory=True)
+    manager.clean()
+    manager.cleanup()
+    assert (external / "pyproject.toml").is_file()
+    assert "symlinked" in manager.errors["sample"]
+    assert manager._state["sample"]["clean"]
+
+
+def test_add_rejects_template_before_running_git(repositories):
+    manager = repositories.manager([])
+    manager._run = Mock()
+    before = manager.filename.read_text()
+    with pytest.raises(PluginError, match="template"):
+        manager.add("serenagrace/cynthia-plugin")
+    manager._run.assert_not_called()
+    assert manager.filename.read_text() == before
+
+
+def test_plugin_progress_is_visible_without_subprocess_output(repositories, capsys):
+    repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "[plugins] sample: Installing 1.0" in captured.err
+    assert "Checking installed package dependencies" in captured.err
 
 
 def test_shorthand_preserves_cached_git_suffix_installation(repositories):

@@ -53,9 +53,18 @@ def main():
         os.environ[VERBOSE_ENV] = "1"
         setup_logging()
 
-    from .plugins import PluginManager
+    from .plugins import PluginError, PluginManager
 
     plugins = PluginManager()
+    try:
+        if plugins.prepare_core():
+            os.execv(
+                sys.executable,
+                [sys.executable, "-I", "-m", "cynthia", *sys.argv[1:]],
+            )
+    except (PluginError, OSError, ValueError):
+        logger.exception("Could not apply the staged Cynthia release; startup stopped.")
+        return 1
     plugins.prepare()
     configure_plugin_parser(parser, plugins)
     args = parser.parse_args()
@@ -84,6 +93,11 @@ def main():
     except KeyboardInterrupt:
         # Ctrl-C is an expected way to stop the bot, at any point in startup
         pass
+    finally:
+        try:
+            plugins.cleanup()
+        except (PluginError, OSError, ValueError):
+            logger.exception("Could not finish queued plugin repository cleanup.")
 
     action = _exit_action(bot)
     logger.notice(f"Shutting down ({action or 'interrupted'}).")
@@ -97,8 +111,8 @@ def main():
         logger.notice("Restarting...")
         exit(2)
     if action == "Reboot":
-        if getattr(bot, "guardian_reboot_supervised", False):
-            logger.notice("Reboot handed off to guardian.")
+        if getattr(bot, "rowan_reboot_supervised", False):
+            logger.notice("Reboot handed off to rowan.")
         else:
             logger.notice("Rebooting host...")
             subprocess.run(["sudo", "-n", "reboot"])
