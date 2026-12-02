@@ -172,6 +172,22 @@ DM_ONLY_CONTEXTS = app_commands.AppCommandContext(
 )
 
 
+class PermGroup(app_commands.Group):
+    """Command group usable only by users with the privileged permission."""
+
+    def __init__(self, permission, **kwargs):
+        """Create the group restricted to privileged users."""
+        self.permission = permission
+        super().__init__(**kwargs)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Require the privileged permission for every subcommand."""
+        return _require(
+            interaction.client.perms_check(interaction, perm=self.permission),
+            f"You need the `{self.permission}` permission to use this command.",
+        )
+
+
 class OwnerGroup(app_commands.Group):
     """Command group usable only by the bot owner, and only in DMs."""
 
