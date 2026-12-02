@@ -8,7 +8,6 @@ from cynthia.utils.log import (
     NOISY_LOGGERS,
     QUIET_OCR_LOGGERS,
     VERBOSE_ENV,
-    VERBOSE_LOGGERS,
     log_to_file,
     setup_logging,
 )
@@ -52,7 +51,20 @@ def test_discord_logs_start_at_info(monkeypatch, name):
 
 
 @pytest.mark.parametrize("verbose, shown", [("", False), ("1", True)])
-def test_macro_steps_reach_the_console_only_when_verbose(monkeypatch, verbose, shown):
+@pytest.mark.parametrize(
+    "name",
+    [
+        "cynthia.daemons.nxbt.steps",
+        "cynthia.daemons.nxbt.encounters",
+        "cynthia.daemons.cv.encounters",
+        "cynx.nxbt.steps",
+        "cynx.nxbt.encounters",
+        "cycv.cv.encounters",
+    ],
+)
+def test_routine_activity_reaches_the_console_only_when_verbose(
+    monkeypatch, verbose, shown, name
+):
     root = logging.getLogger()
     saved = root.level, root.handlers[:]
     monkeypatch.setenv(VERBOSE_ENV, verbose)
@@ -60,10 +72,10 @@ def test_macro_steps_reach_the_console_only_when_verbose(monkeypatch, verbose, s
         setup_logging()
         console = next(h for h in root.handlers if getattr(h, "_cynthia", False))
         step = logging.LogRecord(
-            f"{VERBOSE_LOGGERS[0]}", logging.DEBUG, "", 0, "Playing A", None, None
+            name, logging.DEBUG, "", 0, "Routine activity", None, None
         )
         other = logging.LogRecord("cynthia.bot", logging.DEBUG, "", 0, "x", None, None)
-        assert logging.getLogger(VERBOSE_LOGGERS[0]).isEnabledFor(logging.DEBUG)
+        assert logging.getLogger(name).isEnabledFor(logging.DEBUG)
         assert bool(console.filter(step)) is shown
         assert console.filter(other)
     finally:

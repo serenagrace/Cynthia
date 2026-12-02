@@ -276,7 +276,7 @@ Bluetooth devices while the bot runs. The drop-in is under `/run`; the stock
 | Bluetooth does not pair | Open Change Grip/Order on the Switch, check adapter state and other Bluetooth users, and consult the [NXBT fork](https://github.com/serenagrace/nxbt). |
 | No capture video | Check the device with `v4l2-ctl`, user access, cables, and the UVC daemon log. |
 | OBS feed is absent | Confirm OBS is open (unless `obsfeed.enabled: always`), the configured UDP port matches, and the host has an NVIDIA GPU and `ffmpeg` with `h264_nvenc`. |
-| Music cannot play | Check the bot is in the caller's voice channel, the command is enabled, and FFmpeg/Opus are installed. |
+| Music cannot play | Check CyDJ is installed, the bot is in the caller's voice channel, the command is enabled, and FFmpeg/Opus are installed. |
 
 For Switch and macro behavior see [Switch control](switch-control.md); for
 stream output see [Video, OBS, and Twitch](streaming.md).

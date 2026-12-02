@@ -1,5 +1,7 @@
 # Cynthia
 
+External plugin installation and authoring: [Plugins](docs/plugins.md).
+
 [![Tests](https://github.com/serenagrace/cynthia/actions/workflows/tests.yml/badge.svg)](https://github.com/serenagrace/cynthia/actions/workflows/tests.yml)
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
@@ -11,12 +13,13 @@ automation, game capture, and optional streaming and chat integrations.
 
 ## What it does
 
-- Control a Switch over Bluetooth with NXBT or wired USB through the
-  [CyNX Raspberry Pi service](https://github.com/serenagrace/cynx).
+- Control a Switch with the [CyNX plugin](https://github.com/serenagrace/cynx)
+  over Bluetooth or through the [CyNX Wired](https://github.com/serenagrace/cynx-wired)
+  Raspberry Pi service.
 - Create and run macros, inspect game scenes, and automate supported hunts.
 - Serve a live capture feed and integrate it with OBS and Twitch.
-- Add Discord music playback, server utilities, and an optional local Ollama
-  chat persona.
+- Add Discord music playback with the optional CyDJ plugin, server utilities,
+  and an optional local Ollama chat persona.
 - Expose status APIs and optional desktop Discord Rich Presence.
 
 Hardware, credentials, permissions, and optional integrations are required for
@@ -24,14 +27,14 @@ some features. See the [feature guides](docs/README.md) for scope and setup.
 
 ## Quick start
 
-Cynthia requires Linux and Python 3.11. The PaddlePaddle OCR dependency does not
-support other Python versions in this project.
+Cynthia requires Linux and Python 3.11. Computer vision and its PaddlePaddle
+runtime are optional and supplied by the CyCV plugin.
 
 ```bash
 python3.11 -m venv env
 source env/bin/activate
 python -m pip install --upgrade pip
-python -m pip install -e ".[cpu]"
+python -m pip install -e .
 cp .env.example .env
 cp config.example.yaml config.yaml
 cp perms.example.yaml perms.yaml
@@ -45,15 +48,15 @@ bin/run.sh --config config.yaml --perms perms.yaml
 ```
 
 `bin/run.sh` uses `sudo` because NXBT Bluetooth control needs elevated host
-access. For GPU OCR, install the `gpu` extra instead of `cpu`; see
-[installation and configuration](docs/getting-started.md).
+access. Install and update plugins as the non-root owner of the virtual
+environment; see [Plugins](docs/plugins.md).
 
-For USB control, also install [CyNX](https://github.com/serenagrace/cynx) and
+For USB control, also install [CyNX Wired](https://github.com/serenagrace/cynx-wired) and
 follow the [wired-controller setup guide](docs/cynx.md).
 
 Optional Python tools: `python -m pip install -e ".[dev]"` adds testing and
-formatting tools; `python -m pip install -e ".[cyclient]"` adds desktop Rich
-Presence dependencies. Neither replaces the required `cpu` or `gpu` choice.
+formatting tools. CyAPI provides the desktop Rich Presence client, and CyCV
+users additionally choose a CPU or GPU OCR runtime.
 See [optional packages and services](docs/getting-started.md#optional-python-packages)
 for explicit OBS, WebRTC, Ollama, voice, and standalone desktop-client setup.
 

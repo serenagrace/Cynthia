@@ -1,7 +1,7 @@
 # WebRTC daemon
 
-**Source:** `cynthia/daemons/webrtc.py` — `WebRTCDaemon`; encoded output uses
-the reusable `Feed` implementation in `obsfeed.py`.
+**Source:** CyStream's `cystream/webrtc.py` — `WebRTCDaemon`; encoded output
+uses the reusable `Feed` implementation in CyCapture's `cycapture/encoder.py`.
 
 ## Responsibility and demand
 
@@ -27,5 +27,5 @@ MJPEG path remains available.
 Keep public advertised hosts separate from the local MediaMTX API address,
 avoid opening the feed without demand, and release encoder/process resources
 on every restart path. The WebRTC feed shares `Feed` timing and watchdog
-behavior with OBS. See `tests/test_streaming.py` and the WebRTC-related cases
-in `tests/test_cystream_api.py`.
+behavior with OBS. See CyStream's `tests/test_media_ipc.py` and
+`tests/test_cystream_api.py`.

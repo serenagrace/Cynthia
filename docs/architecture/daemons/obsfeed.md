@@ -1,7 +1,7 @@
 # OBS feed daemon
 
-**Source:** `cynthia/daemons/obsfeed.py` — `OBSFeedDaemon`, `Feed`, and
-`AudioClock`.
+**Source:** cynthia-obs's `cynthia_obs/feed.py` — `OBSFeedDaemon`; CyCapture's
+`cycapture/encoder.py` provides `Feed` and `AudioClock`.
 
 ## Responsibility
 
@@ -33,4 +33,4 @@ this encoder's configured delay.
 Keep output delay, audio timing, ring claims, and FFmpeg process cleanup
 coordinated. The feed copies/releases frame claims before potentially blocking
 pipe writes so capture slots remain available. Targeted coverage lives in
-`tests/test_streaming.py` and `tests/test_frames.py`.
+the cynthia-obs `tests/test_feed_ipc.py` and CyCapture encoder and ring tests.

@@ -1,7 +1,7 @@
 # Shared frame and audio buffers
 
-**Source:** `cynthia/daemons/frames.py` — `FrameRing`, `FrameClaim`, and
-`AudioRing`; dimensions are described by `FB0` in `dman.py`.
+**Source:** CyCapture's `cycapture/frames.py` — `FrameRing`, `FrameClaim`, and
+`AudioRing`; shared dimensions are described by `FB0` in core `dman.py`.
 
 `FrameRing` is a three-slot shared-memory ring. A single capture writer
 reserves a slot that is not the latest frame and is not held by a reader. On
@@ -20,4 +20,4 @@ near the live edge and receives the skipped-byte count. Timestamps let
 consumers align audio with frames.
 
 Preserve ring ownership and complete-frame alignment. Tests for slot claims,
-writer drops, and audio catch-up live in `tests/test_frames.py`.
+writer drops, and audio catch-up live in CyCapture's `tests/test_frames.py`.

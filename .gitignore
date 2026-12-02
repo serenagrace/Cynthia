@@ -30,3 +30,5 @@ relic_data.json
 /cynthia/daemons/scenes/sample_no_quick_settings.png
 /cynthia/daemons/scenes/switch_home_screen_full.png
 obs_layout.yaml
+/plugins.toml
+/.cynthia-plugins/

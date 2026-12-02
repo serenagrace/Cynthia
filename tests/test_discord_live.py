@@ -27,7 +27,6 @@ from cynthia.utils.guardian import Guardian, publish_heartbeats
 from cynthia.utils.ipc import Client, DaemonUnavailable, Server
 from cynthia.utils.namespace import Namespace
 from cynthia.utils.onmessage import OnMessage
-from cynthia.views import InsightView
 
 
 def _png_fixture(color=b"\x40\x80\xc0\xff"):
@@ -336,7 +335,6 @@ def test_test_bot_exercises_live_guild_and_safe_command_callbacks(tmp_path):
         original_avatar = None
         original_avatar_key = None
         avatar_changed = False
-        insight_message = None
         try:
             await asyncio.wait_for(bot.wait_until_ready(), timeout=90)
 
@@ -363,11 +361,6 @@ def test_test_bot_exercises_live_guild_and_safe_command_callbacks(tmp_path):
             channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
             assert isinstance(channel, discord.TextChannel)
             assert channel.guild.id == guild.id
-            insights_channel = discord.utils.get(
-                guild.text_channels, name="user-insights"
-            )
-            assert insights_channel is not None
-
             commands = await bot.tree.fetch_commands(guild=discord.Object(id=guild_id))
             names = {command.name for command in commands}
             local_names = {command.name for command in bot.tree.get_commands()}
@@ -543,12 +536,6 @@ def test_test_bot_exercises_live_guild_and_safe_command_callbacks(tmp_path):
                     == "Successfully changed my profile picture for this server!"
                 )
 
-            user = await bot.fetch_user(test_user.id)
-            insight_view_message = await insights_channel.send(
-                view=InsightView(user, test_user)
-            )
-            insight_message = insight_view_message
-
             temporary_command = app_commands.Command(
                 name="cynthia-test-probe",
                 description="Temporary live command registration test",
@@ -576,7 +563,7 @@ def test_test_bot_exercises_live_guild_and_safe_command_callbacks(tmp_path):
 
             bot.tree.sync = AsyncMock()
             await cogs_app.reload_cog.callback(
-                owner_interaction, "cynthia.bot.cogs.bouncer"
+                owner_interaction, "cynthia.bot.cogs.status"
             )
             assert "Reloaded" in owner_interaction.followup.send.await_args.args[0]
             owner_interaction.followup.send.reset_mock()
@@ -590,8 +577,6 @@ def test_test_bot_exercises_live_guild_and_safe_command_callbacks(tmp_path):
             )
             await _exercise_live_guardian_notice(channel, tmp_path)
         finally:
-            if insight_message is not None:
-                await insight_message.delete()
             if added_role and test_user is not None and test_role is not None:
                 await test_user.remove_roles(
                     test_role, reason="Restore role after temporary live test"

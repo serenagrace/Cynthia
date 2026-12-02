@@ -2,11 +2,9 @@
 
 ## What belongs here
 
-Daemon subclasses are process workers below `cynthia/daemons/`. At bot startup,
-`DMan` scans Python modules and packages in this directory, imports them, finds
-subclasses of `Daemon`, and constructs all discovered classes. Daemon behavior
-is therefore opt-out/configuration-driven rather than a manual registration
-list.
+Daemon subclasses are process workers. At bot startup, `DMan` discovers core
+daemon modules and loads explicit exports from enabled plugins. Media workers
+are supplied by their corresponding plugins.
 
 Each daemon owns a process and namespace. The manager sets its `ns.run` flag
 false during shutdown; workers must finish their own I/O cleanup and mark
@@ -17,21 +15,16 @@ supports snapshots for restartable workers.
 
 | Module / class | Responsibility |
 | --- | --- |
-| [`uvc.py` — `UVCDaemon`](uvc.md) | Capture frames from the USB video device. |
-| [`cv.py` — `CVDaemon`](cv.md) | Score scenes, OCR home-screen titles, and publish hunt state. |
-| [`audio.py` — `AudioDaemon`](audio.md) | Capture and repair game audio into the shared audio ring. |
-| [`obsfeed.py` — `OBSFeedDaemon`](obsfeed.md) | Encode the local OBS feed and keep audio aligned. |
-| [`webrtc.py` — `WebRTCDaemon`](webrtc.md) | Run demand-driven WebRTC output through MediaMTX. |
-| [`cystream.py` — `CYStream`](cystream.md) | Serve local video, audio, overlays, and status APIs. |
-| [`nxbt.py` — `NXBTDaemon`](nxbt.md) | Own the selected controller backend and macro playback. |
-| [`cynx.py` — `CyNXDaemon`](cynx.md) | Discover and manage the wired CyNX network session. |
-| [`obs/` — `OBSDaemon`](obs.md) | Own OBS control, layouts, recording, restream and overlay synchronization. |
-| [`twitch/` — `TwitchDaemon`](twitch.md) | Own Twitch API/authentication, chat, forwarding policy, metadata and clips. |
-| [`llm/` — `LLMDaemon`](llm.md) | Own model execution, filtering, memory, teaching and speech synthesis. |
+| [`llm/` — `LLMDaemon`](llm.md) | Own model execution, filtering, memory, teaching and speech synthesis; requires Twitch. |
 
-`dman.py`, `daemon.py`, `service.py`, and `frames.py` are support modules rather than
-discovered daemon subclasses. They are documented separately because changes
-there affect every worker.
+CyNX supplies controller workers, macros, and commands. CyCapture supplies
+video, audio and rings; CyCV supplies computer vision;
+CyStream supplies browser streaming and WebRTC; cynthia-obs supplies OBS; and
+cynthia-twitch supplies Twitch. See [Plugins](../../plugins.md); the
+media-specific architecture pages describe those plugin implementations.
+
+`dman.py`, `daemon.py`, and `service.py` are support modules rather than
+discovered daemon subclasses. The shared web host is supervised separately.
 
 ## Shared infrastructure pages
 
@@ -61,7 +54,6 @@ requires explicit user approval outside explicitly enabled autopilot mode.
 Add configuration defaults in `cynthia/context/defaults.py`, expose runtime
 changes through the appropriate service/command, and document the setting in
 the feature guide. Add a focused test in `tests/`; process discovery and
-shutdown tests live in `tests/test_dman.py`, controller protocols in
-`tests/test_cynx.py` / `tests/test_nxbt_macros.py`, frame synchronization in
-`tests/test_frames.py`, and capture/stream behavior in `tests/test_cv_scenes.py`
-and `tests/test_streaming.py`.
+shutdown tests live in `tests/test_dman.py`, controller protocols in the
+CyNX plugin's tests, frame synchronization in CyCapture's tests, and
+capture/stream behavior in the CyCapture, CyCV, and CyStream test suites.

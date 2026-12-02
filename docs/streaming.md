@@ -5,13 +5,17 @@ optionally automate Twitch metadata and clips. These functions require a
 working capture card; OBS/Twitch additionally require their own software and
 credentials.
 
+Enable [CyCapture and CyStream](plugins.md) for the browser viewer. OBS
+requires cynthia-obs; Twitch requires both CyCapture and cynthia-obs.
+CyAPI plus CyCV enables SSIM data and its optional pane.
+
 ## Browser video
 
 The viewer is available at [serenegrace.io/video_feed](https://serenegrace.io/video_feed).
-That route is served by Cynthia's local FastAPI service, whose canonical
-viewer template and required frontend assets ship with Cynthia at
-`cynthia/site/html/video_feed.html` and its bundled site files; it is
-independent of the static homepage/docs project. The service provides WebRTC
+That route is served by CyStream through Cynthia's shared local web host. A
+copy of the viewer template and required frontend assets also ships with
+Cynthia at `cynthia/site/html/video_feed.html` and its bundled site files;
+the viewer is independent of the static homepage/docs project. The service provides WebRTC
 when `mediamtx` is on `PATH`, with an MJPEG fallback. For viewers outside the
 host LAN, configure `webrtc.hosts` and forward the configured WebRTC media
 port over UDP and TCP; see the example configuration. Network access should

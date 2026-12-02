@@ -45,6 +45,10 @@ def main():
     else:
         logger.notice(f"Logging to `{log_path}`.")
     sys.excepthook = _log_uncaught
+    from .plugins import PluginManager
+
+    _context.plugins = PluginManager()
+    _context.plugins.prepare()
     bot = None
     try:
         bot = Bot(_context)

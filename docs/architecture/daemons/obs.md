@@ -1,6 +1,6 @@
 # OBS control daemon
 
-**Source:** `cynthia/daemons/obs/` — `OBSDaemon`, control and layout helpers.
+**Source:** cynthia-obs's `cynthia_obs/` — `OBSDaemon`, control and layout helpers.
 
 ## Responsibility and state
 
@@ -20,5 +20,5 @@ metadata and confirmed Twitch game/hunt values belong to
 Keep websocket polling, state transitions, and safeguards in this process; keep
 encoding/process supervision in daemons. New safeguards must be idempotent
 across repeated polls and tolerate OBS being absent or disconnected. Use
-`tests/test_streaming.py` for OBS and feed behavior,
+the cynthia-obs test suite for OBS and feed behavior,
 and see the [streaming guide](../../streaming.md) for user configuration.

@@ -1,6 +1,6 @@
 # Computer-vision daemon
 
-**Source:** `cynthia/daemons/cv.py` — `CVDaemon`, `Scene`, `CV`, and
+**Source:** CyCV's `cycv/cv.py` — `CVDaemon`, `Scene`, `CV`, and
 `HomeGameTitle`.
 
 ## Responsibility
@@ -44,7 +44,7 @@ match to the smallest relevant state transition. Do not treat OCR or SSIM as
 universal game-state detection. Use `tools/scene_setup.html` to inspect/crop
 reference frames.
 
-The targeted tests are `tests/test_cv_scenes.py`,
-`tests/test_cv_game_titles.py`, and `tests/test_vision_web_ipc.py`. CV state is consumed by
-[`NXBTDaemon`](nxbt.md), [`StatusCog`](../cogs/status.md), and
+CyCV's targeted tests are `tests/test_cv_scenes.py`,
+`tests/test_cv_game_titles.py`, and `tests/test_ipc.py`. CV state is consumed by
+[`NXBTDaemon`](nxbt.md), CyCV's automatic status cog, and
 [`TwitchDaemon`](twitch.md).

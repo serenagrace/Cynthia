@@ -49,9 +49,16 @@ NOISY_LOGGERS = {
     "PIL": logging.WARNING,
 }
 QUIET_OCR_LOGGERS = ("ppocr", "paddle", "paddlex", "paddleocr", "PIL")
-# Per-step chatter: always in the log file, on the console only with `cynthia -v`
+# Per-step and per-encounter chatter: file-only unless using `cynthia -v`.
 VERBOSE_ENV = "CYNTHIA_VERBOSE"
-VERBOSE_LOGGERS = ("cynthia.daemons.nxbt.steps",)
+VERBOSE_LOGGERS = (
+    "cynthia.daemons.nxbt.steps",
+    "cynthia.daemons.nxbt.encounters",
+    "cynthia.daemons.cv.encounters",
+    "cynx.nxbt.steps",
+    "cynx.nxbt.encounters",
+    "cycv.cv.encounters",
+)
 LOG_FILE = "cynthia.log"
 LOG_FILE_MAX_BYTES = 20 * 1024 * 1024
 LOG_FILE_BACKUPS = 10
@@ -129,7 +136,7 @@ def quiet_ocr():
 
 
 class _HideVerbose(logging.Filter):
-    """Drop per-step DEBUG records from the console; the log file keeps them."""
+    """Drop verbose DEBUG records from the console; the log file keeps them."""
 
     def filter(self, record):
         """Accept everything except DEBUG records from the verbose loggers."""

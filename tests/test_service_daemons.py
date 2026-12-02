@@ -370,12 +370,9 @@ def test_discovery_registers_package_and_nested_definition_once(monkeypatch):
     monkeypatch.setitem(sys.modules, package.__name__, package)
     monkeypatch.setitem(sys.modules, implementation.__name__, implementation)
     monkeypatch.setattr(
-        module.pkgutil,
-        "walk_packages",
-        lambda *a, **k: [
-            SimpleNamespace(name=package.__name__),
-            SimpleNamespace(name=implementation.__name__),
-        ],
+        module,
+        "_core_modules",
+        lambda *a, **k: ["example", "example.worker"],
     )
     dman = DMan.__new__(DMan)
     count, errors = dman.load_daemons()

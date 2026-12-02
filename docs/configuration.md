@@ -222,13 +222,13 @@ changes without restarting unrelated capture or controller daemons:
 | `cystream.fps`, `cystream.height` | Hot shared settings (`web_fps`, `web_height` internally). |
 | `obsfeed.fps`, `obsfeed.height` | Hot shared settings (`obs_fps`, `obs_height` internally). |
 | `uvc.freeze_seconds` | Read live by the manager's capture watchdog; no capture restart needed to change the threshold. |
-| `obsfeed.enabled`, `obsfeed.port`, `obsfeed.bitrate`, `obsfeed.delay_ms` | Applied by `OBSFeedDaemon`'s configuration hook, recycling its worker when arguments change. Delay changes also recycle `CYStream` to refresh its overlay fallback. |
+| `obsfeed.enabled`, `obsfeed.port`, `obsfeed.bitrate`, `obsfeed.delay_ms` | Applied by `OBSFeedDaemon`'s configuration hook; delay changes also restart the shared web host. |
 | `cystream.delay_ms` | Applied by bounded internal worker restarts in `CYStream` and `WebRTCDaemon`. |
 | `webrtc.enabled`, `webrtc.port`, `webrtc.media_port`, `webrtc.api_port`, `webrtc.ingest_port`, `webrtc.bitrate`, `webrtc.hosts` | Applied by `WebRTCDaemon`'s configuration hook using a bounded internal worker restart when arguments change. |
 | `cynx.enabled`, `cynx.command_port`, `cynx.macro_port`, `cynx.discovery_timeout`, `cynx.discovery_interval`, `cynx.heartbeat_interval` | Captured by `CyNXDaemon` at startup. |
 | `cynx.auto_connect` | Seeds both CyNX connection intent and NXBT's automatic wired-connection policy at startup. |
 | `nxbt.encounter_reset`, `nxbt.failsafe_macros` | Applied live to shared controller policy without restarting the controller or running macros; other NXBT settings remain restart-required. |
-| `obs.overlay_lag_ms` | OBS receives the new setting; `CYStream` recycles its internal worker to refresh the overlay fallback. |
+| `obs.overlay_lag_ms` | OBS receives the new setting; the shared web host restarts to refresh overlay timing. |
 
 The four shared media settings accept the supported frame rates/resolutions
 and may cause encoders to adapt their output modes. Other recognized media

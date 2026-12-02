@@ -1,7 +1,8 @@
 # Wired Switch control with CyNX
 
-[CyNX](https://github.com/serenagrace/cynx) is Cynthia's Raspberry Pi companion for
-wired Nintendo Switch input. Install and maintain the Pi from that repository.
+[CyNX](https://github.com/serenagrace/cynx) is Cynthia's Switch controller
+plugin. [CyNX Wired](https://github.com/serenagrace/cynx-wired) is its Raspberry
+Pi companion for wired input. Install and maintain the Pi from that repository.
 This guide covers the Cynthia side and the contract between the two services.
 
 ## Architecture
@@ -26,14 +27,14 @@ UDP discovery uses the same port number as the command TCP listener. No fixed Pi
 address is required. Discovery normally stays on the local broadcast domain;
 it does not scan unrelated subnets or traverse routers.
 
-Cynthia owns macro expansion, conditional scene checks, and playback position.
+The CyNX plugin owns macro expansion, conditional scene checks, and playback position.
 The Pi receives one expanded input step at a time, executes its hold and release
 timing locally, and reports completion. It does not need Cynthia's drive or
 Discord credentials.
 
 ## Prepare the Pi
 
-Follow the [CyNX installation instructions](https://github.com/serenagrace/cynx/blob/development/docs/installation.md)
+Follow the [CyNX Wired installation instructions](https://github.com/serenagrace/cynx-wired/blob/master/docs/installation.md)
 to configure Raspberry Pi OS, USB peripheral mode, and the systemd service.
 A Pi 4B uses its USB-C port for gadget data as well as power. A suitable powered
 data hub must connect upstream to the Switch dock and downstream to the Pi.
@@ -173,8 +174,10 @@ also writes service output to the systemd journal. The Pi remains diagnosable
 when Cynthia or the LAN is unavailable. Authentication values must not appear
 in either log.
 
-Recent error summaries accompany status responses. Cynthia remembers up to
-256 error IDs per worker run and records each new event in its full local log.
+Recent error summaries accompany status responses. Cynthia treats errors in its
+first connected snapshot as history, including errors while it was offline;
+they are not logged or alerted again. It remembers up to 256 error IDs per
+worker run and records subsequent new events in its full local log.
 Owner alerts throttle identical messages for 60 seconds, even when separate
 events have different IDs. The alert queue holds at most 100 messages, so an
 unavailable Discord connection cannot grow memory indefinitely.

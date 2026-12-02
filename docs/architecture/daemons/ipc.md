@@ -48,7 +48,6 @@ in OBSDaemon, not a bot executor worker. Shared manager snapshots remain useful
 for lightweight media/web state, but are not used as request/reply mailboxes
 for the migrated services.
 
-Tests in `tests/test_ipc.py`, `tests/test_service_daemons.py`,
-`tests/test_media_ipc.py`, and `tests/test_vision_web_ipc.py` exercise peer
-failure, bounded requests, replacement endpoints, direct child communication,
-worker recovery, and parent shutdown while a child is blocked on a shared lock.
+Core `tests/test_ipc.py` and `tests/test_service_daemons.py`, along with the
+CyCapture, CyCV, cynthia-obs, and CyStream IPC tests, exercise peer failure,
+bounded requests, direct child communication, worker recovery, and shutdown.

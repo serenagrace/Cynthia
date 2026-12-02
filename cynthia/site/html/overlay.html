@@ -73,7 +73,7 @@
 
         const panes = {
             async status() {
-                const [status, stats] = await Promise.all([getJson("/api/user_status"), getJson("/api/activity_stats")]);
+                const [status, stats] = await Promise.all([getJson("/__cynthia/cyapi/api/user_status"), getJson("/__cynthia/cyapi/api/activity_stats")]);
                 if (!status || !status.name) return show("");
                 const now = Date.now();
                 const huntEnd = stats.hunt_stopped_at ?? now;
@@ -102,7 +102,7 @@
             async stats() {
                 document.body.style.fontSize = "clamp(12px, 4.9vw, 56px)";
                 card.classList.add("fit", "stats");
-                const [a, status] = await Promise.all([getJson("/api/activity_stats"), getJson("/api/user_status")]);
+                const [a, status] = await Promise.all([getJson("/__cynthia/cyapi/api/activity_stats"), getJson("/__cynthia/cyapi/api/user_status")]);
                 const now = Date.now();
                 const huntEnd = a.hunt_stopped_at ?? now;
                 const huntStart = typeof a.hunt_started === "number" ? a.hunt_started + (a.hunt_correction_ms || 0) : undefined;

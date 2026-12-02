@@ -6,15 +6,13 @@ and calls its `async def setup(bot)` function. A cog's `cog_load`/`cog_unload`
 hooks own its background tasks and listeners; unload should cancel and await
 tasks so reload and bot shutdown do not leave duplicate workers.
 
-The three discovered cog modules are listed below. Command registration is
+The discovered core cog modules are listed below. Command registration is
 separate: slash-command modules live in
 [`applications/`](../applications/README.md). Shared command and cog
 conventions are in the [development guide](../../development.md).
 
 | Module / cog | Responsibility |
 | --- | --- |
-| [`bouncer.py` — `BouncerCog`](bouncer.md) | Member screening and moderation decisions. |
-| [`music.py` — `MusicCog`](music.md) | Discord voice-player housekeeping. |
 | [`status.py` — `StatusCog`](status.md) | Presence, drive status files, and owner alerts. |
 
 OBS, Twitch and LLM work is owned by [daemon packages](../daemons/README.md).

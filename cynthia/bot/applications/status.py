@@ -5,8 +5,9 @@ import asyncio
 import discord
 from discord import app_commands
 
-from cynthia.utils.about import build_about_embed
+from cynthia.utils.about import build_about_embed, plugin_version_lines
 from cynthia.utils.auth import is_owner, nonglobal_command
+from cynthia.utils.embeds import make_embed
 
 # Pinged when STATUS_HOSTS is not set in .env
 DEFAULT_HOSTS = ["discord.com", "github.com", "google.com"]
@@ -16,6 +17,20 @@ DEFAULT_HOSTS = ["discord.com", "github.com", "google.com"]
 async def about(interaction: discord.Interaction):
     """Show the bot's version and startup information."""
     await interaction.response.send_message(embed=build_about_embed(interaction.client))
+
+
+@app_commands.command()
+async def plugin_versions(interaction: discord.Interaction):
+    """Show configured plugin versions and load status."""
+    text = (
+        "\n".join(plugin_version_lines(interaction.client)) or "No plugins configured."
+    )
+    pages = [text[i : i + 4000] for i in range(0, len(text), 4000)]
+    await interaction.response.send_message(
+        embed=make_embed("Plugin Versions", pages[0])
+    )
+    for page in pages[1:]:
+        await interaction.followup.send(embed=make_embed("Plugin Versions", page))
 
 
 async def ping_status(host: str) -> list:
@@ -154,6 +169,7 @@ async def clear_status(interaction: discord.Interaction):
 
 __application__ = [
     about,
+    plugin_versions,
     status,
     loaded_modules,
     loaded_commands,

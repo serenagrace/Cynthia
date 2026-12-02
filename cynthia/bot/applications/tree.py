@@ -58,7 +58,7 @@ class CommandTree(discord.app_commands.CommandTree):
         self.__modules = [
             module.stem
             for module in Path(__file__).parent.glob("*.py")
-            if module.stem != "__init__" and module.stem != "tree"
+            if module.stem not in {"__init__", "tree", "nxbt", "stream", "twitch"}
         ]
         logger.debug(
             f"Loading {len(self.modules)} application modules from {self.application_directory}:"
@@ -68,11 +68,56 @@ class CommandTree(discord.app_commands.CommandTree):
             error = await self._load_module(module)
             if error:
                 errors.append(error)
+        plugins = getattr(self.client, "plugins", None)
+        if plugins is not None:
+            for plugin in list(plugins.active.values()):
+                if plugin.name not in plugins.active:
+                    continue
+                previous = set(self.get_commands())
+                bookkeeping = (
+                    self.__loaded_modules[:],
+                    self.__module_commands.copy(),
+                    self.__loaded_commands[:],
+                )
+                for module in plugin.applications:
+                    if module in self.__modules:
+                        error = f"Duplicate plugin application module: {module}"
+                    else:
+                        self.__modules.append(module)
+                        self.__plugin_modules.add(module)
+                        try:
+                            error = await self._load_module(module, qualified=True)
+                        except Exception:
+                            logger.exception(
+                                "Could not load plugin application %s.", module
+                            )
+                            error = (
+                                f"Plugin application {module} failed; check the logs."
+                            )
+                    if error:
+                        for command in set(self.get_commands()) - previous:
+                            self.remove_command(
+                                command.name,
+                                type=getattr(
+                                    command, "type", discord.AppCommandType.chat_input
+                                ),
+                            )
+                        errors.append(error)
+                        plugins.block(
+                            plugin.name,
+                            "Application exports failed to load; check the logs.",
+                        )
+                        (
+                            self.__loaded_modules,
+                            self.__module_commands,
+                            self.__loaded_commands,
+                        ) = bookkeeping
+                        break
         return len(self.get_commands()), errors
 
-    async def _load_module(self, module):
+    async def _load_module(self, module, *, qualified=False):
         """Import (or reload) one application module and register its commands."""
-        name = f"cynthia.bot.applications.{module}"
+        name = module if qualified else f"cynthia.bot.applications.{module}"
         try:
             if name in sys.modules:
                 imported = importlib.reload(sys.modules[name])
@@ -125,7 +170,9 @@ class CommandTree(discord.app_commands.CommandTree):
         if module in self.__loaded_modules:
             self.__loaded_modules.remove(module)
         logger.debug(f"Reloading application module: `{module}`")
-        error = await self._load_module(module)
+        error = await self._load_module(
+            module, qualified=module in self.__plugin_modules
+        )
         if error:
             # Broken new code: keep the previously working commands
             for command in old_commands:
@@ -138,6 +185,7 @@ class CommandTree(discord.app_commands.CommandTree):
     def clear_commands(self):
         """Clear loaded-command bookkeeping and registered Discord commands."""
         self.__loaded_modules = []
+        self.__plugin_modules = set()
         self.__module_commands = {}
         self.__loaded_commands = []
         super().clear_commands(guild=None)

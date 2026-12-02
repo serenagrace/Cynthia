@@ -351,7 +351,7 @@
                     <video id="rtc" width="640" height="480" autoplay playsinline muted hidden></video>
                 </div>
                 </div>
-            <button class="toggle" id="ssim-toggle" type="button" title="Show SSIM scores" aria-label="Show SSIM scores" aria-pressed="false">&#129504;</button>
+            <button class="toggle" id="ssim-toggle" type="button" title="Show SSIM scores" aria-label="Show SSIM scores" aria-pressed="false" hidden>&#129504;</button>
             <button class="toggle" id="stats-toggle" type="button" title="Show stats for nerds" aria-label="Show stats for nerds" aria-pressed="false">&#128295;</button>
             <div id="stats-pane" hidden></div>
             <button class="toggle third" id="mute-toggle" type="button" title="Unmute audio" aria-label="Unmute audio" aria-pressed="false">&#128263;</button>
@@ -474,7 +474,7 @@
 
         async function updateStatus() {
             try {
-                const res = await fetch("/api/user_status", { cache: "no-store" });
+                const res = await fetch("/__cynthia/cyapi/api/user_status", { cache: "no-store" });
                 if (!res.ok) throw new Error(res.status);
                 renderStatus(await res.json());
             } catch (e) {
@@ -484,7 +484,7 @@
 
         async function updateActivityStats() {
             try {
-                const res = await fetch("/api/activity_stats", { cache: "no-store" });
+                const res = await fetch("/__cynthia/cyapi/api/activity_stats", { cache: "no-store" });
                 if (!res.ok) throw new Error(res.status);
                 activityStats = await res.json();
                 tickStats();
@@ -656,9 +656,21 @@
 
         // SSIM panel
         let ssimTimer = null;
+        async function checkSsimAvailability() {
+            try {
+                const res = await fetch("/__cynthia/cycv/api/ssim_data", { cache: "no-store" });
+                $("ssim-toggle").hidden = !res.ok;
+                if (!res.ok) $("ssim-pane").hidden = true;
+            } catch (e) {
+                $("ssim-toggle").hidden = true;
+                $("ssim-pane").hidden = true;
+            }
+        }
+        checkSsimAvailability();
+        setInterval(checkSsimAvailability, 15000);
         async function updateSsim() {
             try {
-                const res = await fetch("/api/ssim_data?delayed=true", { cache: "no-store" });
+                const res = await fetch("/__cynthia/cycv/api/ssim_data?delayed=true", { cache: "no-store" });
                 if (!res.ok) throw new Error(res.status);
                 const data = await res.json();
                 const rows = $("ssim-rows");
@@ -884,7 +896,7 @@
         let inputTimer = null;
         async function updateInputs() {
             try {
-                const res = await fetch("/api/inputs?delayed=true", { cache: "no-store" });
+                const res = await fetch("/__cynthia/cynthia-twitch/api/inputs?delayed=true", { cache: "no-store" });
                 if (!res.ok) throw new Error(res.status);
                 const pressed = new Set((await res.json()).pressed);
                 for (const [name, el] of Object.entries(padEls)) {
