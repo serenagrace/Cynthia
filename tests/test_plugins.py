@@ -581,13 +581,13 @@ def test_invalid_daemon_blocks_plugin_and_dependents(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("with_twitch", [False, True])
-def test_llm_daemon_only_loads_when_optional_twitch_is_available(
+def test_plugin_daemon_requires_declared_twitch_worker(
     monkeypatch, tmp_path, with_twitch
 ):
     from cynthia.daemons import dman as dman_module
     from cynthia.daemons.daemon import Daemon
 
-    module = ModuleType("cynthia.daemons.llm.fake")
+    module = ModuleType("test_optional_llm")
     module.LLMDaemon = type(
         "LLMDaemon",
         (Daemon,),
@@ -602,17 +602,18 @@ def test_llm_daemon_only_loads_when_optional_twitch_is_available(
     monkeypatch.setattr(
         dman_module,
         "_core_modules",
-        lambda *args, **kwargs: ["llm.fake"],
+        lambda *args, **kwargs: [],
     )
     plugins = PluginManager(tmp_path / "plugins.toml")
     if with_twitch:
         plugins.active["twitch"] = Plugin(
             "twitch", "", daemons=("test_optional_twitch:TwitchDaemon",)
         )
+    plugins.active["llm"] = Plugin("llm", "", daemons=("test_optional_llm:LLMDaemon",))
     manager = dman_module.DMan.__new__(dman_module.DMan)
     manager.context = SimpleNamespace(plugins=plugins)
     _, errors = manager.load_daemons()
-    assert not errors
+    assert bool(errors) is not with_twitch
     assert ("LLMDaemon" in manager.loaded_daemons) is with_twitch
 
 

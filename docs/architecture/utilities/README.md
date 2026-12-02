@@ -36,7 +36,7 @@ files, never on the Drive.
 OBS and Twitch clients/layout code live in the
 [cynthia-obs](https://github.com/serenagrace/cynthia-obs) and
 [cynthia-twitch](https://github.com/serenagrace/cynthia-twitch) plugins. The
-local model system lives under `cynthia/daemons/llm/`.
+local model system lives in the [CyLLM plugin](https://github.com/serenagrace/cyllm).
 
 The local homepage snapshot endpoints are separate from Discord extensions:
 CyStream's `cystream/homepage.py` registers `/api/homepage_status` and

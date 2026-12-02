@@ -172,6 +172,19 @@ def test_stalled_daemons_detects_stale_frames_and_heartbeat():
     assert dman.stalled_daemons(now) == ["CVDaemon"]
 
 
+def test_stalled_daemons_monitors_opted_in_plugin_heartbeat():
+    dman = DMan.__new__(DMan)
+    dman.ring = None
+    process = Mock()
+    process.is_alive.return_value = True
+    plugin = type("PluginWorker", (), {"MONITOR_HEARTBEAT": True})()
+    plugin.process = process
+    plugin.ns = SimpleNamespace(run=True, heartbeat=900.0)
+    plugin.started_at = 0.0
+    dman._DMan__running_daemons = {"PluginWorker": plugin}
+    assert dman.stalled_daemons(1000.0) == ["PluginWorker"]
+
+
 def test_restart_daemon_carries_state_and_closes_manager():
     import asyncio
 

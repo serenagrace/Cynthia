@@ -1,9 +1,12 @@
 # Local chat model and voice
 
-Cynthia can read Twitch chat and generate replies through a local model served
+Cynthia's [CyLLM plugin](https://github.com/serenagrace/cyllm) can read Twitch
+chat and generate replies through a local model served
 by [Ollama](https://ollama.com). This integration is optional. It is not a
 hosted model API: model inference and configuration use the configured Ollama
 server (`llm.url`, default `http://127.0.0.1:11434`).
+Install CyLLM and its required plugins as described in
+[Plugins](plugins.md) before following this guide.
 
 ## Install Ollama
 
@@ -51,7 +54,7 @@ The voice integration uses Piper TTS and an OBS source named `Cynthia Voice`.
 Piper inference runs on CPU. The voice is included in OBS output, not the
 WebRTC browser viewer.
 
-`piper-tts` is installed with Cynthia; no separate system Piper executable or
+`piper-tts` is installed with CyLLM; no separate system Piper executable or
 Python extra is required. Use owner-only `/llm voices` to list voices and
 `/llm setvoice` to select one; `/llm tts` tests synthesis. Initial voice use
 downloads its model, so allow outbound access and space in the voice cache.
@@ -128,7 +131,7 @@ drive if this data is not desired.
 
 ## Configuration reference
 
-See `config.example.yaml` for the defaults. The most useful groups are:
+See `examples/config.example.yaml` for the defaults. The most useful groups are:
 
 | Settings | Purpose |
 | --- | --- |

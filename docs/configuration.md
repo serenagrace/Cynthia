@@ -1,6 +1,6 @@
 # Configuration reference
 
-Representative settings are in [`config.example.yaml`](../config.example.yaml);
+Representative settings are in [`config.example.yaml`](../examples/config.example.yaml);
 the complete default values are defined in `cynthia/context/defaults.py`. This page
 explains the common runtime settings by purpose. Environment variables and
 permissions are described in [getting started](getting-started.md).
@@ -92,7 +92,7 @@ hold that object. It adds no defaults and notifies changed top-level keys only.
 | `nxbt.encounter_reset` | `true` | Restart the looping hunt macro five seconds after an encounter unless a shiny stop has fired. |
 | `nxbt.failsafe_macros` | `[screen_record]` | Fallback macros when the hunt macro gets lost. |
 | `obs.scene` | `Cynthia` | Name of the OBS scene managed by the bot. |
-| `obs.layout_file` | `obs_layout.yaml` | OBS browser-source and media layout description. Copy `obs_layout.example.yaml` before customizing it. |
+| `obs.layout_file` | `obs_layout.yaml` | OBS browser-source and media layout description. Copy `examples/obs_layout.example.yaml` before customizing it. |
 
 `/status` also pings hosts from `STATUS_HOSTS` in `.env`; if unset, it checks
 `discord.com`, `github.com`, and `google.com`. The command's service checks

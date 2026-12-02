@@ -2,16 +2,16 @@
 
 Cynthia can install trusted external Python plugins and load their applications,
 daemons, Discord cogs, and web routes. Capture, streaming, OBS, Twitch, CV,
-API, Discord member screening, and music are supplied by optional plugins.
+API, Discord member screening, music, and the LLM are supplied by optional plugins.
 The official plugins require Cynthia 1.11.0 or newer; older Cynthia versions do
-not support the plugin system. The LLM's separate chat safety filter remains
-bundled.
+not support the plugin system. CyLLM needs the Cynthia 2.0.0 build with external
+LLM support.
 
 ## Upgrading from a bundled release
 
 Stop Cynthia before upgrading its environment to 1.11.0. Add the plugins and
 their required dependencies to `plugins.toml` before restarting: features
-formerly provided by bundled media, controller, music, or moderation modules are
+formerly provided by bundled media, controller, music, LLM, or moderation modules are
 disabled until their plugins are enabled. Existing configuration, permissions,
 and drive data are retained; keep credentials in the working-directory `.env`.
 Install plugins as the non-root environment owner.
@@ -31,7 +31,7 @@ of Cynthia's Python 3.11 virtual environment. The installer refuses root and
 system-Python installations. An already installed plugin can load without running
 pip, but running Cynthia as root gives every loaded plugin root permissions.
 
-Copy `plugins.example.toml` to `plugins.toml` in Cynthia's working directory:
+Copy `examples/plugins.example.toml` to `plugins.toml` in Cynthia's working directory:
 
 ```toml
 [[plugins]]
@@ -72,6 +72,7 @@ For controller and media features, explicitly list each required plugin:
 | CyCV | `https://github.com/serenagrace/cycv.git` | CyCapture | Computer vision, hunts, and automatic status |
 | cynthia-twitch | `https://github.com/serenagrace/cynthia-twitch.git` | CyCapture, cynthia-obs | Twitch integration and chat |
 | CyAPI | `https://github.com/serenagrace/cyapi.git` | None | Status APIs; enables CyCV's SSIM API and pane when CyCV is active |
+| CyLLM | `https://github.com/serenagrace/cyllm.git` | cynthia-twitch | Ollama chat, filtering, memory, and voice |
 
 Use the lowercase repository name as each entry's `name`. For example:
 
@@ -88,6 +89,8 @@ repository = "https://github.com/serenagrace/cystream.git"
 CyCV needs one separately installed Paddle runtime; see
 [optional packages](getting-started.md#install). Configure OBS, Twitch, and
 capture hardware only if their respective plugins are enabled.
+CyLLM retains the existing LLM configuration and drive-backed data, including
+its safety filter. Without CyLLM, the model and its `/llm` commands do not run.
 
 `name` must match the plugin manifest. Only HTTPS `github.com/owner/repository`
 URLs are accepted; omit credentials. `ref` can select a branch, tag, or full

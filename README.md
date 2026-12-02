@@ -1,7 +1,5 @@
 # Cynthia
 
-External plugin installation and authoring: [Plugins](docs/plugins.md).
-
 [![Tests](https://github.com/serenagrace/cynthia/actions/workflows/tests.yml/badge.svg)](https://github.com/serenagrace/cynthia/actions/workflows/tests.yml)
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
@@ -11,6 +9,8 @@ External plugin installation and authoring: [Plugins](docs/plugins.md).
 Cynthia is a Python Discord bot for server tools, Nintendo Switch control and
 automation, game capture, and optional streaming and chat integrations.
 
+External plugin installation and authoring: [Plugins](docs/plugins.md).
+
 ## What it does
 
 - Control a Switch with the [CyNX plugin](https://github.com/serenagrace/cynx)
@@ -18,8 +18,8 @@ automation, game capture, and optional streaming and chat integrations.
   Raspberry Pi service.
 - Create and run macros, inspect game scenes, and automate supported hunts.
 - Serve a live capture feed and integrate it with OBS and Twitch.
-- Add Discord music playback with the optional CyDJ plugin, server utilities,
-  and an optional local Ollama chat persona.
+- Add Discord music playback with CyDJ, server utilities, and a local Ollama
+  chat persona with the optional CyLLM plugin.
 - Expose status APIs and optional desktop Discord Rich Presence.
 
 Hardware, credentials, permissions, and optional integrations are required for
@@ -36,8 +36,8 @@ source env/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e .
 cp .env.example .env
-cp config.example.yaml config.yaml
-cp perms.example.yaml perms.yaml
+cp examples/config.example.yaml config.yaml
+cp examples/perms.example.yaml perms.yaml
 ```
 
 Set `DISCORD_BOT_TOKEN` in `.env`, set the owner ID and drive path in

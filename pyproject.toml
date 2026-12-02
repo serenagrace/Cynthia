@@ -27,8 +27,6 @@ dependencies = [
     "fastapi",
     "numpy<2.0.0",
     "aiohttp",
-    "better-profanity==0.7.0",
-    "piper-tts==1.8.0"
 ]
 
 [project.optional-dependencies]

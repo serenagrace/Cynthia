@@ -15,7 +15,7 @@ supports snapshots for restartable workers.
 
 | Module / class | Responsibility |
 | --- | --- |
-| [`llm/` — `LLMDaemon`](llm.md) | Own model execution, filtering, memory, teaching and speech synthesis; requires Twitch. |
+| [CyLLM — `LLMDaemon`](llm.md) | Own model execution, filtering, memory, teaching and speech synthesis; requires Twitch. |
 
 CyNX supplies controller workers, macros, and commands. CyCapture supplies
 video, audio and rings; CyCV supplies computer vision;

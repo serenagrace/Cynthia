@@ -68,6 +68,19 @@ def test_repeated_failures_exhaust_once_and_remain_contained(monkeypatch):
     asyncio.run(run())
 
 
+def test_plugin_worker_can_opt_into_restart():
+    dman = manager()
+    dman._DMan__loaded_daemons = {
+        "PluginWorker": type("PluginWorker", (), {"AUTO_RESTART": True})
+    }
+    dman.running_daemons["PluginWorker"] = worker()
+    dman.stalled_daemons.return_value = ["PluginWorker"]
+    dman._attempt_recovery = AsyncMock(return_value=True)
+
+    asyncio.run(dman._monitor_daemons_once())
+    dman._attempt_recovery.assert_awaited_once_with("PluginWorker")
+
+
 def test_health_resets_retry_history_and_explicit_reset_clears_incident(monkeypatch):
     clock = SimpleNamespace(now=0, monotonic=lambda: clock.now)
     monkeypatch.setattr("cynthia.daemons.dman.time", clock)

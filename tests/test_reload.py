@@ -74,7 +74,6 @@ def test_setup_validates_services_before_commands_and_starts_monitor():
             start_services=AsyncMock(side_effect=lambda: calls.append("services")),
         )
         bot.deliver_daemon_events = AsyncMock()
-        bot.owner_conversations = AsyncMock()
         bot.publish_bot_state = AsyncMock()
 
         await Bot.setup_hook(bot)

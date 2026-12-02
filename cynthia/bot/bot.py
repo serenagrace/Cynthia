@@ -18,9 +18,9 @@ from cynthia.utils.about import build_about_embed
 from cynthia.utils.db import Database
 from cynthia.utils.drive import Drive
 from cynthia.utils.guardian import Guardian, publish_heartbeats
-from cynthia.utils.ipc import IPCError
 from cynthia.utils.logger import Logger
 from cynthia.utils.onmessage import OnMessage, load_onmessage, save_onmessage
+from cynthia.utils.plugin_events import NoticeHandlers
 
 from .applications import CommandTree
 from .messenger import Messenger
@@ -71,10 +71,9 @@ class Bot(commands.Bot):
             self.dman = DMan(context)
         self._dman_monitor_task = None
         self._daemon_events_task = None
-        self._owner_chat_task = None
         self._config_task = None
         self._state_task = None
-        self._owner_chat_queue = asyncio.Queue(maxsize=10)
+        self.daemon_notice_handlers = NoticeHandlers()
         self._config_pending = None
         self._config_failures = None
         self.onexit = {}
@@ -296,7 +295,6 @@ class Bot(commands.Bot):
         await self.reload_tree()
         if not self.test_mode:
             self._daemon_events_task = asyncio.create_task(self.deliver_daemon_events())
-            self._owner_chat_task = asyncio.create_task(self.owner_conversations())
             self._state_task = asyncio.create_task(self.publish_bot_state())
             self.start_daemon_monitor()
 
@@ -346,14 +344,11 @@ class Bot(commands.Bot):
                 elif event["kind"] == "owner_notice":
                     content = event["text"]
                     if isinstance(content, dict):
-                        if content.get("kind") == "llm.filtered":
-                            from cynthia.bot.applications.llm import (
-                                format_filtered_notice,
-                            )
-
-                            async with asyncio.timeout(10):
-                                owner = await self.fetch_user(int(self.owner))
-                                await owner.send(**format_filtered_notice(content))
+                        handler = getattr(self, "daemon_notice_handlers", {}).get(
+                            content.get("kind")
+                        )
+                        if handler is not None:
+                            await handler(content)
                             continue
                         if content.get("kind") == "cv.shiny":
                             from cynthia.utils.preview import preview_file
@@ -406,39 +401,6 @@ class Bot(commands.Bot):
                 if event["kind"] == "owner_notice" and retry is not None:
                     await retry(event)
 
-    async def owner_conversations(self):
-        await self.wait_until_ready()
-        while True:
-            message = await self._owner_chat_queue.get()
-            try:
-                async with message.channel.typing():
-                    result = await self.dman.request(
-                        "LLMDaemon",
-                        "owner_conversation",
-                        owner=message.author.display_name,
-                        text=message.content,
-                        timeout=300,
-                    )
-                text = result["text"] if isinstance(result, dict) else result
-                async with asyncio.timeout(10):
-                    await message.reply(text, mention_author=False)
-            except asyncio.CancelledError:
-                raise
-            except (IPCError, TimeoutError) as exc:
-                _logger.warning("Owner model conversation failed: %s", exc)
-                try:
-                    async with asyncio.timeout(10):
-                        await message.reply(
-                            "The model service is unavailable or did not finish in time.",
-                            mention_author=False,
-                        )
-                except Exception:
-                    _logger.exception("Could not deliver model failure.")
-            except Exception:
-                _logger.exception("Owner model conversation failed.")
-            finally:
-                self._owner_chat_queue.task_done()
-
     async def publish_bot_state(self):
         while True:
             self.dman.uns.bot_state = {
@@ -473,23 +435,6 @@ class Bot(commands.Bot):
         """Run registered message handlers and respond to permitted messages."""
         if message.author.id == self.user.id:
             return
-        if (
-            not self.test_mode
-            and message.guild is None
-            and not message.author.bot
-            and str(message.author.id) == str(self.owner)
-            and self.config.get("llm_enabled", True)
-            and self.config.get("llm_owner_talk", False)
-            and message.content.strip()
-            and not message.content.startswith(("/", "!"))
-        ):
-            try:
-                self._owner_chat_queue.put_nowait(message)
-            except asyncio.QueueFull:
-                await message.reply(
-                    "Owner conversation queue is full.", mention_author=False
-                )
-
         for key, unit in OnMessage.units.items():
             if await unit.call(self, message):
                 _logger.debug(f"Ran onmessage unit: `{key}`")
@@ -537,7 +482,6 @@ class Bot(commands.Bot):
             task
             for task in (
                 getattr(self, "_daemon_events_task", None),
-                getattr(self, "_owner_chat_task", None),
                 getattr(self, "_config_task", None),
                 getattr(self, "_state_task", None),
             )
@@ -546,7 +490,7 @@ class Bot(commands.Bot):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        self._daemon_events_task = self._owner_chat_task = None
+        self._daemon_events_task = None
         self._config_task = self._state_task = None
         # Stop the monitor first so it cannot restart daemons that exit on purpose
         if self._dman_monitor_task is not None:

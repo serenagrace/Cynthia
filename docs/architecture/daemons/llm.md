@@ -1,6 +1,6 @@
 # LLM daemon
 
-**Source:** `cynthia/daemons/llm/` — `LLMDaemon` and its model, memory,
+**Source:** [CyLLM](https://github.com/serenagrace/cyllm) — `LLMDaemon` and its model, memory,
 moderation, prompting and voice implementation.
 
 ## Responsibility and task model

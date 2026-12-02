@@ -48,7 +48,7 @@ framerate, resolution, recording, and layout; `/webstream` controls the browser
 stream independently.
 
 The layout is read from `obs_layout.yaml` (copy
-`obs_layout.example.yaml`). It can include game video, input visualizer, scene
+`examples/obs_layout.example.yaml`). It can include game video, input visualizer, scene
 scores, hunt statistics, Twitch chat, and a version watermark. Browser
 overlay panes require OBS's browser-source plugin. `bin/obs.sh` supplies the
 optional headless OBS launch used in the sample deployment.

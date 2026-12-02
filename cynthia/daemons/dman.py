@@ -163,7 +163,6 @@ class DMan:
         "CVDaemon",
         "OBSDaemon",
         "TwitchDaemon",
-        "LLMDaemon",
         "WebHostDaemon",
     )
     STALL_TIMEOUT = 30
@@ -279,7 +278,6 @@ class DMan:
                 logger.debug(f"  `{module}`")
             else:
                 logger.error(f"No daemon found in module: `{module}`")
-        llm = self.__loaded_daemons.pop("LLMDaemon", None)
         plugins = getattr(getattr(self, "context", None), "plugins", None)
         self.plugin_daemons = {}
         if plugins is not None:
@@ -334,13 +332,6 @@ class DMan:
                 from cynthia.web_service import WebHostDaemon
 
                 self.__loaded_daemons["WebHostDaemon"] = WebHostDaemon
-        if llm is not None:
-            if all(name in self.__loaded_daemons for name in llm.REQUIRES):
-                self.__loaded_daemons["LLMDaemon"] = llm
-            else:
-                logger.info(
-                    "LLM daemon is disabled without its required Twitch service."
-                )
         self._dependency_order()
         return len(self.loaded_daemons), errors
 
@@ -838,9 +829,15 @@ class DMan:
                 beat = max(beat, getattr(cv, "started_at", beat))
                 if now - beat > self.STALL_TIMEOUT:
                     stalled.append("CVDaemon")
-        for name in ("OBSDaemon", "TwitchDaemon", "LLMDaemon"):
-            daemon = self.__running_daemons.get(name, None)
-            if daemon is not None and daemon.process.is_alive() and daemon.ns.run:
+        for name, daemon in self.__running_daemons.items():
+            if (
+                (
+                    name in {"OBSDaemon", "TwitchDaemon"}
+                    or getattr(type(daemon), "MONITOR_HEARTBEAT", False)
+                )
+                and daemon.process.is_alive()
+                and daemon.ns.run
+            ):
                 beat = getattr(
                     daemon.ns, "heartbeat", getattr(daemon, "started_at", now)
                 )
@@ -1134,7 +1131,11 @@ class DMan:
             if self._shutting_down or name in self._intentional_stops:
                 self._needs_restart.discard(name)
                 continue
-            if name not in self.RESTARTABLE:
+            if name not in self.RESTARTABLE and not getattr(
+                getattr(self, "_DMan__loaded_daemons", {}).get(name),
+                "AUTO_RESTART",
+                False,
+            ):
                 missing = self._unavailable_dependencies(name)
                 if missing:
                     logger.error(

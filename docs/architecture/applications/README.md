@@ -31,7 +31,7 @@ or daemon rather than duplicating its state.
 | `drive.py` | Upload/download files and context-menu uploads. |
 | `guild.py` | Guild avatar and nickname administration. |
 | `help.py` | Command help. |
-| `llm.py` | Local chat/model controls. |
+| CyLLM's `applications.py` | Local chat/model controls. |
 | `shell.py` | Permission-gated configured shell commands. |
 | `status.py` | Bot, daemon, and capture status. |
 | `test.py` | Verification test helper (not registered as a command). |

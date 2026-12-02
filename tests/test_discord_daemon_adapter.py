@@ -3,7 +3,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from cynthia.bot.bot import Bot
-from cynthia.utils.ipc import DaemonUnavailable
 
 
 def test_notification_failure_does_not_stop_later_delivery():
@@ -23,36 +22,30 @@ def test_notification_failure_does_not_stop_later_delivery():
     bot.messenger.msg_owner.assert_awaited_with("second", alert=True)
 
 
-def test_owner_model_timeout_is_contained_and_worker_is_cancellable():
-    class Typing:
-        async def __aenter__(self):
-            pass
-
-        async def __aexit__(self, *_):
-            pass
-
+def test_plugin_notice_handlers_deliver_and_retry_failures():
     async def run():
-        message = SimpleNamespace(
-            channel=SimpleNamespace(typing=Typing),
-            author=SimpleNamespace(display_name="owner"),
-            content="hello",
-            reply=AsyncMock(),
-        )
-        queue = asyncio.Queue(maxsize=10)
-        queue.put_nowait(message)
+        from cynthia.utils.plugin_events import NoticeHandlers
+
+        payload = {"kind": "example.notice", "message": "hello"}
+        event = {"kind": "owner_notice", "text": payload}
+
+        async def events():
+            yield event
+            yield event
+
+        handler = AsyncMock(side_effect=[RuntimeError("disconnected"), None])
+        handlers = NoticeHandlers()
+        handlers.register("example.notice", handler)
         bot = SimpleNamespace(
             wait_until_ready=AsyncMock(),
-            _owner_chat_queue=queue,
-            dman=SimpleNamespace(
-                request=AsyncMock(side_effect=DaemonUnavailable("unavailable"))
-            ),
+            daemon_notice_handlers=handlers,
+            dman=SimpleNamespace(events=events, retry_event=AsyncMock()),
+            messenger=SimpleNamespace(msg_owner=AsyncMock()),
         )
-        task = asyncio.create_task(Bot.owner_conversations(bot))
-        await asyncio.wait_for(queue.join(), 1)
-        message.reply.assert_awaited_once()
-        assert "unavailable" in message.reply.await_args.args[0]
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        await Bot.deliver_daemon_events(bot)
+        assert handler.await_count == 2
+        bot.dman.retry_event.assert_awaited_once_with(event)
+        bot.messenger.msg_owner.assert_not_awaited()
 
     asyncio.run(run())
 

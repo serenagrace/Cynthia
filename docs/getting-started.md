@@ -146,8 +146,8 @@ Copy the example configuration files:
 
 ```bash
 cp .env.example .env
-cp config.example.yaml config.yaml
-cp perms.example.yaml perms.yaml
+cp examples/config.example.yaml config.yaml
+cp examples/perms.example.yaml perms.yaml
 ```
 
 Keep the real files private. They are gitignored. The bot requires the config
@@ -206,7 +206,7 @@ Common settings include:
 
 See the [configuration reference](configuration.md) for media, Twitch, and
 health-monitor settings, and [local chat](local-chat.md) for the model. The
-example hierarchy is in [`config.example.yaml`](../config.example.yaml);
+example hierarchy is in [`config.example.yaml`](../examples/config.example.yaml);
 the complete defaults are in `cynthia/context/defaults.py`. Restart Cynthia after
 changing settings that are read during startup.
 
@@ -217,7 +217,7 @@ a `g:<guild-id>` context is combined with it for that server. A deny overrides
 an allow at the matching level. The configured owner is added to each
 permission list except `allowed_commands`.
 
-The permission keys in `perms.example.yaml` include `admins`, `allowed_commands`,
+The permission keys in `examples/perms.example.yaml` include `admins`, `allowed_commands`,
 `drive`, `nxbt`, `owners`, and `privileged`. `allowed_commands` controls which
 slash commands are available in guild contexts. Some commands additionally
 require Discord permissions, a command-specific check, or owner access.
