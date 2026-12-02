@@ -245,7 +245,7 @@ def test_non_graceful_reboot_reports_request_failure(monkeypatch, failure):
         elif failure == "timeout":
             process.wait.side_effect = TimeoutError()
         monkeypatch.setattr(control.asyncio, "create_subprocess_exec", spawn)
-        monkeypatch.setattr(control, "announce_reboot", AsyncMock())
+        monkeypatch.setattr(control, "prepare_restart", AsyncMock())
         monkeypatch.setattr(control.asyncio, "sleep", AsyncMock())
         interaction = SimpleNamespace(
             response=SimpleNamespace(send_message=AsyncMock()),
@@ -266,7 +266,7 @@ def test_non_graceful_reboot_reports_request_failure(monkeypatch, failure):
     asyncio.run(run())
 
 
-def test_simulated_shutdown_says_goodbye_then_ends_the_stream(monkeypatch):
+def test_simulated_lifecycle_runs_plugin_hooks_before_core_actions(monkeypatch):
     async def run():
         events = []
 
@@ -274,22 +274,20 @@ def test_simulated_shutdown_says_goodbye_then_ends_the_stream(monkeypatch):
             events.append((peer, operation, timeout, kwargs))
             return True
 
-        async def sleep(seconds):
-            events.append(("delay", seconds))
+        async def hooks(client, event, **kwargs):
+            events.append(("hook", event, kwargs))
 
         client = SimpleNamespace(
             dman=SimpleNamespace(request=AsyncMock(side_effect=request))
         )
-        monkeypatch.setattr(control.asyncio, "sleep", sleep)
+        monkeypatch.setattr(control, "run_plugin_hooks", hooks)
 
-        await control.end_stream(client)
-        await control.announce_reboot(client)
+        await control.prepare_shutdown(client)
+        await control.prepare_restart(client)
 
         assert events == [
-            ("TwitchDaemon", "announce", 5, {"key": "twitch_goodbye_message"}),
-            ("delay", control.GOODBYE_SECONDS),
-            ("OBSDaemon", "end_stream", 30, {}),
-            ("TwitchDaemon", "announce", 5, {"key": "twitch_reboot_message"}),
+            ("hook", "on_shutdown", {"propagate": True}),
+            ("hook", "on_restart", {}),
         ]
 
     asyncio.run(run())

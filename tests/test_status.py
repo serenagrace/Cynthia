@@ -12,7 +12,6 @@ from cynthia.bot.cogs.status import StatusCog
 from cynthia.daemons.dman import DMan
 from cynthia.utils.drive import Drive
 from cynthia.utils.embeds import error_embed
-from cynthia.utils.encounters import encounter_log_name
 from cynthia.utils.namespace import Namespace
 
 
@@ -23,11 +22,6 @@ def make_vars(text=None, start=None):
 def make_status_cog(
     tmp_path, *, hunt, self_encounter=False, playing=True, home=False, vars=None
 ):
-    log_name = encounter_log_name(hunt) if hunt else None
-    if log_name:
-        (tmp_path / log_name).write_text(
-            "2026-10-27 12:00:00.000000, first\n" "2026-10-27 12:00:02.000000, second\n"
-        )
     daemon = SimpleNamespace(
         ns=SimpleNamespace(
             game="Pokemon Brilliant Diamond",
@@ -52,7 +46,7 @@ def make_status_cog(
         change_presence=AsyncMock(),
         messenger=SimpleNamespace(msg_owner=AsyncMock()),
     )
-    return StatusCog(bot), log_name
+    return StatusCog(bot), None
 
 
 def _controller_notice_bot():

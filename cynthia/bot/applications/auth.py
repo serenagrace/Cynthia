@@ -6,9 +6,6 @@ from typing import Union
 import discord
 from discord import app_commands
 
-PERMS = ("privileged", "nxbt", "drive", "admins", "owners")
-VIEW_ORDER = ("owners", "admins", "privileged", "nxbt", "drive")
-
 # Lists editable inside a guild, and which guild-level lists may edit them
 GUILD_EDITORS = {
     "privileged": ("privileged", "admins", "owners"),
@@ -16,7 +13,6 @@ GUILD_EDITORS = {
     "owners": ("owners",),
 }
 
-PERM_CHOICES = [app_commands.Choice(name=p, value=p) for p in PERMS]
 SCOPE_CHOICES = [
     app_commands.Choice(name="guild", value="guild"),
     app_commands.Choice(name="global", value="global"),
@@ -39,7 +35,7 @@ def can_edit(interaction: discord.Interaction, scope: str, perm: str) -> bool:
         return str(interaction.user.id) == client.owner
     if perm in GUILD_EDITORS:
         return any(client.perms_check(interaction, perm=p) for p in GUILD_EDITORS[perm])
-    # nxbt, drive and allowed_commands need a global owner
+    # Other permissions and allowed_commands need a global owner.
     return client.permsloader.is_global(interaction.user.id, "owners")
 
 
@@ -129,7 +125,9 @@ async def perms_view(
     perms = client.perms[context]
 
     embed = discord.Embed(title=title, color=0xD700FF)
-    for perm in VIEW_ORDER:
+    for perm in perms:
+        if perm == "allowed_commands":
+            continue
         embed.add_field(
             name=perm,
             value=field_text([describe_entry(e) for e in perms[perm]]),
@@ -152,16 +150,18 @@ async def perms_view(
     deny="Explicitly deny instead of allow (deny overrides allow)",
     scope="Server (default) or global (bot owner only, users only)",
 )
-@app_commands.choices(perm=PERM_CHOICES, scope=SCOPE_CHOICES)
+@app_commands.choices(scope=SCOPE_CHOICES)
 async def perms_grant(
     interaction: discord.Interaction,
-    perm: app_commands.Choice[str],
+    perm: str,
     target: Union[discord.User, discord.Member, discord.Role],
     deny: bool = False,
     scope: app_commands.Choice[str] = None,
 ):
     """Grant or explicitly deny a permission for a user or role."""
-    await edit_perm(interaction, perm.value, target, scope, grant=True, deny=deny)
+    await edit_perm(
+        interaction, getattr(perm, "value", perm), target, scope, grant=True, deny=deny
+    )
 
 
 @app_commands.command()
@@ -170,15 +170,17 @@ async def perms_grant(
     target="User or role to remove it from",
     scope="Server (default) or global (bot owner only, users only)",
 )
-@app_commands.choices(perm=PERM_CHOICES, scope=SCOPE_CHOICES)
+@app_commands.choices(scope=SCOPE_CHOICES)
 async def perms_revoke(
     interaction: discord.Interaction,
-    perm: app_commands.Choice[str],
+    perm: str,
     target: Union[discord.User, discord.Member, discord.Role],
     scope: app_commands.Choice[str] = None,
 ):
     """Remove a user's or role's permission entry."""
-    await edit_perm(interaction, perm.value, target, scope, grant=False)
+    await edit_perm(
+        interaction, getattr(perm, "value", perm), target, scope, grant=False
+    )
 
 
 async def edit_perm(interaction, perm, target, scope, *, grant, deny=False):
@@ -203,6 +205,8 @@ async def edit_perm(interaction, perm, target, scope, *, grant, deny=False):
         )
 
     loader = client.permsloader
+    if perm == "allowed_commands" or perm not in client.perms[context]:
+        return await reply(interaction, f"Unknown permission `{perm}`.")
     name = f"<@&{uid}>" if kind == "r" else f"<@{uid}>"
     where = "globally" if scope == "global" else "in this server"
     if grant:
@@ -225,6 +229,20 @@ async def edit_perm(interaction, perm, target, scope, *, grant, deny=False):
     except OSError as e:
         message += f"\n⚠️ Applied, but saving perms.yaml failed: {e}"
     await reply(interaction, message)
+
+
+async def permission_autocomplete(interaction: discord.Interaction, current: str):
+    """Suggest permissions available in the global context."""
+    permissions = interaction.client.perms["global"]
+    return [
+        app_commands.Choice(name=name, value=name)
+        for name in permissions
+        if name != "allowed_commands" and current.lower() in name.lower()
+    ][:25]
+
+
+perms_grant.autocomplete("perm")(permission_autocomplete)
+perms_revoke.autocomplete("perm")(permission_autocomplete)
 
 
 def command_names(interaction: discord.Interaction) -> list[str]:

@@ -74,28 +74,15 @@ class Guardian:
 
 
 def heartbeat(dman):
-    """Read only local or lock-free shared state; unknown health stays unknown."""
-    data = {
-        "type": "heartbeat",
-        "frame_age_seconds": None,
-        "capture_frozen": None,
-        "capture_no_signal": None,
-    }
-    try:
-        timestamp = dman.ring.last_time_ns
-        now = time.time_ns()
-        if isinstance(timestamp, int) and 0 < timestamp <= now:
-            data["frame_age_seconds"] = (now - timestamp) / 1e9
-    except (AttributeError, ValueError, TypeError):
-        pass
-    try:
-        watch = dman.freeze_watch
-        data["capture_frozen"] = watch.frozen_at is not None
-    except AttributeError:
-        pass
-    no_signal = getattr(dman, "guardian_capture_no_signal", None)
-    if type(no_signal) is bool:
-        data["capture_no_signal"] = no_signal
+    """Send plugin-contributed health alongside generic daemon incidents."""
+    data = {"type": "heartbeat"}
+    health = getattr(dman, "guardian_health", None)
+    if type(health) is dict:
+        data.update(
+            (key, value)
+            for key, value in health.items()
+            if isinstance(key, str) and key not in {"type", "daemon_failures"}
+        )
     failures = getattr(dman, "guardian_failures", None)
     if type(failures) is list:
         data["daemon_failures"] = [

@@ -3,7 +3,6 @@ import json
 import os
 import signal
 import threading
-import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -44,7 +43,7 @@ def test_lifecycle_guardian_acknowledgement(monkeypatch, action, force, ack):
             events.append("close")
 
         ctx.client.__aexit__.side_effect = close
-        monkeypatch.setattr(control, "announce_reboot", AsyncMock())
+        monkeypatch.setattr(control, "prepare_restart", AsyncMock())
         monkeypatch.setattr(control.asyncio, "create_subprocess_exec", AsyncMock())
         if action == "restart":
             await control.restart.callback(ctx)
@@ -69,7 +68,7 @@ def test_reboot_defaults_to_graceful_cleanup(monkeypatch, with_guardian):
     async def run():
         guard = SimpleNamespace(intent=AsyncMock()) if with_guardian else None
         ctx = interaction(guard)
-        monkeypatch.setattr(control, "announce_reboot", AsyncMock())
+        monkeypatch.setattr(control, "prepare_restart", AsyncMock())
         spawn = AsyncMock()
         monkeypatch.setattr(control.asyncio, "create_subprocess_exec", spawn)
 
@@ -97,7 +96,7 @@ def test_shutdown_always_stops_stream_after_guardian_attempt(monkeypatch, ack):
         ctx.client.__aexit__.side_effect = lambda *args: events.append("close")
         monkeypatch.setattr(
             control,
-            "end_stream",
+            "prepare_shutdown",
             AsyncMock(side_effect=lambda *_: events.append("stop")),
         )
         await control.shutdown.callback(ctx)
@@ -112,18 +111,18 @@ def test_shutdown_always_stops_stream_after_guardian_attempt(monkeypatch, ack):
 
 
 @pytest.mark.parametrize(
-    "error", [DaemonUnavailable("offline"), DaemonTimeout("timeout")]
+    "error",
+    [DaemonUnavailable("offline"), DaemonTimeout("timeout"), RuntimeError("failed")],
 )
 def test_acknowledged_shutdown_continues_after_obs_ipc_failure(monkeypatch, error):
     async def run():
         ctx = interaction(SimpleNamespace(intent=AsyncMock()))
-        monkeypatch.setattr(control, "announce", AsyncMock(return_value=False))
-        request = AsyncMock(side_effect=error)
-        monkeypatch.setattr(control, "request", request)
+        hooks = AsyncMock(side_effect=error)
+        monkeypatch.setattr(control, "run_plugin_hooks", hooks)
 
         await control.shutdown.callback(ctx)
 
-        request.assert_awaited_once_with(ctx.client, "OBSDaemon", "end_stream")
+        hooks.assert_awaited_once_with(ctx.client, "on_shutdown", propagate=True)
         ctx.client.__aexit__.assert_awaited_once()
         message = ctx.followup.send.await_args.args[0]
         assert "not confirmed" in message
@@ -142,12 +141,11 @@ def test_unconfirmed_shutdown_preserves_obs_failure(monkeypatch, guardian_enable
             else None
         )
         ctx = interaction(guardian)
-        monkeypatch.setattr(control, "announce", AsyncMock(return_value=False))
-        request = AsyncMock(side_effect=DaemonUnavailable("offline"))
-        monkeypatch.setattr(control, "request", request)
+        hooks = AsyncMock(side_effect=DaemonUnavailable("offline"))
+        monkeypatch.setattr(control, "run_plugin_hooks", hooks)
         with pytest.raises(DaemonUnavailable):
             await control.shutdown.callback(ctx)
-        request.assert_awaited_once()
+        hooks.assert_awaited_once_with(ctx.client, "on_shutdown", propagate=True)
         ctx.client.__aexit__.assert_not_awaited()
 
     asyncio.run(run())
@@ -158,13 +156,13 @@ def test_busy_intent_refuses_without_local_action(monkeypatch, action):
     async def run():
         guard = SimpleNamespace(intent=AsyncMock(side_effect=GuardianBusyError()))
         ctx = interaction(guard)
-        monkeypatch.setattr(control, "end_stream", AsyncMock())
-        monkeypatch.setattr(control, "announce_reboot", AsyncMock())
+        monkeypatch.setattr(control, "prepare_shutdown", AsyncMock())
+        monkeypatch.setattr(control, "prepare_restart", AsyncMock())
         monkeypatch.setattr(control.asyncio, "create_subprocess_exec", AsyncMock())
         await getattr(control, action).callback(ctx)
         ctx.client.__aexit__.assert_not_awaited()
-        control.end_stream.assert_not_awaited()
-        control.announce_reboot.assert_not_awaited()
+        control.prepare_shutdown.assert_not_awaited()
+        control.prepare_restart.assert_not_awaited()
         control.asyncio.create_subprocess_exec.assert_not_awaited()
         message = ctx.followup.send.await_args.args[0]
         assert "without committing" in message
@@ -174,35 +172,50 @@ def test_busy_intent_refuses_without_local_action(monkeypatch, action):
     asyncio.run(run())
 
 
-def test_heartbeat_uses_raw_frame_and_freeze_state():
+def test_heartbeat_uses_published_health_snapshot():
     dman = SimpleNamespace(
-        ring=SimpleNamespace(last_time_ns=time.time_ns() - 3_000_000_000),
-        freeze_watch=SimpleNamespace(frozen_at=1),
-        guardian_capture_no_signal=True,
+        guardian_health={
+            "frame_age_seconds": 3.2,
+            "capture_frozen": True,
+            "capture_no_signal": True,
+            "type": "intent",
+            "daemon_failures": "not trusted",
+        },
         guardian_failures=[
             {"incident_id": "1", "daemon": "CV", "reason": "dead", "exhausted": True},
         ],
     )
     msg = heartbeat(dman)
-    assert 3 <= msg["frame_age_seconds"] < 4
+    assert msg["type"] == "heartbeat"
+    assert msg["frame_age_seconds"] == 3.2
     assert msg["capture_frozen"] is True
     assert msg["capture_no_signal"] is True
     assert msg["daemon_failures"] == dman.guardian_failures
     unknown = heartbeat(SimpleNamespace())
-    assert unknown["frame_age_seconds"] is None
-    assert unknown["capture_frozen"] is None
-    assert unknown["capture_no_signal"] is None
-    dman.guardian_capture_no_signal = False
+    assert "frame_age_seconds" not in unknown
+    assert "capture_frozen" not in unknown
+    assert "capture_no_signal" not in unknown
+    dman.guardian_health = {"capture_no_signal": False}
     assert heartbeat(dman)["capture_no_signal"] is False
-    dman.ring.last_time_ns = 0
-    assert heartbeat(dman)["frame_age_seconds"] is None
-    dman.ring.last_time_ns = None
-    dman.freeze_watch = None
-    dman.guardian_capture_no_signal = None
-    unknown_capture = heartbeat(dman)
-    assert unknown_capture["frame_age_seconds"] is None
-    assert unknown_capture["capture_frozen"] is None
-    assert unknown_capture["capture_no_signal"] is None
+
+
+def test_heartbeat_does_not_read_capture_hardware_or_proxy():
+    class Manager:
+        guardian_health = {"capture_no_signal": False}
+
+        @property
+        def ring(self):
+            raise AssertionError("capture must come from the snapshot")
+
+        @property
+        def freeze_watch(self):
+            raise AssertionError("capture must come from the snapshot")
+
+        @property
+        def guardian_capture_no_signal(self):
+            raise AssertionError("capture must come from the snapshot")
+
+    assert heartbeat(Manager()) == {"type": "heartbeat", "capture_no_signal": False}
 
 
 def test_unix_protocol_and_uncertain_intent_is_not_retried(monkeypatch):
@@ -345,7 +358,7 @@ def test_publisher_runs_on_event_loop_and_recovers_after_failure(monkeypatch):
         try:
             await asyncio.wait_for(complete.wait(), 1)
             assert all(message["type"] == "heartbeat" for message in messages)
-            assert all(message["frame_age_seconds"] is None for message in messages)
+            assert all("frame_age_seconds" not in message for message in messages)
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -621,7 +634,7 @@ def test_main_does_not_duplicate_guardian_reboot(monkeypatch, tmp_path):
             update_config=Mock(),
         )
         reboot = Mock()
-        monkeypatch.setattr(main, "Context", lambda args: context)
+        monkeypatch.setattr(main, "Context", lambda args, plugins=None: context)
         monkeypatch.setattr(main, "Bot", lambda context: bot)
         monkeypatch.setattr(main, "log_to_file", lambda path: None)
         monkeypatch.setattr(main.subprocess, "run", reboot)
@@ -629,6 +642,47 @@ def test_main_does_not_duplicate_guardian_reboot(monkeypatch, tmp_path):
         with pytest.raises(SystemExit):
             main.main()
         assert reboot.call_count == int(not supervised)
+
+
+def test_main_starts_after_plugin_installation_failure(monkeypatch, tmp_path):
+    import cynthia.__main__ as main
+    from cynthia.exceptions import ExitCynthia
+    from cynthia.plugins import PluginError, PluginManager
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "plugins.toml").write_text("plugins = []\n")
+    bot = SimpleNamespace(
+        kill_reason=(ExitCynthia, ExitCynthia("Reboot"), None),
+        guardian_reboot_supervised=True,
+        config=SimpleNamespace(dict=lambda: {}),
+        perms=SimpleNamespace(dict=lambda: {}),
+        run=Mock(),
+    )
+    context = SimpleNamespace(
+        drive_path=None,
+        env=SimpleNamespace(DISCORD_BOT_TOKEN="test", OTP_SECRET=None),
+        update_config=Mock(),
+    )
+    monkeypatch.setattr("cynthia.plugins.os.geteuid", lambda: 0)
+    monkeypatch.setattr(
+        PluginManager,
+        "_run_as_owner",
+        Mock(side_effect=PluginError("installation failed")),
+    )
+
+    def make_context(args, plugins=None):
+        context.plugins = plugins
+        return context
+
+    monkeypatch.setattr(main, "Context", make_context)
+    monkeypatch.setattr(main, "Bot", lambda context: bot)
+    monkeypatch.setattr(main, "log_to_file", lambda path: None)
+    monkeypatch.setattr("sys.argv", ["cynthia"])
+    with pytest.raises(SystemExit) as result:
+        main.main()
+    assert result.value.code == 0
+    assert context.plugins.errors["plugins"] == "installation failed"
+    bot.run.assert_called_once()
 
 
 def test_heartbeat_continues_during_cleanup_and_is_cancelled_after():
@@ -764,7 +818,7 @@ def test_test_mode_never_uses_guardian(monkeypatch):
 def test_absent_guardian_preserves_graceful_actions(monkeypatch, action):
     async def run():
         ctx = interaction()
-        monkeypatch.setattr(control, "announce_reboot", AsyncMock())
+        monkeypatch.setattr(control, "prepare_restart", AsyncMock())
         if action == "restart":
             await control.restart.callback(ctx)
         else:
@@ -839,11 +893,11 @@ def test_shutdown_skips_optional_obs_when_not_installed(monkeypatch):
     async def run():
         from cynthia.bot.applications import control
 
-        monkeypatch.setattr(control, "announce", AsyncMock(return_value=False))
+        monkeypatch.setattr(control, "run_plugin_hooks", AsyncMock())
         client = SimpleNamespace(
             dman=SimpleNamespace(loaded_daemons={}, request=AsyncMock())
         )
-        await control.end_stream(client)
+        await control.prepare_shutdown(client)
         client.dman.request.assert_not_awaited()
 
     asyncio.run(run())
@@ -853,7 +907,11 @@ def test_shutdown_does_not_skip_unavailable_installed_obs(monkeypatch):
     async def run():
         from cynthia.bot.applications import control
 
-        monkeypatch.setattr(control, "announce", AsyncMock(return_value=False))
+        monkeypatch.setattr(
+            control,
+            "run_plugin_hooks",
+            AsyncMock(side_effect=DaemonUnavailable("offline")),
+        )
         client = SimpleNamespace(
             dman=SimpleNamespace(
                 loaded_daemons={"OBSDaemon": object()},
@@ -862,6 +920,6 @@ def test_shutdown_does_not_skip_unavailable_installed_obs(monkeypatch):
             )
         )
         with pytest.raises(DaemonUnavailable):
-            await control.end_stream(client)
+            await control.prepare_shutdown(client)
 
     asyncio.run(run())

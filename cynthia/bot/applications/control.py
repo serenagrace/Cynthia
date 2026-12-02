@@ -7,16 +7,14 @@ import discord
 from discord import app_commands
 
 from cynthia.exceptions import ExitCynthia
+from cynthia.plugins import run_plugin_hooks
 from cynthia.utils.auth import is_owner
 from cynthia.utils.guardian import GuardianBusyError, GuardianError
-from cynthia.utils.ipc import IPCError
 from cynthia.utils.onmessage import OnMessage
 
 logger = logging.getLogger(__name__)
 
 
-# Time for the goodbye to show in the stream's chat pane before it ends
-GOODBYE_SECONDS = 5
 GUARDIAN_BUSY = object()
 
 
@@ -24,31 +22,14 @@ async def request(client, peer, operation, timeout=30, **kwargs):
     return await client.dman.request(peer, operation, timeout=timeout, **kwargs)
 
 
-async def announce(client, key):
-    """Post a fixed Twitch chat message; returns whether it went out.
-
-    Never raises or blocks the exit for long.
-    """
-    try:
-        return await request(client, "TwitchDaemon", "announce", timeout=5, key=key)
-    except Exception:
-        logger.warning("Couldn't post %s to Twitch.", key, exc_info=True)
-        return False
+async def prepare_restart(client):
+    """Run plugin hooks before restart or host reboot."""
+    await run_plugin_hooks(client, "on_restart")
 
 
-async def announce_reboot(client):
-    """Tell Twitch chat Cynthia will be right back."""
-    await announce(client, "twitch_reboot_message")
-
-
-async def end_stream(client):
-    """Say goodbye in Twitch chat, let it show on stream, then end the stream."""
-    if await announce(client, "twitch_goodbye_message"):
-        await asyncio.sleep(GOODBYE_SECONDS)
-    daemons = getattr(getattr(client, "dman", None), "loaded_daemons", None)
-    if daemons is not None and "OBSDaemon" not in daemons:
-        return
-    await request(client, "OBSDaemon", "end_stream")
+async def prepare_shutdown(client):
+    """Run plugin shutdown hooks before cleanup."""
+    await run_plugin_hooks(client, "on_shutdown", propagate=True)
 
 
 async def guardian_intent(interaction, action, force=False):
@@ -73,7 +54,7 @@ async def guardian_intent(interaction, action, force=False):
             f"Guardian did not acknowledge {action}; its outcome is unknown. "
             "Do not retry until the guardian's state has been checked."
             + (
-                " Stream shutdown will still be attempted; independent safety is not confirmed."
+                " Shutdown hooks will still be attempted; independent safety is not confirmed."
                 if action == "shutdown"
                 else " No local restart or reboot will be initiated."
             )
@@ -84,9 +65,7 @@ async def guardian_intent(interaction, action, force=False):
         if action == "reboot":
             interaction.client.guardian_reboot_supervised = True
         message = f"Guardian acknowledged {action}; " + (
-            "ending the stream and shutting down."
-            if action == "shutdown"
-            else "proceeding."
+            "preparing shutdown." if action == "shutdown" else "proceeding."
         )
         acknowledged = True
     try:
@@ -101,29 +80,29 @@ async def guardian_intent(interaction, action, force=False):
 @is_owner()
 @app_commands.dm_only()
 async def shutdown(interaction: discord.Interaction):
-    """End the Twitch stream with a goodbye, then shut down the bot cleanly."""
+    """Run shutdown hooks, then shut down the bot cleanly."""
     status = await guardian_intent(interaction, "shutdown")
     if status is GUARDIAN_BUSY:
         return
     if status is None:
         await interaction.response.send_message("Shutting down...")
     try:
-        await end_stream(interaction.client)
-    except IPCError:
+        await prepare_shutdown(interaction.client)
+    except Exception:
         if status is not True:
             raise
         logger.warning(
-            "OBS stream stop was not confirmed; guardian fallback remains active.",
+            "Shutdown hooks failed; guardian fallback remains active.",
             exc_info=True,
         )
         try:
             async with asyncio.timeout(2):
                 await interaction.followup.send(
-                    "OBS stream stop was not confirmed. The guardian will attempt "
+                    "Shutdown was not confirmed. The guardian will attempt "
                     "its independent fallback; continuing bot cleanup."
                 )
         except Exception:
-            logger.warning("Could not report the uncertain stream stop.", exc_info=True)
+            logger.warning("Could not report the uncertain shutdown.", exc_info=True)
     try:
         raise ExitCynthia("Shutdown")
     except ExitCynthia as e:
@@ -140,7 +119,7 @@ async def restart(interaction: discord.Interaction):
         return
     if status is None:
         await interaction.response.send_message("Restarting...")
-    await announce_reboot(interaction.client)
+    await prepare_restart(interaction.client)
     try:
         raise ExitCynthia("Restart")
     except ExitCynthia as e:
@@ -163,7 +142,7 @@ async def reboot(interaction: discord.Interaction, graceful: bool = True):
             await interaction.response.send_message(
                 "Shutting down cleanly, then rebooting the host..."
             )
-        await announce_reboot(interaction.client)
+        await prepare_restart(interaction.client)
         try:
             raise ExitCynthia("Reboot")
         except ExitCynthia as e:
@@ -171,7 +150,7 @@ async def reboot(interaction: discord.Interaction, graceful: bool = True):
         return
     if status is None:
         await interaction.response.send_message("Rebooting the host now...")
-    await announce_reboot(interaction.client)
+    await prepare_restart(interaction.client)
     if status:
         return
     # Let the reply go out before shutdown begins.

@@ -11,7 +11,10 @@ from cynthia.bot.applications.tree import CommandTree
 from cynthia.bot.bot import Bot
 from cynthia.daemons import dman as dman_module
 from cynthia.daemons.dman import DMan
+from cynthia.plugins import Plugin, PluginManager
 from cynthia.utils.namespace import Namespace
+from cynthia.utils.onmessage import OnMessage
+from cynthia.utils.plugin_events import NoticeHandlers
 
 
 def test_command_tree_loads_all_application_modules():
@@ -26,6 +29,80 @@ def test_command_tree_loads_all_application_modules():
         assert set(tree.loaded_modules) == set(tree.modules)
         assert len(tree.loaded_commands) == count
         await client.close()
+
+    asyncio.run(run())
+
+
+def test_disabled_plugin_removes_all_commands_and_owned_handlers(monkeypatch, tmp_path):
+    async def run():
+        client = discord.Client(intents=discord.Intents.none())
+        client.daemon_notice_handlers = NoticeHandlers()
+        client.plugins = PluginManager(tmp_path / "plugins.toml")
+        plugin = Plugin("sample", "", applications=("sample.one", "sample.two"))
+        client.plugins.active["sample"] = plugin
+        tree = CommandTree(client)
+        original = tree._load_module
+
+        async def load(module, *, qualified=False):
+            if not qualified:
+                return await original(module)
+            name = module.replace(".", "_")
+
+            async def callback(interaction):
+                pass
+
+            command = discord.app_commands.Command(
+                name=name, description="test", callback=callback
+            )
+            tree.add_command(command)
+            tree._CommandTree__loaded_commands.append(f"{module}.{name}")
+            tree._CommandTree__module_commands[module] = [name]
+            tree._CommandTree__loaded_modules.append(module)
+            OnMessage.action_handlers[name] = callback
+            client.daemon_notice_handlers.register(name, callback)
+            return None
+
+        monkeypatch.setattr(tree, "_load_module", load)
+        try:
+            await tree.load_commands()
+            client.plugins.block("sample", "failed")
+            tree.remove_plugin("sample")
+            for name in ("sample_one", "sample_two"):
+                assert tree.get_command(name) is None
+                assert name not in OnMessage.action_handlers
+                assert name not in client.daemon_notice_handlers
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_failing_plugin_application_rolls_back_handlers(monkeypatch, tmp_path):
+    async def run():
+        client = discord.Client(intents=discord.Intents.none())
+        client.daemon_notice_handlers = NoticeHandlers()
+        client.plugins = PluginManager(tmp_path / "plugins.toml")
+        client.plugins.active["sample"] = Plugin(
+            "sample", "", applications=("sample.broken",)
+        )
+        tree = CommandTree(client)
+        original = tree._load_module
+
+        async def load(module, *, qualified=False):
+            if not qualified:
+                return await original(module)
+            OnMessage.action_handlers["sample_broken"] = object()
+            client.daemon_notice_handlers.register("sample_broken", object())
+            raise RuntimeError("load failed")
+
+        monkeypatch.setattr(tree, "_load_module", load)
+        try:
+            _, errors = await tree.load_commands()
+            assert errors and "sample" in client.plugins.disabled
+            assert "sample_broken" not in OnMessage.action_handlers
+            assert "sample_broken" not in client.daemon_notice_handlers
+        finally:
+            await client.close()
 
     asyncio.run(run())
 
@@ -141,7 +218,7 @@ def test_shutdown_keeps_cleanup_running_after_notice_and_task_failures(monkeypat
 
 def test_daemon_reload_replaces_class_and_restarts_one_daemon(monkeypatch):
     class OldDaemon:
-        pass
+        RELOADABLE = True
 
     class NewDaemon:
         pass
@@ -188,7 +265,7 @@ def test_daemon_reload_rejects_unsupported_name_without_side_effects():
 
 def test_daemon_reload_import_failure_keeps_current_daemon_running(monkeypatch):
     class CurrentDaemon:
-        pass
+        RELOADABLE = True
 
     monkeypatch.setitem(sys.modules, CurrentDaemon.__module__, sys.modules[__name__])
     monkeypatch.setattr(

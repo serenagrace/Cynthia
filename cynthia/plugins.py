@@ -1,11 +1,13 @@
 """Install explicitly trusted plugins before any bot or daemon imports them."""
 
+import asyncio
 import fcntl
 import hashlib
 import importlib.metadata
 import json
 import logging
 import os
+import pwd
 import re
 import stat
 import subprocess
@@ -14,7 +16,7 @@ import tempfile
 import threading
 import tomllib
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 
 from packaging.requirements import Requirement
@@ -31,6 +33,7 @@ REPOSITORY = re.compile(
 )
 MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 COMMIT = re.compile(r"[0-9a-f]{40,64}")
+PLUGIN_API_VERSION = Version("1.1")
 
 
 class PluginError(RuntimeError):
@@ -51,9 +54,25 @@ class Plugin:
     cogs: tuple = ()
     requires: tuple = ()
     replaces: tuple = ()
-    frame_provider: str = ""
+    resource_provider: str = ""
+    cli: tuple = ()
+    state: tuple = ()
     web: tuple = ()
     files: tuple = ()
+    on_ready: tuple = ()
+    on_restart: tuple = ()
+    on_shutdown: tuple = ()
+    config_defaults: dict = field(default_factory=dict)
+    config_aliases: dict = field(default_factory=dict)
+    config_prefixes: dict = field(default_factory=dict)
+    environment: tuple = ()
+    permissions: tuple = ()
+    api_requires: str = ">=1,<2"
+    sensitive_environment: tuple = ()
+    sensitive_fields: tuple = ()
+    config_schema: dict = field(default_factory=dict)
+    config_version: int = 0
+    config_migrations: tuple = ()
 
 
 def _strings(value, label):
@@ -106,6 +125,13 @@ def read_manifest(source, plugin):
             or meta["name"] != plugin.name
         ):
             raise PluginError("Plugin name or API version does not match.")
+        api_requires = meta.get("api_requires", ">=1,<2")
+        if not isinstance(api_requires, str) or not api_requires:
+            raise PluginError("Plugin API requirement must be a version specifier.")
+        if not SpecifierSet(api_requires).contains(PLUGIN_API_VERSION):
+            raise PluginError(
+                f"Plugin requires API {api_requires}; host provides {PLUGIN_API_VERSION}."
+            )
         name, version = project["name"], project["version"]
         if not isinstance(name, str) or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9_.-]*", name
@@ -125,7 +151,16 @@ def read_manifest(source, plugin):
                     "Plugins cannot replace Cynthia with a URL dependency."
                 )
         exports = {}
-        for field in ("applications", "daemons", "cogs", "web"):
+        symbol_exports = {
+            "cli",
+            "state",
+            "daemons",
+            "web",
+            "on_ready",
+            "on_restart",
+            "on_shutdown",
+        }
+        for field in ("applications", "cogs", *sorted(symbol_exports)):
             exports[field] = _strings(meta.get(field, []), field)
             for entry in exports[field]:
                 module, separator, symbol = entry.partition(":")
@@ -133,10 +168,10 @@ def read_manifest(source, plugin):
                     not MODULE.fullmatch(module)
                     or module.split(".")[0] == "cynthia"
                     or (
-                        field in {"daemons", "web"}
+                        field in symbol_exports
                         and (not separator or not symbol.isidentifier())
                     )
-                    or (field not in {"daemons", "web"} and separator)
+                    or (field not in symbol_exports and separator)
                 ):
                     raise PluginError(f"Invalid {field} export: {entry}")
         requires = _strings(meta.get("requires", []), "requires")
@@ -148,25 +183,90 @@ def read_manifest(source, plugin):
             not name.isidentifier() or name not in daemon_names for name in replaces
         ):
             raise PluginError("Replaced daemons must be exported by the plugin.")
-        frame_provider = meta.get("frame_provider", "")
-        if frame_provider:
-            if not isinstance(frame_provider, str):
-                raise PluginError("Invalid frame provider.")
-            module, separator, symbol = frame_provider.partition(":")
+        resource_provider = meta.get("resource_provider", "")
+        if resource_provider:
+            if not isinstance(resource_provider, str):
+                raise PluginError("Invalid resource provider.")
+            module, separator, symbol = resource_provider.partition(":")
             if (
                 not MODULE.fullmatch(module)
                 or module.split(".")[0] == "cynthia"
                 or not separator
                 or not symbol.isidentifier()
             ):
-                raise PluginError("Invalid frame provider.")
-        elif not isinstance(frame_provider, str):
-            raise PluginError("Invalid frame provider.")
+                raise PluginError("Invalid resource provider.")
+        elif not isinstance(resource_provider, str):
+            raise PluginError("Invalid resource provider.")
         files = _strings(meta.get("files", []), "files")
         for relative in files:
             path = _local_file(source, relative)
             if not path.is_file():
                 raise PluginError(f"Plugin file does not exist: {relative}")
+        defaults = json.loads(meta.get("config_defaults", "{}"))
+        schema = json.loads(meta.get("config_schema", "{}"))
+        config_version = meta.get("config_version", 0)
+        migrations = _strings(meta.get("config_migrations", []), "config_migrations")
+        aliases = meta.get("config_aliases", {})
+        prefixes = meta.get("config_prefixes", {})
+        if not isinstance(defaults, dict) or any(
+            not isinstance(key, str)
+            or not key.isidentifier()
+            or not isinstance(value, dict)
+            for key, value in defaults.items()
+        ):
+            raise PluginError("Config defaults must contain named mapping sections.")
+        if not isinstance(schema, dict) or any(
+            not isinstance(path, str)
+            or not MODULE.fullmatch(path)
+            or path.split(".")[0] not in defaults
+            or kind not in ("string", "integer", "number", "boolean", "object", "array")
+            for path, kind in schema.items()
+        ):
+            raise PluginError("Invalid config schema.")
+        if type(config_version) is not int or config_version < 0:
+            raise PluginError("Config version must be a non-negative integer.")
+        if len(migrations) != config_version:
+            raise PluginError("Config migrations must cover every version from zero.")
+        for entry in migrations:
+            module, separator, symbol = entry.partition(":")
+            if (
+                not MODULE.fullmatch(module)
+                or module.split(".")[0] == "cynthia"
+                or not separator
+                or not symbol.isidentifier()
+            ):
+                raise PluginError(f"Invalid config migration: {entry}")
+        for label, mapping in (
+            ("config_aliases", aliases),
+            ("config_prefixes", prefixes),
+        ):
+            if not isinstance(mapping, dict) or any(
+                not isinstance(key, str)
+                or not key
+                or not isinstance(value, str)
+                or not value
+                or value.split(".")[0] not in defaults
+                for key, value in mapping.items()
+            ):
+                raise PluginError(f"Invalid {label}.")
+        environment = _strings(meta.get("environment", []), "environment")
+        permissions = _strings(meta.get("permissions", []), "permissions")
+        sensitive_environment = _strings(
+            meta.get("sensitive_environment", []), "sensitive_environment"
+        )
+        sensitive_fields = _strings(
+            meta.get("sensitive_fields", []), "sensitive_fields"
+        )
+        if any(not re.fullmatch(r"[A-Z][A-Z0-9_]*", name) for name in environment):
+            raise PluginError("Invalid environment name.")
+        if any(not IDENTIFIER.fullmatch(name) for name in permissions):
+            raise PluginError("Invalid permission name.")
+        if not set(sensitive_environment) <= set(environment):
+            raise PluginError(
+                "Sensitive environment names must be declared in environment."
+            )
+        if any(not MODULE.fullmatch(name) for name in sensitive_fields):
+            raise PluginError("Sensitive fields must be dotted identifiers.")
         return Plugin(
             plugin.name,
             plugin.repository,
@@ -175,8 +275,19 @@ def read_manifest(source, plugin):
             version,
             requires=requires,
             replaces=replaces,
-            frame_provider=frame_provider,
+            resource_provider=resource_provider,
             files=files,
+            config_defaults=defaults,
+            config_aliases=aliases,
+            config_prefixes=prefixes,
+            environment=environment,
+            permissions=permissions,
+            api_requires=api_requires,
+            sensitive_environment=sensitive_environment,
+            sensitive_fields=sensitive_fields,
+            config_schema=schema,
+            config_version=config_version,
+            config_migrations=migrations,
             **exports,
         )
     except (KeyError, TypeError, ValueError, OSError) as error:
@@ -198,6 +309,165 @@ class PluginManager:
         self.configured = {}
         self._state = {}
         self._lock = threading.Lock()
+
+    def _snapshot(self):
+        return {
+            "active": {name: asdict(plugin) for name, plugin in self.active.items()},
+            "disabled": {
+                name: asdict(plugin) for name, plugin in self.disabled.items()
+            },
+            "configured": {
+                name: asdict(plugin) for name, plugin in self.configured.items()
+            },
+            "errors": self.errors,
+            "updates": self.updates,
+            "state": self._state,
+        }
+
+    def _restore(self, snapshot):
+        def plugins(items):
+            result = {}
+            for name, fields in items.items():
+                for field in (
+                    "applications",
+                    "daemons",
+                    "cogs",
+                    "requires",
+                    "replaces",
+                    "web",
+                    "files",
+                    "on_ready",
+                    "on_restart",
+                    "on_shutdown",
+                    "cli",
+                    "state",
+                    "environment",
+                    "permissions",
+                    "sensitive_environment",
+                    "sensitive_fields",
+                    "config_migrations",
+                ):
+                    fields[field] = tuple(fields.get(field, ()))
+                result[name] = Plugin(**fields)
+            return result
+
+        self.active = plugins(snapshot["active"])
+        self.disabled = plugins(snapshot["disabled"])
+        self.configured = plugins(snapshot["configured"])
+        self.errors = snapshot["errors"]
+        self.updates = snapshot["updates"]
+        self._state = snapshot["state"]
+
+    def settings_registry(self):
+        """Return serializable, static settings for successfully active plugins."""
+        from cynthia.context.defaults import Defaults
+        from cynthia.utils.config import CORE_ALIASES, CORE_SECTIONS
+
+        result = {
+            "defaults": {},
+            "sections": [],
+            "aliases": {},
+            "prefixes": {},
+            "environment": [],
+            "permissions": [],
+            "sensitive_environment": [],
+            "sensitive_fields": [],
+            "schemas": {},
+            "migrations": {},
+        }
+        for plugin in self.active.values():
+            result["sensitive_environment"].extend(plugin.sensitive_environment)
+            result["sensitive_fields"].extend(plugin.sensitive_fields)
+            result["schemas"].update(plugin.config_schema)
+            if plugin.config_version:
+                result["migrations"][plugin.name] = {
+                    "version": plugin.config_version,
+                    "steps": plugin.config_migrations,
+                    "sections": tuple(plugin.config_defaults),
+                }
+            for section, value in plugin.config_defaults.items():
+                if section in CORE_SECTIONS or section in result["defaults"]:
+                    raise PluginError(f"Duplicate config section: {section}")
+                result["defaults"][section] = value
+                result["sections"].append(section)
+            for name, value in plugin.config_aliases.items():
+                if name in CORE_ALIASES or name in result["aliases"]:
+                    raise PluginError(f"Duplicate config alias: {name}")
+                result["aliases"][name] = value
+            for name, value in plugin.config_prefixes.items():
+                if name in ("main_", "bot_") or name in result["prefixes"]:
+                    raise PluginError(f"Duplicate config prefix: {name}")
+                result["prefixes"][name] = value
+            for name in plugin.environment:
+                if name not in result["environment"]:
+                    result["environment"].append(name)
+            for name in plugin.permissions:
+                if name in Defaults.perms or name in result["permissions"]:
+                    raise PluginError(f"Duplicate permission: {name}")
+                result["permissions"].append(name)
+        return result
+
+    def _run_as_owner(self, action, **arguments):
+        if sys.prefix == sys.base_prefix:
+            raise PluginError(
+                "Plugin management requires a Python virtual environment."
+            )
+        try:
+            uid = Path(sys.prefix).resolve().stat().st_uid
+            owner = pwd.getpwuid(uid)
+            if uid == 0 or owner.pw_gid == 0:
+                raise PluginError(
+                    "The Python virtual environment must have a non-root owner."
+                )
+            groups = [
+                group
+                for group in os.getgrouplist(owner.pw_name, owner.pw_gid)
+                if group != 0
+            ]
+            request = {
+                "filename": str(self.filename),
+                "action": action,
+                "arguments": arguments,
+                "snapshot": self._snapshot(),
+            }
+            environment = {
+                "HOME": owner.pw_dir,
+                "USER": owner.pw_name,
+                "LOGNAME": owner.pw_name,
+                "PATH": f"{sys.prefix}/bin:{os.defpath}",
+                "VIRTUAL_ENV": sys.prefix,
+            }
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "from cynthia.plugins import _owner_helper; _owner_helper()",
+                ],
+                input=json.dumps(request),
+                cwd=self.filename.parent,
+                env=environment,
+                user=uid,
+                group=owner.pw_gid,
+                extra_groups=groups,
+                capture_output=True,
+                text=True,
+            )
+            if result.stderr:
+                logger.warning("Plugin helper produced diagnostic output.")
+            if result.returncode:
+                raise PluginError(
+                    f"Plugin helper failed (exit status {result.returncode})."
+                )
+            response = json.loads(result.stdout)
+            if "error" in response:
+                raise PluginError(response["error"])
+            self._restore(response["snapshot"])
+        except PluginError:
+            raise
+        except Exception as error:
+            raise PluginError(
+                f"Could not run plugin helper ({type(error).__name__})."
+            ) from error
 
     @contextmanager
     def _exclusive(self):
@@ -241,7 +511,22 @@ class PluginManager:
                 capture_output=True,
                 text=True,
                 timeout=timeout,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "PIP_NO_INPUT": "1"},
+                env={
+                    **{
+                        key: os.environ[key]
+                        for key in (
+                            "HOME",
+                            "USER",
+                            "LOGNAME",
+                            "PATH",
+                            "VIRTUAL_ENV",
+                            "LANG",
+                        )
+                        if key in os.environ
+                    },
+                    "GIT_TERMINAL_PROMPT": "0",
+                    "PIP_NO_INPUT": "1",
+                },
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise PluginError(f"Plugin command failed: {args[0]}") from error
@@ -317,7 +602,9 @@ class PluginManager:
                         f"Installation would replace shared package {name}."
                     )
             self._run(*command, str(source), timeout=600)
-            self._run(sys.executable, "-m", "pip", "check")
+
+    def _check_environment(self):
+        self._run(sys.executable, "-m", "pip", "check")
 
     def _remove_files(self, name, keep=()):
         receipt = self._state[name]
@@ -486,6 +773,9 @@ class PluginManager:
         if not self.filename.exists():
             return
         try:
+            if os.geteuid() == 0:
+                self._run_as_owner("prepare")
+                return
             self._read_config()
             with self._exclusive():
                 self._prepare()
@@ -586,12 +876,18 @@ class PluginManager:
                     raise PluginError(
                         "Python project is already installed outside this plugin manager."
                     )
+                needs_check = receipt.get("needs_check", False)
                 if (
                     receipt.get("commit") != commits[name]
                     or receipt.get("environment") != str(Path(sys.prefix).resolve())
                     or not installed
+                    or receipt.get("needs_install")
                 ):
+                    if receipt.get("pending") and "previous_commit" not in receipt:
+                        receipt["previous_commit"] = receipt["commit"]
+                        self._save()
                     self._install(plugin, self.root / name)
+                    needs_check = True
                     try:
                         installed_version = importlib.metadata.version(plugin.project)
                     except importlib.metadata.PackageNotFoundError as error:
@@ -608,7 +904,11 @@ class PluginManager:
                     "environment": str(Path(sys.prefix).resolve()),
                     "project": plugin.project,
                     "files": receipt.get("files", {}),
+                    "needs_check": needs_check,
                 }
+                for key in ("pending", "previous_commit"):
+                    if key in receipt:
+                        self._state[name][key] = receipt[key]
                 self._save()
                 self._sync_files(plugin, self.root / name)
                 self.active[name] = plugin
@@ -630,9 +930,32 @@ class PluginManager:
                     )
             except (PluginError, OSError, ValueError) as error:
                 self.errors[name] = str(error)
+        unchecked = [
+            name for name in self.active if self._state[name].get("needs_check")
+        ]
+        if unchecked:
+            try:
+                self._check_environment()
+            except PluginError:
+                for name in unchecked:
+                    self.block(
+                        name,
+                        "Plugin dependency check failed; run pip check and repair "
+                        "the environment.",
+                    )
+            else:
+                for name in unchecked:
+                    self._state[name].pop("needs_check", None)
+                    self._state[name].pop("pending", None)
+                    self._state[name].pop("previous_commit", None)
+                self._save()
 
     def stage_update(self, name, expected):
         """Approve only the offered fast-forward commit; install on next startup."""
+        if os.geteuid() == 0:
+            with self._lock:
+                self._run_as_owner("stage", name=name, expected=expected)
+            return
         with self._exclusive():
             if name not in self.active or self.updates.get(name) != expected:
                 raise PluginError("This update offer is no longer available.")
@@ -655,3 +978,111 @@ class PluginManager:
             receipt["pending"] = expected
             self._save()
             self.updates.pop(name, None)
+
+    def unstage_update(self, name):
+        """Cancel a staged update without changing the installed checkout."""
+        if os.geteuid() == 0:
+            with self._lock:
+                self._run_as_owner("unstage", name=name)
+            return
+        with self._exclusive():
+            receipt = self._state.get(name)
+            if not isinstance(receipt, dict) or not receipt.get("pending"):
+                raise PluginError(f"No staged update for {name}.")
+            saved = json.loads((self.root / "state.json").read_text())
+            if saved.get(name) != receipt:
+                raise PluginError(
+                    "Plugin state changed; restart Cynthia to refresh the offer."
+                )
+            original = receipt.copy()
+            pending = receipt.pop("pending")
+            previous = receipt.pop("previous_commit", None)
+            if previous is not None:
+                receipt["commit"] = previous
+                receipt["needs_install"] = True
+            try:
+                self._save()
+            except Exception:
+                receipt.clear()
+                receipt.update(original)
+                raise
+            if name in self.active:
+                self.updates[name] = pending
+
+
+async def run_plugin_hooks(client, event, *, propagate=False):
+    """Run lifecycle hooks, optionally propagating the first failure."""
+    if event not in {"on_ready", "on_restart", "on_shutdown"}:
+        raise ValueError(f"Unknown plugin lifecycle event: {event}")
+    manager = getattr(client, "plugins", None)
+    if manager is None:
+        return
+    plugins = list(manager.active.values())
+    if event == "on_shutdown":
+        plugins.reverse()
+    for plugin in plugins:
+        for entry in getattr(plugin, event):
+            if plugin.name not in manager.active:
+                break
+            try:
+                module, _, symbol = entry.partition(":")
+                hook = getattr(importlib.import_module(module), symbol)
+                async with asyncio.timeout(15):
+                    await hook(client)
+            except Exception:
+                logger.exception(
+                    "Plugin %s %s hook %s failed.", plugin.name, event, entry
+                )
+                if propagate:
+                    raise
+
+
+def collect_plugin_state(client, state):
+    """Add active plugins' synchronous, side-effect-free state snapshots."""
+    state = dict(state)
+    manager = getattr(client, "plugins", None)
+    if manager is None:
+        return state
+    for plugin in list(manager.active.values()):
+        for entry in plugin.state:
+            if plugin.name not in manager.active:
+                break
+            try:
+                module, _, symbol = entry.partition(":")
+                values = getattr(importlib.import_module(module), symbol)(client)
+                if not isinstance(values, dict):
+                    raise TypeError("Plugin state must be a dictionary.")
+                if state.keys() & values.keys():
+                    raise ValueError(
+                        "Plugin state keys must not overwrite existing keys."
+                    )
+                state.update(values)
+            except Exception:
+                logger.exception(
+                    "Plugin %s state callback %s failed.", plugin.name, entry
+                )
+    return state
+
+
+def _owner_helper():
+    """Run plugin management after the parent has dropped root privileges."""
+    try:
+        if os.geteuid() == 0 or os.getegid() == 0 or 0 in os.getgroups():
+            raise PluginError("Plugin helper must not retain root privileges.")
+        request = json.load(sys.stdin)
+        manager = PluginManager(request["filename"])
+        action = request["action"]
+        if action == "prepare":
+            manager.prepare()
+        elif action in {"stage", "unstage"}:
+            manager._restore(request["snapshot"])
+            operation = (
+                manager.stage_update if action == "stage" else manager.unstage_update
+            )
+            operation(**request["arguments"])
+        else:
+            raise PluginError("Invalid plugin helper action.")
+        response = {"snapshot": manager._snapshot()}
+    except (PluginError, OSError, KeyError, TypeError, ValueError) as error:
+        response = {"error": str(error)}
+    json.dump(response, sys.stdout)

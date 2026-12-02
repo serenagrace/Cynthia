@@ -7,12 +7,6 @@ import json
 import discord
 from discord.ext import commands, tasks
 
-from cynthia.utils.encounters import (
-    average_interval_ms,
-    encounter_log_name,
-    parse_encounter_log,
-)
-
 
 class StatusCog(commands.Cog):
     """Publish manual presence when no plugin owns automatic status."""
@@ -51,27 +45,8 @@ class StatusCog(commands.Cog):
 
     def get_activity_stats(self):
         stats = {"bot_started": self.bot.started_at_ms}
-        if self.bot.args.hunt:
-            stats["hunt"] = self.bot.args.hunt
-            stats["self_encounter"] = False
         if self.bot.vars.status.text is not None:
             stats["status"] = self.bot.vars.status.text
-        if self.bot.args.hunt and self.bot.drive.enabled:
-            with self.bot.drive.open(
-                encounter_log_name(self.bot.args.hunt), "r", touch=True
-            ) as f:
-                lines = f.readlines()
-            log = parse_encounter_log(lines)
-            if log.first is not None:
-                stats["hunt_started"] = log.first
-                stats["hunt_correction_ms"] = log.paused_ms
-            if log.stopped_at is not None:
-                stats["hunt_stopped_at"] = log.stopped_at
-            if log.encounters:
-                stats["last_encounter"] = log.encounters[-1]
-            average_ms = average_interval_ms(lines)
-            if average_ms is not None:
-                stats["average_interval_ms"] = round(average_ms)
         return stats
 
     @tasks.loop(seconds=15.0)

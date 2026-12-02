@@ -3,7 +3,7 @@
 **Source:** `cynthia/daemons/daemon.py` — base class `Daemon`.
 
 `Daemon` wraps a worker loop in a `multiprocessing.Process`, creates a
-process-local manager namespace, forwards selected shared rings/arguments, and
+process-local manager namespace, forwards selected shared resources/arguments, and
 restores any state snapshot supplied by `DMan`. The child ignores SIGINT
 because Ctrl-C reaches the process group; the parent uses `ns.run = False` as
 the shutdown signal. Worker exceptions are written through Python logging and
@@ -25,7 +25,7 @@ starting its replacement; an unresponsive worker fails closed and requires
 process recovery. `ns.run` remains the out-of-band shutdown fallback.
 
 The base class does not own general retry policy. `DMan` controls discovery,
-monitoring, restarts, and final shared-memory cleanup; see the
+monitoring, restarts, and provider cleanup; see the
 [manager page](manager.md). Adding unmanaged multiprocessing here can bypass
 that lifecycle and make bot shutdown hang or leak state.
 
@@ -34,4 +34,4 @@ It constructs a child-owned context, starts an operation listener, monitors
 its subsystem task, and closes listeners/background work on shutdown.
 Override `initialize`, `operations`, `run`, `configured` and `shutdown` as
 needed. Its context supplies configuration, environment, optional storage,
-daemon namespaces, rings and direct peer requests; it is not a Discord bot.
+daemon namespaces, resources and direct peer requests; it is not a Discord bot.

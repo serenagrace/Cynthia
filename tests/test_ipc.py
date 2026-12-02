@@ -6,11 +6,79 @@ import pytest
 
 from cynthia.utils.ipc import (
     Client,
+    DaemonIncompatible,
     DaemonOperationError,
     DaemonTimeout,
     DaemonUnavailable,
     Server,
 )
+
+
+def test_versioned_operation_rejects_mismatch_before_execution(tmp_path):
+    async def run():
+        calls = []
+
+        async def change():
+            calls.append(True)
+            return "done"
+
+        server = Server(
+            str(tmp_path / "versioned.sock"),
+            {"change": change},
+            operation_versions={"change": 2},
+        )
+        await server.start()
+        client = Client({"peer": server.path})
+        try:
+            with pytest.raises(DaemonIncompatible):
+                await client.request_versioned("peer", "change", 1)
+            assert calls == []
+            assert await client.request_versioned("peer", "change", 2) == "done"
+            assert await client.request("peer", "change") == "done"
+            assert len(calls) == 2
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+
+
+def test_versioned_request_cannot_execute_on_a_legacy_server(tmp_path):
+    async def run():
+        calls = []
+
+        async def change():
+            calls.append(True)
+
+        server = Server(str(tmp_path / "legacy.sock"), {"change": change})
+        await server.start()
+        client = Client({"peer": server.path})
+        try:
+            with pytest.raises(DaemonIncompatible):
+                await client.request_versioned("peer", "change", 1)
+            assert calls == []
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+
+
+def test_remote_unavailable_preserves_operation_error_compatibility(tmp_path):
+    async def run():
+        async def unavailable():
+            raise DaemonUnavailable("temporarily unavailable")
+
+        server = Server(str(tmp_path / "peer.sock"), {"unavailable": unavailable})
+        await server.start()
+        try:
+            with pytest.raises(
+                DaemonOperationError, match="temporarily unavailable"
+            ) as error:
+                await Client({"peer": server.path}).request("peer", "unavailable")
+            assert error.value.code == "unavailable"
+        finally:
+            await server.close()
+
+    asyncio.run(run())
 
 
 def test_requests_bytes_and_operation_whitelist(tmp_path):

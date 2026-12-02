@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from queue import Full
 
+from cynthia.utils.config import Config
 from cynthia.utils.ipc import Client, Server
 from cynthia.utils.namespace import Namespace
 
@@ -27,25 +28,22 @@ class ServiceContext:
         endpoints,
         namespaces,
         uns,
-        ring,
-        native_ring,
-        audio_ring,
+        resources,
         name,
+        config_registry=None,
     ):
         from cynthia.utils.config import Config
         from cynthia.utils.db import Database
         from cynthia.utils.drive import Drive
 
-        self.config = Config(settings)
+        self.config = Config(settings, registry=config_registry)
         self.env = Namespace(env)
         self.args = Namespace(args)
         self.drive = Drive(drive_path)
         self.database = Database(self.drive)
         self.uns = uns
         self.namespaces = namespaces
-        self.ring = ring
-        self.native_ring = native_ring
-        self.audio_ring = audio_ring
+        self.resources = dict(resources)
         self.name = name
         self._endpoints = dict(endpoints)
         self._clients = threading.local()
@@ -65,6 +63,14 @@ class ServiceContext:
     async def request(self, peer, operation, *, timeout=10, **arguments):
         """Send one bounded request to a named peer without replaying it."""
         return await self.client.request(peer, operation, timeout=timeout, **arguments)
+
+    async def request_versioned(
+        self, peer, operation, version, /, *, timeout=10, **arguments
+    ):
+        """Request an exact peer operation version."""
+        return await self.client.request_versioned(
+            peer, operation, version, timeout=timeout, **arguments
+        )
 
     async def notify(self, text, alert=False):
         """Queue a notification or send it to the bot through IPC."""
@@ -100,17 +106,23 @@ class ServiceDaemon(Daemon):
     CONFIG_SECTION = None
     REQUIRES = ()
     IPC_SERVICE = True
+    OPERATION_VERSIONS = {}
 
     def __init__(self, dman):
         super().__init__(dman)
         self.ns.heartbeat = time.time()
         self._settings = dman.context.config.dict()
+        self._config_registry = (
+            dman.context.config.registry
+            if issubclass(type(dman.context.config), Config)
+            else {}
+        )
         self._environment = dman.context.env.dict()
         self._arguments = dman.context.args.dict()
         self._drive_path = dman.context.drive_path
         self._endpoints = dict(dman.endpoints)
         self._namespaces = dman.namespaces
-        self._rings = (dman.ring, dman.native_ring, dman.audio_ring)
+        self._context_resources = dict(dman.resources)
         self.loop = self._loop
         self.start()
 
@@ -124,8 +136,9 @@ class ServiceDaemon(Daemon):
             self._endpoints,
             self._namespaces,
             uns,
-            *self._rings,
+            self._context_resources,
             type(self).__name__,
+            config_registry=self._config_registry,
         )
         self.context.namespace = ns
         asyncio.run(self._main())
@@ -150,9 +163,17 @@ class ServiceDaemon(Daemon):
                 "shutdown": self.request_shutdown,
             }
         )
+        if "health" not in operations:
+            operations["health"] = self.health
+        if self.OPERATION_VERSIONS:
+            if "capabilities" in operations:
+                raise ValueError("The capabilities operation is reserved.")
+            operations["capabilities"] = self.capabilities
         path = Path(self._endpoints[type(self).__name__])
         path.unlink(missing_ok=True)
-        server = Server(str(path), operations)
+        server = Server(
+            str(path), operations, operation_versions=self.OPERATION_VERSIONS
+        )
         await server.start()
         worker = asyncio.create_task(self.run())
         try:
@@ -191,6 +212,19 @@ class ServiceDaemon(Daemon):
     async def ready(self):
         """Report service initialization readiness, not external connectivity."""
         return {"ready": True, "daemon": type(self).__name__}
+
+    async def capabilities(self):
+        """Report explicitly versioned operations."""
+        return {"operations": dict(self.OPERATION_VERSIONS)}
+
+    async def health(self):
+        """Report service readiness without guessing external connectivity."""
+        return {
+            "liveness": "alive",
+            "readiness": "ready",
+            "connectivity": "unknown",
+            "condition": "unknown",
+        }
 
     async def configure(self, settings, revision=0):
         """Apply a complete configuration snapshot unless its revision is stale."""

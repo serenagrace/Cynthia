@@ -23,16 +23,17 @@ def guild_key(guild_id):
 class PermsLoader:
     """Load, normalize, check, and persist user and guild permissions."""
 
-    def __init__(self, filename):
+    def __init__(self, filename, permissions=()):
         """Create a permissions loader for an existing file."""
         if not Path(filename).exists():
             raise FileNotFoundError("Specified perms file does not exist.")
         self.filename = filename
+        self.permissions = tuple(permissions)
 
     @staticmethod
-    def default():
+    def default(permissions=()):
         """Return the default permission lists."""
-        return Defaults().perms
+        return {**Defaults().perms, **{name: [] for name in permissions}}
 
     def _load(self, bot):
         """Load permissions and build contexts for known and saved guilds."""
@@ -59,7 +60,7 @@ class PermsLoader:
     def _build_context(self, file_ctx=None):
         """Merge a saved context with defaults and include the configured owner."""
         # Fresh lists per context so edits to one guild never leak into another
-        ctx_perms = {**self.default(), **force_obj_is_dict(file_ctx)}
+        ctx_perms = {**self.default(self.permissions), **force_obj_is_dict(file_ctx)}
         for privilege_list in ctx_perms:
             ctx_perms[privilege_list] = list(
                 dict.fromkeys(force_obj_is_list(ctx_perms[privilege_list]))

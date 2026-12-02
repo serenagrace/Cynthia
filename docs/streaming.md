@@ -49,7 +49,7 @@ framerate, resolution, recording, and layout; `/webstream` controls the browser
 stream independently.
 
 The layout is read from `obs_layout.yaml` (copy
-`examples/obs_layout.example.yaml`). It can include game video, input visualizer, scene
+the `examples/obs_layout.example.yaml` in cynthia-obs). It can include game video, input visualizer, scene
 scores, hunt statistics, Twitch chat, and a version watermark. Browser
 overlay panes require OBS's browser-source plugin. The cynthia-obs plugin
 supplies the optional headless OBS launcher used in the sample deployment.

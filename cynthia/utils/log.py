@@ -11,6 +11,7 @@ import logging.handlers
 import os
 import re
 import sys
+from copy import deepcopy
 
 RESET = "\033[0m"
 DIM = "\033[2m"
@@ -40,28 +41,46 @@ OBJECT_RE = re.compile(r"`([^`\n]+)`")
 NOISY_LOGGERS = {
     # discord.py logs every gateway event and HTTP request at DEBUG
     "discord": logging.INFO,
-    "nxbt": logging.INFO,
     "httpcore": logging.INFO,
     "httpx": logging.INFO,
-    "pytesseract": logging.INFO,
-    "matplotlib": logging.WARNING,
     "asyncio": logging.WARNING,
     "PIL": logging.WARNING,
 }
-QUIET_OCR_LOGGERS = ("ppocr", "paddle", "paddlex", "paddleocr", "PIL")
-# Per-step and per-encounter chatter: file-only unless using `cynthia -v`.
 VERBOSE_ENV = "CYNTHIA_VERBOSE"
-VERBOSE_LOGGERS = (
-    "cynthia.daemons.nxbt.steps",
-    "cynthia.daemons.nxbt.encounters",
-    "cynthia.daemons.cv.encounters",
-    "cynx.nxbt.steps",
-    "cynx.nxbt.encounters",
-    "cycv.cv.encounters",
-)
+VERBOSE_LOGGERS = set()
 LOG_FILE = "cynthia.log"
 LOG_FILE_MAX_BYTES = 20 * 1024 * 1024
 LOG_FILE_BACKUPS = 10
+_SENSITIVE_VALUES = set()
+
+
+def register_sensitive_values(values):
+    """Redact declared secret values in Cynthia's own log formatters."""
+    _SENSITIVE_VALUES.update(
+        value for value in values if isinstance(value, str) and value
+    )
+
+
+def redact_text(text):
+    for value in sorted(_SENSITIVE_VALUES, key=len, reverse=True):
+        text = text.replace(value, "[REDACTED]")
+    return text
+
+
+def redact_fields(values, paths):
+    """Return a copy with explicitly declared dotted fields masked."""
+    result = deepcopy(values)
+    for path in paths:
+        parts = path.split(".")
+        current = result
+        for part in parts[:-1]:
+            if not isinstance(current, dict) or part not in current:
+                break
+            current = current[part]
+        else:
+            if isinstance(current, dict) and parts[-1] in current:
+                current[parts[-1]] = "[REDACTED]"
+    return result
 
 
 class ColorFormatter(logging.Formatter):
@@ -82,6 +101,7 @@ class ColorFormatter(logging.Formatter):
             message = f"{message}\n{record.exc_text}"
         if record.stack_info:
             message = f"{message}\n{self.formatStack(record.stack_info)}"
+        message = redact_text(message)
         time = self.formatTime(record, self.time_format)
         name = record.name.removeprefix("cynthia.")
         if record.levelno >= logging.WARNING and record.funcName not in (
@@ -112,27 +132,11 @@ class ColorFormatter(logging.Formatter):
         )
 
 
-class _MinLevel(logging.Filter):
-    """Drop records below WARNING."""
-
-    def filter(self, record):
-        """Accept warnings and errors while dropping routine model-load chatter."""
-        return record.levelno >= logging.WARNING
-
-
-def quiet_ocr():
-    """Silence PaddleOCR/OpenCV model-load chatter. Call before importing paddleocr."""
-    os.environ.setdefault("FLAGS_call_stack_level", "0")
-    os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
-    os.environ.setdefault("GLOG_minloglevel", "3")
-    os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
-    os.environ.setdefault("OPENCV_VIDEOIO_DEBUG", "0")
-    for name in QUIET_OCR_LOGGERS:
-        quiet = logging.getLogger(name)
-        quiet.setLevel(logging.ERROR)
-        # paddlex re-sets its level and uses its own handler; a filter always wins
-        if not any(isinstance(f, _MinLevel) for f in quiet.filters):
-            quiet.addFilter(_MinLevel())
+def register_verbose_loggers(*names):
+    """Keep registered debug loggers in the file but off the normal console."""
+    VERBOSE_LOGGERS.update(names)
+    for name in names:
+        logging.getLogger(name).setLevel(logging.DEBUG)
 
 
 class _HideVerbose(logging.Filter):
@@ -165,7 +169,6 @@ def setup_logging(level=logging.DEBUG):
         logging.getLogger(name).setLevel(lvl)
     for name in VERBOSE_LOGGERS:
         logging.getLogger(name).setLevel(logging.DEBUG)
-    quiet_ocr()
 
 
 class SharedLogFileHandler(logging.handlers.WatchedFileHandler):

@@ -1,84 +1,32 @@
 # Configuration reference
 
-Representative settings are in [`config.example.yaml`](../examples/config.example.yaml);
-the complete default values are defined in `cynthia/context/defaults.py`. This page
-explains the common runtime settings by purpose. Environment variables and
-permissions are described in [getting started](getting-started.md).
+Core settings are in [`config.example.yaml`](../examples/config.example.yaml).
+Each enabled plugin declares its own defaults and legacy aliases in its manifest;
+consult the [plugin catalog](plugins.md) and plugin repositories for their settings.
+The subsystem reference below applies only when its owning plugin is enabled.
 
 ## Hierarchy and compatibility
 
-Configuration uses top-level `main` and `bot` sections for host/Discord
-settings and separate `obs`, `twitch`, `llm`, `obsfeed`, `cynx`, `uvc`, `cv`,
-`nxbt`, `cystream`, `webrtc`, and `audio` daemon sections. There is no
-`daemons` wrapper. The dotted paths below describe nested YAML:
+Core uses `main` and `bot` sections. Active plugins declare their own mapping
+sections, defaults, and legacy aliases; no `daemons` wrapper is used. Missing
+values are merged recursively and explicit nested values take precedence over
+flat aliases. Unknown settings are retained, including settings for removed
+plugins. Known sections must be mappings, except where a declared legacy alias
+maps a scalar section name to a leaf.
 
-```yaml
-bot:
-  owner: "123456789012345678"
-obs:
-  auto_sync: true
-  restart_hours: 24
-obsfeed:
-  delay_ms: 1000
-llm:
-  model: llama3.2:3b
-  voice:
-    name: en_US-amy-medium
-```
+Back up private `config.yaml` before upgrading. Loading does not rewrite it;
+shutdown saves the canonical mapping. Restore the backup to roll back to an
+earlier incompatible release. Core aliases are `debug` → `main.debug` and
+`silent`, `owner`, `drive_path`, `status_services` → their `bot` paths.
+Plugins supply their own aliases only when active.
 
-Missing values are filled recursively from defaults. Legacy flat settings
-are migrated when loaded, and explicit nested values override conflicting
-flat settings; unknown values are preserved. For example, `obs_auto_sync`
-becomes `obs.auto_sync`, `twitch_forward_chat` becomes `twitch.forward_chat`,
-and `tts_voice` becomes `llm.voice.name`. The legacy `llm_voice` switch
-becomes `llm.voice.enabled`, distinct from the selected voice name.
-`twitch_restart_hours` and `twitch_no_signal_stop_minutes` belong to OBS
-output and become `obs.restart_hours` and `obs.no_signal_stop_minutes`.
-Known top-level sections must be mappings: `obs: false` is invalid; toggle a
-subsystem's `enabled` leaf where supported instead. Loading, setting, patching,
-and replacing configuration all enforce this structure before mutation.
-The old flat `webrtc: false` spelling remains an alias for `webrtc.enabled`.
-
-Before upgrading, back up the private `config.yaml` locally. Loading does
-not rewrite the file; the normal save at shutdown persists the canonical
-nested mapping. Repeated loads/saves are idempotent. Legacy spelling remains
-supported by runtime `Config` reads/writes, but flat duplicate keys are not
-saved. To return to a release that only accepts flat YAML, stop Cynthia and
-restore the backup before starting that release.
-
-The complete alias rules are:
-
-| Legacy key(s) | Canonical path(s) |
-| --- | --- |
-| `debug` | `main.debug` |
-| `silent`, `owner`, `drive_path`, `status_services` | Corresponding `bot.*` keys |
-| `encounter_reset`, `failsafe_macros` | Corresponding `nxbt.*` keys |
-| `capture_freeze_seconds` | `uvc.freeze_seconds` |
-| `obs_feed` | `obsfeed.enabled` |
-| `obs_feed_*` | `obsfeed.*` (for example `obs_feed_delay_ms` → `obsfeed.delay_ms`) |
-| `obs_fps`, `obs_height` | `obsfeed.fps`, `obsfeed.height` |
-| `web_fps`, `web_height`, `stream_delay_ms` | `cystream.fps`, `cystream.height`, `cystream.delay_ms` |
-| `webrtc` (old boolean) | `webrtc.enabled` |
-| `twitch_bitrate_kbps`, `twitch_restart_hours`, `twitch_no_signal_stop_minutes` | `obs.bitrate_kbps`, `obs.restart_hours`, `obs.no_signal_stop_minutes` |
-| `llm_voice` (old boolean) | `llm.voice.enabled` |
-| `tts_voice`, `tts_speaker`, `tts_speed`, `tts_loudness`, `tts_stream_volume` | `llm.voice.name`, `.speaker`, `.speed`, `.loudness`, `.stream_volume` |
-| Remaining `tts_*` fields | Corresponding `llm.voice.*` fields, preserving unknown/obsolete values without adding behavior |
-| Remaining `<section>_*` keys | `<section>.*`, with the prefix removed |
-
-The final rule applies to the named top-level sections, including `obs`,
-`twitch`, `llm`, `cynx`, and `webrtc`. All other unknown keys retain their
-names and values. Python callers can use `canonical_key(key)` and
-`LEGACY_ALIASES` from `cynthia.utils.config`; these rules do not depend on
-the defaults. `Config(partial_settings)` does not add defaults; only the
-loader fills missing settings. `Config.dict()` returns the canonical deep
-copy. For compatibility, `Config.get("webrtc")` still reads the old boolean;
-use `get("webrtc.enabled")` or the canonical snapshot for new code.
-`Config.set(path, value)` replaces that value, including a whole mapping:
-setting `twitch.categories` to `{}` clears existing categories.
-`Config.update(patch)` recursively merges patches and preserves omitted keys.
-For full IPC snapshots, `Config.replace(snapshot)` normalizes and replaces all
-settings in the existing Config object, so deletions propagate to helpers that
-hold that object. It adds no defaults and notifies changed top-level keys only.
+Python callers may use `canonical_key(key, registry)` or
+`Config(values, registry=registry)`. The registry from
+`PluginManager.settings_registry()` contains static declarations from active
+plugins; it must also be passed to child-process `Config` instances.
+`Config.dict()` is a deep copy. `set` replaces a selected value, `update`
+recursively merges a patch, and `replace` replaces the complete snapshot without
+adding defaults. Change callbacks receive canonical paths.
 
 ## General and host settings
 
@@ -92,7 +40,7 @@ hold that object. It adds no defaults and notifies changed top-level keys only.
 | `nxbt.encounter_reset` | `true` | Restart the looping hunt macro five seconds after an encounter unless a shiny stop has fired. |
 | `nxbt.failsafe_macros` | `[screen_record]` | Fallback macros when the hunt macro gets lost. |
 | `obs.scene` | `Cynthia` | Name of the OBS scene managed by the bot. |
-| `obs.layout_file` | `obs_layout.yaml` | OBS browser-source and media layout description. Copy `examples/obs_layout.example.yaml` before customizing it. |
+| `obs.layout_file` | `obs_layout.yaml` | OBS browser-source and media layout description. Copy the example from the cynthia-obs repository before customizing it. |
 
 `/status` also pings hosts from `STATUS_HOSTS` in `.env`; if unset, it checks
 `discord.com`, `github.com`, and `google.com`. The command's service checks

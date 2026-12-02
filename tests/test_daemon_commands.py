@@ -90,6 +90,27 @@ def test_daemon_status_probes_services_concurrently():
     asyncio.run(run())
 
 
+def test_status_displays_plugin_defined_flags_and_declared_text_only():
+    cls = SimpleNamespace(IPC_SERVICE=True, STATUS_FIELDS=("implementation",))
+    instance = SimpleNamespace(process=SimpleNamespace(is_alive=lambda: True, pid=1))
+    interaction = _interaction(
+        {"Worker": cls},
+        {"Worker": instance},
+        AsyncMock(
+            return_value={
+                "custom_flag": True,
+                "implementation": "example",
+                "token": "private",
+            }
+        ),
+    )
+    asyncio.run(daemon_status.callback(interaction))
+    field = interaction.followup.send.await_args.kwargs["embeds"][0].fields[0]
+    assert "Custom flag: Yes" in field.value
+    assert "Implementation: example" in field.value
+    assert "private" not in field.value
+
+
 def test_dependency_tree_preserves_shared_and_missing_edges_and_handles_cycles():
     loaded = {
         "Root": SimpleNamespace(REQUIRES=("B", "C", "Missing")),

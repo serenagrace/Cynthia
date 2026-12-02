@@ -8,6 +8,8 @@ import time
 from multiprocessing import Manager, Process
 from queue import Empty, Queue
 
+from cynthia.utils.config import Config
+
 
 def _run_loop(loop, args, owner=None):
     """Run a daemon loop with Ctrl-C ignored; the parent stops it via ``ns.run``.
@@ -62,10 +64,8 @@ class Daemon:
     # Seconds the IPC supervisor waits for worker cleanup; keep below DMan's grace
     WORKER_STOP_SECONDS = 5
 
-    def __init__(
-        self, dman, *args, ring=False, audio_ring=False, native_ring=False, tqueue=False
-    ):
-        """Create shared namespace state and resolve shared-frame references."""
+    def __init__(self, dman, *args, resources=(), tqueue=False):
+        """Create shared namespace state and resolve requested shared resources."""
         self.process = None
         self._manager = Manager()
         self.ns = self._manager.Namespace()
@@ -74,21 +74,21 @@ class Daemon:
         self._pending_state = getattr(dman, "pending_state", {}).pop(
             type(self).__name__, {}
         )
-        # The shared frame ring is inherited by the child process, not pickled
-        self.ring = (dman.ring,) if ring else tuple()
-        if audio_ring:
-            self.ring += (dman.audio_ring,)
-        if native_ring:
-            self.ring += (dman.native_ring,)
+        self._resources = tuple(dman.resources.get(name) for name in resources)
         self._args = args
         if self.WORKER_IPC:
             self._settings = dman.context.config.dict()
+            self._config_registry = (
+                dman.context.config.registry
+                if issubclass(type(dman.context.config), Config)
+                else {}
+            )
             self._environment = dman.context.env.dict()
             self._arguments = dman.context.args.dict()
             self._drive_path = dman.context.drive_path
             self._endpoints = dict(dman.endpoints)
             self._namespaces = dman.namespaces
-            self._context_rings = (dman.ring, dman.native_ring, dman.audio_ring)
+            self._context_resources = dict(dman.resources)
 
     def start(self, *, daemon=True):
         """Start the daemon loop in a child process."""
@@ -97,7 +97,7 @@ class Daemon:
             target=_run_loop,
             args=(
                 self.loop,
-                (self.ns, self.uns) + self.ring + self._args,
+                (self.ns, self.uns) + self._resources + self._args,
                 self if self.WORKER_IPC else None,
             ),
         )
@@ -120,8 +120,9 @@ class Daemon:
             self._endpoints,
             self._namespaces,
             self.uns,
-            *self._context_rings,
+            self._context_resources,
             type(self).__name__,
+            config_registry=self._config_registry,
         )
         self._worker_loop = loop
         self._worker = None
@@ -232,7 +233,7 @@ class Daemon:
         self.ns.done = False
         arguments = (
             (_WorkerNamespace(self.ns, self._worker_stop), self.uns)
-            + self.ring
+            + self._resources
             + tuple(self.worker_arguments())
         )
         self._worker = asyncio.create_task(
@@ -240,7 +241,7 @@ class Daemon:
         )
 
     def worker_arguments(self):
-        """Return non-ring arguments for the next worker generation."""
+        """Return non-resource arguments for the next worker generation."""
         return self._args
 
     @property

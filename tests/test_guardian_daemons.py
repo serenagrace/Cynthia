@@ -3,7 +3,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from cynthia.daemons.dman import DMan, FreezeWatch
+from cynthia.daemons.dman import DMan
 
 
 def manager():
@@ -15,15 +15,15 @@ def manager():
     dman._healthy_since = {}
     dman._guardian_incidents = {}
     dman._guardian_snapshot = ()
-    dman._guardian_capture_no_signal = None
+    dman._guardian_health = {}
     dman._contained = set()
     dman._intentional_stops = set()
     dman._shutting_down = False
-    dman.freeze_watch = FreezeWatch()
-    dman.uns = SimpleNamespace(ssim_scores=[])
+    dman._DMan__loaded_daemons = {
+        "Worker": type("Worker", (), {"AUTO_RESTART": True, "REQUIRES": ()})
+    }
     dman.reap_exited_daemons = Mock(return_value=[])
     dman.stalled_daemons = Mock(return_value=[])
-    dman.watch_capture_freeze = AsyncMock()
     return dman
 
 
@@ -42,8 +42,8 @@ def test_repeated_failures_exhaust_once_and_remain_contained(monkeypatch):
     monkeypatch.setattr("cynthia.daemons.dman.time", clock)
     dman = manager()
     daemon = worker()
-    dman.running_daemons["CVDaemon"] = daemon
-    dman.stalled_daemons.return_value = ["CVDaemon"]
+    dman.running_daemons["Worker"] = daemon
+    dman.stalled_daemons.return_value = ["Worker"]
     dman.restart_daemon = AsyncMock(return_value=True)
 
     async def run():
@@ -54,7 +54,7 @@ def test_repeated_failures_exhaust_once_and_remain_contained(monkeypatch):
         await dman._monitor_daemons_once()
         assert dman.restart_daemon.await_count == 3
         incident = dman.guardian_failures
-        assert incident[0]["daemon"] == "CVDaemon"
+        assert incident[0]["daemon"] == "Worker"
         assert incident[0]["exhausted"] is True
         assert json.loads(json.dumps(incident)) == incident
         incident[0]["incident_id"] = "mutated copy"
@@ -85,25 +85,25 @@ def test_health_resets_retry_history_and_explicit_reset_clears_incident(monkeypa
     clock = SimpleNamespace(now=0, monotonic=lambda: clock.now)
     monkeypatch.setattr("cynthia.daemons.dman.time", clock)
     dman = manager()
-    dman.running_daemons["CVDaemon"] = worker()
+    dman.running_daemons["Worker"] = worker()
     dman.restart_daemon = AsyncMock(return_value=True)
 
     async def run():
-        dman.stalled_daemons.return_value = ["CVDaemon"]
+        dman.stalled_daemons.return_value = ["Worker"]
         await dman._monitor_daemons_once()
         dman.stalled_daemons.return_value = []
         clock.now = 1
         await dman._monitor_daemons_once()
         clock.now = 301
         await dman._monitor_daemons_once()
-        assert "CVDaemon" not in dman._recovery_attempts
-        dman._recovery_attempts["CVDaemon"] = [301, 302, 303]
+        assert "Worker" not in dman._recovery_attempts
+        dman._recovery_attempts["Worker"] = [301, 302, 303]
         clock.now = 304
-        await dman._exhaust_daemon("CVDaemon", "daemon failure")
+        await dman._exhaust_daemon("Worker", "daemon failure")
         assert dman.guardian_failures
-        dman.reset_daemon_failure("CVDaemon")
+        dman.reset_daemon_failure("Worker")
         assert not dman.guardian_failures
-        assert "CVDaemon" not in dman._contained
+        assert "Worker" not in dman._contained
 
     asyncio.run(run())
 
@@ -112,14 +112,14 @@ def test_exhausted_incident_clears_only_after_sustained_observed_recovery(monkey
     clock = SimpleNamespace(now=0, monotonic=lambda: clock.now)
     monkeypatch.setattr("cynthia.daemons.dman.time", clock)
     dman = manager()
-    dman.running_daemons["CVDaemon"] = worker()
-    dman._recovery_attempts["CVDaemon"] = [0, 10, 20]
+    dman.running_daemons["Worker"] = worker()
+    dman._recovery_attempts["Worker"] = [0, 10, 20]
 
     async def run():
-        await dman._exhaust_daemon("CVDaemon", "daemon failure")
+        await dman._exhaust_daemon("Worker", "daemon failure")
         original = dman.guardian_failures[0]["incident_id"]
-        dman.running_daemons["CVDaemon"] = worker()
-        dman._contained.discard("CVDaemon")
+        dman.running_daemons["Worker"] = worker()
+        dman._contained.discard("Worker")
         clock.now = 30
         await dman._monitor_daemons_once()
         clock.now = 329
@@ -128,57 +128,23 @@ def test_exhausted_incident_clears_only_after_sustained_observed_recovery(monkey
         clock.now = 330
         await dman._monitor_daemons_once()
         assert not dman.guardian_failures
-        assert "CVDaemon" not in dman._recovery_attempts
-
-    asyncio.run(run())
-
-
-def test_non_allowlisted_controller_failure_stops_cynx_and_never_restarts(caplog):
-    dman = manager()
-    daemon = worker(alive=False)
-    dman.running_daemons["NXBTDaemon"] = daemon
-    del dman.reap_exited_daemons
-
-    async def timeout(*args, **kwargs):
-        assert daemon.ns.run is False
-        assert not dman.guardian_failures
-        raise TimeoutError()
-
-    dman.request = AsyncMock(side_effect=timeout)
-    dman.restart_daemon = AsyncMock()
-
-    async def run():
-        await dman._monitor_daemons_once()
-        incident = dman.guardian_failures
-        assert len(incident) == 1
-        assert incident[0]["daemon"] == "NXBTDaemon"
-        assert incident[0]["exhausted"] is True
-        assert incident[0]["incident_id"]
-        dman._needs_restart.add("NXBTDaemon")
-        await dman._monitor_daemons_once()
-        assert dman.guardian_failures == incident
-        dman.request.assert_awaited_once_with(
-            "CyNXDaemon", "command", command="stop", timeout=10
-        )
-        dman.restart_daemon.assert_not_awaited()
-        assert "NXBTDaemon" not in dman.running_daemons
-        assert "CyNX stop was not confirmed" in caplog.text
+        assert "Worker" not in dman._recovery_attempts
 
     asyncio.run(run())
 
 
 def test_non_allowlisted_failure_incident_survives_failed_containment():
     dman = manager()
-    dman.stalled_daemons.return_value = ["AudioDaemon"]
+    dman.stalled_daemons.return_value = ["PassiveWorker"]
     dman._contain_daemon = AsyncMock(side_effect=RuntimeError("cleanup failed"))
     dman.restart_daemon = AsyncMock()
 
     async def run():
         await dman._monitor_daemons_once()
-        assert dman.guardian_failures[0]["daemon"] == "AudioDaemon"
+        assert dman.guardian_failures[0]["daemon"] == "PassiveWorker"
         assert dman.guardian_failures[0]["exhausted"]
         await dman._monitor_daemons_once()
-        dman._contain_daemon.assert_awaited_once_with("AudioDaemon")
+        dman._contain_daemon.assert_awaited_once_with("PassiveWorker")
         dman.restart_daemon.assert_not_awaited()
 
     asyncio.run(run())
@@ -186,14 +152,14 @@ def test_non_allowlisted_failure_incident_survives_failed_containment():
 
 def test_non_allowlisted_repeated_failure_keeps_same_incident():
     dman = manager()
-    dman.stalled_daemons.return_value = ["AudioDaemon"]
+    dman.stalled_daemons.return_value = ["PassiveWorker"]
     dman._contain_daemon = AsyncMock()
     dman.restart_daemon = AsyncMock()
 
     async def run():
         await dman._monitor_daemons_once()
         incident = dman.guardian_failures
-        dman._contained.discard("AudioDaemon")
+        dman._contained.discard("PassiveWorker")
         await dman._monitor_daemons_once()
         assert dman.guardian_failures == incident
         assert dman._contain_daemon.await_count == 2
@@ -206,15 +172,15 @@ def test_non_allowlisted_failure_clears_after_observed_recovery(monkeypatch):
     clock = SimpleNamespace(now=0, monotonic=lambda: clock.now)
     monkeypatch.setattr("cynthia.daemons.dman.time", clock)
     dman = manager()
-    dman.running_daemons["AudioDaemon"] = worker()
-    dman.stalled_daemons.return_value = ["AudioDaemon"]
+    dman.running_daemons["PassiveWorker"] = worker()
+    dman.stalled_daemons.return_value = ["PassiveWorker"]
 
     async def run():
         await dman._monitor_daemons_once()
         assert dman.guardian_failures
         dman.stalled_daemons.return_value = []
-        dman.running_daemons["AudioDaemon"] = worker()
-        dman._contained.discard("AudioDaemon")
+        dman.running_daemons["PassiveWorker"] = worker()
+        dman._contained.discard("PassiveWorker")
         clock.now = 1
         await dman._monitor_daemons_once()
         clock.now = 300
@@ -230,9 +196,9 @@ def test_non_allowlisted_failure_clears_after_observed_recovery(monkeypatch):
 def test_non_allowlisted_missing_dependency_does_not_create_incident():
     dman = manager()
     dman._DMan__loaded_daemons = {
-        "NXBTDaemon": type("Controller", (), {"REQUIRES": ("CyNXDaemon",)})
+        "Dependent": type("Controller", (), {"REQUIRES": ("Dependency",)})
     }
-    dman.running_daemons["NXBTDaemon"] = worker(alive=False)
+    dman.running_daemons["Dependent"] = worker(alive=False)
     del dman.reap_exited_daemons
     dman.request = AsyncMock(side_effect=TimeoutError())
     dman.restart_daemon = AsyncMock()
@@ -240,7 +206,7 @@ def test_non_allowlisted_missing_dependency_does_not_create_incident():
     async def run():
         await dman._monitor_daemons_once()
         assert not dman.guardian_failures
-        assert "NXBTDaemon" in dman._contained
+        assert "Dependent" in dman._contained
         dman.restart_daemon.assert_not_awaited()
 
     asyncio.run(run())
@@ -248,8 +214,8 @@ def test_non_allowlisted_missing_dependency_does_not_create_incident():
 
 def test_non_allowlisted_intentional_stop_does_not_create_incident():
     dman = manager()
-    dman.running_daemons["NXBTDaemon"] = worker(alive=False)
-    dman._intentional_stops.add("NXBTDaemon")
+    dman.running_daemons["Dependent"] = worker(alive=False)
+    dman._intentional_stops.add("Dependent")
     del dman.reap_exited_daemons
     dman.request = AsyncMock()
     asyncio.run(dman._monitor_daemons_once())
@@ -259,7 +225,7 @@ def test_non_allowlisted_intentional_stop_does_not_create_incident():
 
 def test_shutdown_during_non_allowlisted_containment_does_not_raise_incident():
     dman = manager()
-    dman.stalled_daemons.return_value = ["NXBTDaemon"]
+    dman.stalled_daemons.return_value = ["Dependent"]
 
     async def run():
         entered, release = asyncio.Event(), asyncio.Event()
@@ -271,36 +237,10 @@ def test_shutdown_during_non_allowlisted_containment_does_not_raise_incident():
         dman._contain_daemon = AsyncMock(side_effect=contain)
         task = asyncio.create_task(dman._monitor_daemons_once())
         await entered.wait()
-        dman._intentional_stops.add("NXBTDaemon")
+        dman._intentional_stops.add("Dependent")
         release.set()
         await task
         assert not dman.guardian_failures
-
-    asyncio.run(run())
-
-
-def test_frozen_capture_stops_after_bounded_repairs(monkeypatch):
-    clock = SimpleNamespace(now=0, monotonic=lambda: clock.now)
-    monkeypatch.setattr("cynthia.daemons.dman.time", clock)
-    dman = manager()
-    daemon = worker()
-    dman.running_daemons["UVCDaemon"] = daemon
-    dman.ring = SimpleNamespace(last_hash=1, last_time_ns=0)
-    dman.uns = SimpleNamespace(ssim_scores=[("home", 0.5)])
-    dman.context = SimpleNamespace(config={"capture_freeze_seconds": 120})
-    dman.restart_daemon = AsyncMock(return_value=True)
-    dman.notify = AsyncMock()
-    # Use the real freeze detector, rather than the monitor fixture's stub.
-    del dman.watch_capture_freeze
-
-    async def run():
-        for clock.now in (1, 122, 363, 844, 1805):
-            dman.ring.last_time_ns = int(clock.now * 1e9)
-            await dman.watch_capture_freeze(clock.now)
-        assert dman.restart_daemon.await_count == 3
-        assert dman.guardian_failures[0]["reason"] == "capture frozen"
-        assert "UVCDaemon" not in dman.running_daemons
-        assert "UVCDaemon" in dman._contained
 
     asyncio.run(run())
 
@@ -315,11 +255,11 @@ def test_worker_exiting_during_terminate_is_not_restarted_twice():
         raise ProcessLookupError()
 
     daemon.process.terminate.side_effect = exit_during_terminate
-    dman.running_daemons["CVDaemon"] = daemon
+    dman.running_daemons["Worker"] = daemon
     dman.pending_state = {}
     dman.run_daemons = Mock()
-    assert asyncio.run(dman.restart_daemon("CVDaemon"))
-    dman.run_daemons.assert_called_once_with(daemons=["CVDaemon"])
+    assert asyncio.run(dman.restart_daemon("Worker"))
+    dman.run_daemons.assert_called_once_with(daemons=["Worker"])
 
 
 def test_restart_refuses_to_overlap_a_worker_that_will_not_exit():
@@ -328,20 +268,22 @@ def test_restart_refuses_to_overlap_a_worker_that_will_not_exit():
     daemon.snapshot_state = Mock(return_value={})
     daemon.process.terminate.side_effect = None
     daemon.process.is_alive.return_value = True
-    dman.running_daemons["CVDaemon"] = daemon
+    dman.running_daemons["Worker"] = daemon
     dman.pending_state = {}
     dman.run_daemons = Mock()
-    assert not asyncio.run(dman.restart_daemon("CVDaemon"))
+    assert not asyncio.run(dman.restart_daemon("Worker"))
     dman.run_daemons.assert_not_called()
-    assert dman.running_daemons["CVDaemon"] is daemon
+    assert dman.running_daemons["Worker"] is daemon
 
 
 def test_failed_recreation_remains_bounded(monkeypatch):
     clock = SimpleNamespace(now=0, monotonic=lambda: clock.now)
     monkeypatch.setattr("cynthia.daemons.dman.time", clock)
     dman = manager()
-    dman._DMan__loaded_daemons = {"CVDaemon": type("CV", (), {"REQUIRES": ()})}
-    dman._needs_restart.add("CVDaemon")
+    dman._DMan__loaded_daemons = {
+        "Worker": type("Worker", (), {"REQUIRES": (), "AUTO_RESTART": True})
+    }
+    dman._needs_restart.add("Worker")
     dman.run_daemons = Mock(side_effect=RuntimeError("startup failed"))
 
     async def run():
@@ -357,8 +299,10 @@ def test_missing_dependency_is_contained_without_reboot_incident(monkeypatch):
     clock = SimpleNamespace(now=0, monotonic=lambda: clock.now)
     monkeypatch.setattr("cynthia.daemons.dman.time", clock)
     dman = manager()
-    dman._DMan__loaded_daemons = {"CVDaemon": type("CV", (), {"REQUIRES": ()})}
-    dman._needs_restart.add("CVDaemon")
+    dman._DMan__loaded_daemons = {
+        "Worker": type("Worker", (), {"REQUIRES": (), "AUTO_RESTART": True})
+    }
+    dman._needs_restart.add("Worker")
     dman.run_daemons = Mock(side_effect=ImportError("optional package missing"))
 
     async def run():
@@ -366,7 +310,7 @@ def test_missing_dependency_is_contained_without_reboot_incident(monkeypatch):
             await dman._monitor_daemons_once()
         assert dman.run_daemons.call_count == 1
         assert dman.guardian_failures == []
-        assert "CVDaemon" in dman._contained
+        assert "Worker" in dman._contained
 
     asyncio.run(run())
 
@@ -374,47 +318,23 @@ def test_missing_dependency_is_contained_without_reboot_incident(monkeypatch):
 def test_missing_daemon_dependency_does_not_get_automatically_started():
     dman = manager()
     dependency = type("Dependency", (), {"REQUIRES": ()})
-    dependent = type("Dependent", (), {"REQUIRES": ("OBSDaemon",)})
+    dependent = type("Dependent", (), {"REQUIRES": ("Dependency",)})
     dman._DMan__loaded_daemons = {
-        "OBSDaemon": dependency,
-        "TwitchDaemon": dependent,
+        "Dependency": dependency,
+        "Dependent": dependent,
     }
-    dman._needs_restart.add("TwitchDaemon")
+    dman._needs_restart.add("Dependent")
     dman.run_daemons = Mock()
     asyncio.run(dman._monitor_daemons_once())
     dman.run_daemons.assert_not_called()
     assert not dman.guardian_failures
-    assert "TwitchDaemon" in dman._contained
-
-
-def test_capture_no_signal_snapshot_uses_existing_threshold_and_unknown_state():
-    dman = manager()
-    cv = worker()
-    dman.running_daemons["CVDaemon"] = cv
-    dman.uns.ssim_scores = [("elgato_no_signal", 0.91)]
-    dman._update_capture_health(set())
-    assert dman.guardian_capture_no_signal is True
-    dman.uns.ssim_scores = [("elgato_no_signal", 0.9)]
-    dman._update_capture_health(set())
-    assert dman.guardian_capture_no_signal is False
-    dman.uns.ssim_scores = [("elgato_no_signal", 0.99)]
-    dman._update_capture_health({"CVDaemon"})
-    assert dman.guardian_capture_no_signal is None
-
-    class BrokenProxy:
-        def __getattribute__(self, name):
-            raise RuntimeError("proxy unavailable")
-
-    dman.uns = BrokenProxy()
-    assert dman.guardian_capture_no_signal is None
-    dman._update_capture_health(set())
-    assert dman.guardian_capture_no_signal is None
+    assert "Dependent" in dman._contained
 
 
 def test_intentional_shutdown_and_monitor_errors_are_not_failures():
     dman = manager()
-    dman._intentional_stops.add("CVDaemon")
-    dman.reap_exited_daemons.return_value = ["CVDaemon"]
+    dman._intentional_stops.add("Worker")
+    dman.reap_exited_daemons.return_value = ["Worker"]
     dman.restart_daemon = AsyncMock()
 
     async def run():
@@ -436,7 +356,7 @@ def test_restart_does_not_replace_worker_during_intentional_shutdown(monkeypatch
     dman = manager()
     daemon = worker()
     daemon.snapshot_state = Mock(return_value={})
-    dman.running_daemons["CVDaemon"] = daemon
+    dman.running_daemons["Worker"] = daemon
     dman.pending_state = {}
     dman.run_daemons = Mock()
 
@@ -448,9 +368,9 @@ def test_restart_does_not_replace_worker_during_intentional_shutdown(monkeypatch
             await release.wait()
 
         monkeypatch.setattr("cynthia.daemons.dman.asyncio.to_thread", join)
-        task = asyncio.create_task(dman.restart_daemon("CVDaemon"))
+        task = asyncio.create_task(dman.restart_daemon("Worker"))
         await entered.wait()
-        dman._intentional_stops.add("CVDaemon")
+        dman._intentional_stops.add("Worker")
         release.set()
         assert not await task
         dman.run_daemons.assert_not_called()

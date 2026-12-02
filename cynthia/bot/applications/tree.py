@@ -8,6 +8,7 @@ from pathlib import Path
 import discord.app_commands
 
 from cynthia.utils.ipc import IPCError
+from cynthia.utils.onmessage import OnMessage
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
@@ -28,6 +29,58 @@ class CommandTree(discord.app_commands.CommandTree):
         """Initialize the tree for the bot client."""
         self.client = client
         super().__init__(client)
+        self._plugin_registrations = {}
+
+    def _registries(self):
+        registries = [OnMessage.action_handlers]
+        notices = getattr(self.client, "daemon_notice_handlers", None)
+        if notices is not None:
+            registries.append(notices)
+        return registries
+
+    def _snapshot_registries(self):
+        return [(registry, dict(registry)) for registry in self._registries()]
+
+    @staticmethod
+    def _registration_changes(snapshots):
+        changes = []
+        missing = object()
+        for registry, before in snapshots:
+            for key in before.keys() | registry.keys():
+                old = before.get(key, missing)
+                new = registry.get(key, missing)
+                if old is not new:
+                    changes.append((registry, key, old, new, missing))
+        return changes
+
+    @staticmethod
+    def _rollback_registrations(changes):
+        for registry, key, old, new, missing in reversed(changes):
+            if registry.get(key, missing) is not new:
+                continue
+            if old is missing:
+                registry.pop(key, None)
+            else:
+                registry[key] = old
+
+    def remove_plugin(self, name):
+        """Remove a disabled plugin's commands and tracked registry changes."""
+        for module, changes in reversed(
+            list(self._plugin_registrations.pop(name, {}).items())
+        ):
+            for command in self.__module_commands.pop(module, []):
+                self.remove_command(command)
+            self.__loaded_commands = [
+                value
+                for value in self.__loaded_commands
+                if not value.startswith(f"{module}.")
+            ]
+            if module in self.__loaded_modules:
+                self.__loaded_modules.remove(module)
+            if module in self.__modules:
+                self.__modules.remove(module)
+            self.__plugin_modules.discard(module)
+            self._rollback_registrations(changes)
 
     async def on_error(self, interaction, error):
         """Send a safe interaction error and log unexpected failures."""
@@ -53,12 +106,14 @@ class CommandTree(discord.app_commands.CommandTree):
     async def load_commands(self):
         """Discover and load command modules, returning count and errors."""
         importlib.invalidate_caches()
+        for name in tuple(self._plugin_registrations):
+            self.remove_plugin(name)
         self.clear_commands()
         self.__directory = Path(__file__).parent
         self.__modules = [
             module.stem
             for module in Path(__file__).parent.glob("*.py")
-            if module.stem not in {"__init__", "tree", "nxbt", "stream", "twitch"}
+            if module.stem not in {"__init__", "tree"}
         ]
         logger.debug(
             f"Loading {len(self.modules)} application modules from {self.application_directory}:"
@@ -79,12 +134,17 @@ class CommandTree(discord.app_commands.CommandTree):
                     self.__module_commands.copy(),
                     self.__loaded_commands[:],
                 )
+                snapshots = self._snapshot_registries()
+                registrations = {}
+                attempted_modules = []
                 for module in plugin.applications:
+                    module_snapshots = self._snapshot_registries()
                     if module in self.__modules:
                         error = f"Duplicate plugin application module: {module}"
                     else:
                         self.__modules.append(module)
                         self.__plugin_modules.add(module)
+                        attempted_modules.append(module)
                         try:
                             error = await self._load_module(module, qualified=True)
                         except Exception:
@@ -95,6 +155,12 @@ class CommandTree(discord.app_commands.CommandTree):
                                 f"Plugin application {module} failed; check the logs."
                             )
                     if error:
+                        self._rollback_registrations(
+                            self._registration_changes(snapshots)
+                        )
+                        for attempted in attempted_modules:
+                            self.__modules.remove(attempted)
+                            self.__plugin_modules.discard(attempted)
                         for command in set(self.get_commands()) - previous:
                             self.remove_command(
                                 command.name,
@@ -113,6 +179,9 @@ class CommandTree(discord.app_commands.CommandTree):
                             self.__loaded_commands,
                         ) = bookkeeping
                         break
+                    registrations[module] = self._registration_changes(module_snapshots)
+                else:
+                    self._plugin_registrations[plugin.name] = registrations
         return len(self.get_commands()), errors
 
     async def _load_module(self, module, *, qualified=False):
@@ -160,26 +229,60 @@ class CommandTree(discord.app_commands.CommandTree):
         """Reload a single application module without touching the others."""
         if module not in self.modules:
             return [f"Unknown application module: {module}"]
+        registrations = next(
+            (
+                entries
+                for entries in self._plugin_registrations.values()
+                if module in entries
+            ),
+            None,
+        )
+        previous_changes = registrations[module] if registrations is not None else []
+        if registrations is not None:
+            self._rollback_registrations(previous_changes)
+        clean_registries = self._snapshot_registries()
         previous = self.__module_commands.get(module, [])
         old_commands = [self.get_command(name) for name in previous]
         for name in previous:
             self.remove_command(name)
+        remaining_commands = set(self.get_commands())
         self.__loaded_commands = [
             c for c in self.__loaded_commands if not c.startswith(f"{module}.")
         ]
         if module in self.__loaded_modules:
             self.__loaded_modules.remove(module)
         logger.debug(f"Reloading application module: `{module}`")
-        error = await self._load_module(
-            module, qualified=module in self.__plugin_modules
-        )
+        try:
+            error = await self._load_module(
+                module, qualified=module in self.__plugin_modules
+            )
+        except Exception as exc:
+            logger.exception("Could not reload application module %s.", module)
+            error = f"Could not reload application module {module}: {exc!r}"
         if error:
+            self._rollback_registrations(self._registration_changes(clean_registries))
+            for registry, key, old, new, missing in previous_changes:
+                if registry.get(key, missing) is old:
+                    if new is missing:
+                        registry.pop(key, None)
+                    else:
+                        registry[key] = new
+            for command in set(self.get_commands()) - remaining_commands:
+                self.remove_command(command.name)
+            self.__loaded_commands = [
+                value
+                for value in self.__loaded_commands
+                if not value.startswith(f"{module}.")
+            ]
+            self.__loaded_commands.extend(f"{module}.{name}" for name in previous)
             # Broken new code: keep the previously working commands
             for command in old_commands:
                 if command is not None:
                     self.add_command(command)
             self.__module_commands[module] = previous
             self.__loaded_modules.append(module)
+        elif registrations is not None:
+            registrations[module] = self._registration_changes(clean_registries)
         return [error] if error else []
 
     def clear_commands(self):

@@ -182,8 +182,69 @@ def test_legacy_controller_message_rule_is_inert_without_plugin(monkeypatch):
         request=AsyncMock(),
     )
     asyncio.run(
-        OnMessage(action_type="nxbt").nxbt_action(
+        OnMessage(action_type="nxbt").registered_action(
             SimpleNamespace(dman=dman), SimpleNamespace(content="A")
         )
     )
     dman.request.assert_not_awaited()
+
+
+def test_registered_message_action_resolves_provider_at_call_time(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    handler = AsyncMock()
+    unit = OnMessage(action_type="example")
+    client = SimpleNamespace(logger=None)
+    message = SimpleNamespace()
+    asyncio.run(unit.call(client, message))
+    monkeypatch.setitem(OnMessage.action_handlers, "example", handler)
+    asyncio.run(unit.call(client, message))
+    handler.assert_awaited_once_with(client, message)
+    monkeypatch.delitem(OnMessage.action_handlers, "example")
+    asyncio.run(unit.call(client, message))
+    assert handler.await_count == 1
+    assert unit.action_type == "example"
+
+
+def test_plugin_config_migration_preserves_unknown_data_and_is_idempotent(
+    tmp_path, monkeypatch
+):
+    import sys
+    from types import ModuleType
+
+    import yaml
+
+    from cynthia.context.config import ConfigLoader
+
+    module = ModuleType("test_plugin_migration")
+    calls = []
+
+    def migrate(sections):
+        calls.append(True)
+        return {"sample": {"new": sections["sample"]["old"]}}
+
+    module.migrate = migrate
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    config = tmp_path / "config.yaml"
+    config.write_text("sample:\n  old: value\n  unknown: kept\nother: retained\n")
+    registry = {
+        "sections": ["sample"],
+        "migrations": {
+            "sample": {
+                "version": 1,
+                "steps": ["test_plugin_migration:migrate"],
+                "sections": ["sample"],
+            }
+        },
+        "schemas": {"sample.new": "string"},
+    }
+    loader = ConfigLoader(config, registry)
+    values = loader()
+    assert values["sample"] == {"old": "value", "new": "value", "unknown": "kept"}
+    assert values["other"] == "retained"
+    loader.save(values)
+    assert yaml.safe_load(config.read_text())["_plugin_config_versions"] == {
+        "sample": 1
+    }
+    assert ConfigLoader(config, registry)() == values
+    assert calls == [True]

@@ -3,21 +3,25 @@
 Cynthia can install trusted external Python plugins and load their applications,
 daemons, Discord cogs, and web routes. Capture, streaming, OBS, Twitch, CV,
 API, Discord member screening, music, and the LLM are supplied by optional plugins.
-The official plugins require Cynthia 1.11.0 or newer; older Cynthia versions do
-not support the plugin system. CyLLM needs the Cynthia 2.0.0 build with external
-LLM support.
+Official plugin 1.0.1 releases require Cynthia 2.0.1 or newer compatible 2.x
+releases and compatible plugin dependencies of at least 1.0.1. Do not mix this
+extraction with older core or plugin releases.
 
-## Upgrading from a bundled release
+## Upgrading to Cynthia 2.0.1
 
-Stop Cynthia before upgrading its environment to 1.11.0. Add the plugins and
-their required dependencies to `plugins.toml` before restarting: features
-formerly provided by bundled media, controller, music, LLM, or moderation modules are
-disabled until their plugins are enabled. Existing configuration, permissions,
-and drive data are retained; keep credentials in the working-directory `.env`.
-Install plugins as the non-root environment owner.
+Despite the patch version numbers, this upgrade removes old core subsystem
+APIs and requires a coordinated deployment. Do not mix the new core with
+older plugins or deploy an incomplete set of dependent upgrades. Back up the
+environment, plugin state, configuration and permissions. In a separate Python
+3.11 environment, stage Cynthia 2.0.1 and the complete compatible plugin 1.0.1 set
+together, including all required plugins. Test startup, dependency checks,
+configuration and the features you use before switching the stopped deployment.
+Install plugins as the non-root environment owner. Existing configuration,
+permissions and drive data are retained; keep credentials in the working-directory
+`.env`.
 
-For rollback, stop Cynthia and restore the earlier Cynthia environment and its
-matching configuration backup; the earlier version does not load plugins.
+For rollback, stop Cynthia and restore the earlier tested environment, plugin
+state and matching configuration backup together.
 
 ## Trust and installation
 
@@ -26,10 +30,16 @@ commands, and workers execute arbitrary code with Cynthia's permissions. Only
 list repositories you trust. GitHub hosting and manifest validation do not make
 a plugin safe.
 
-Run initial installation and approved-update installation as the non-root owner
-of Cynthia's Python 3.11 virtual environment. The installer refuses root and
-system-Python installations. An already installed plugin can load without running
-pip, but running Cynthia as root gives every loaded plugin root permissions.
+Run initial installation and approved-update installation in Cynthia's Python
+3.11 virtual environment. When Cynthia runs as root, it delegates plugin
+management to the virtual environment's non-root owner, including supplementary
+groups, before starting the bot. A root-owned or system-Python environment is
+not accepted. The owner must be able to write the environment, managed checkout,
+state, and declared deployment paths. If preparation fails, Cynthia continues
+starting and reports the affected plugins; it does not install as root.
+
+This privilege drop protects installation, not the running bot: plugins loaded
+by root Cynthia still execute with root permissions.
 
 Copy `examples/plugins.example.toml` to `plugins.toml` in Cynthia's working directory:
 
@@ -112,6 +122,26 @@ installation failures block the affected plugins and their dependents. Other
 plugins and bundled features can still start. Errors are reported to the owner.
 An invalid top-level configuration prevents loading external plugins.
 
+Plugin manifests may declare static configuration in `[tool.cynthia.plugin]`:
+`config_defaults` is a JSON object encoded as a TOML string, with mapping-valued
+top-level sections; `config_aliases` maps old names to dotted paths;
+`config_prefixes` maps legacy prefixes to dotted prefixes; and `permissions`
+and `environment` list permission and environment names. For example:
+
+```toml
+config_defaults = '{"example":{"enabled":true,"optional":null}}'
+config_aliases = { old_enabled = "example.enabled" }
+config_prefixes = { example_ = "example." }
+permissions = ["example"]
+environment = ["EXAMPLE_TOKEN"]
+```
+
+Only active plugins contribute these declarations. They are read without
+importing plugin code before configuration is normalized; explicit nested
+values win over legacy aliases. Unknown settings and permissions remain saved
+when a plugin is removed. Environment declarations contain names only, never
+secrets; keep values in `.env` or the process environment.
+
 Use `/about` to see plugin versions, or `/plugin_versions` for the complete
 list. Plugins that failed to load are identified rather than shown as active.
 CyClient has moved from Cynthia to CyAPI; see the
@@ -125,15 +155,24 @@ constrained to their installed versions; a conflicting requirement fails rather
 than upgrading or downgrading shared packages. Resolve conflicts in a separate,
 tested environment. Pip installation is not transactional: a failed build or
 installation can leave Python packages changed. Review the error and repair the
-environment before retrying. This is not a dependency sandbox or rollback system.
+environment before retrying. Cynthia checks the environment after the
+installation batch, so mutually compatible staged updates can be installed
+together. If the check fails, affected updated plugins remain disabled and
+the check is retried on startup. This is not a dependency sandbox or rollback
+system.
 
 ## Update approval
 
 Startup fetches repository heads without changing installed plugin code.
-Available fast-forward updates appear in an owner DM with a **Stage** button.
-Buttons are owner-only and expire after 15 minutes. A click fetches again and
-approves only the exact offered commit. Changed offers require a new startup
-check; non-fast-forward histories and tracked local modifications are refused.
+Available fast-forward updates appear in an owner DM with **Stage** buttons and
+one **Stage all** button. Buttons are owner-only and expire after 15 minutes.
+Each approval fetches again and stages only the exact offered commit; Stage all
+reports individual failures without undoing successful approvals. Changed offers
+require a new startup check; non-fast-forward histories and tracked local
+modifications are refused. Use owner-only `/plugin_unstage <name>` to cancel a
+staged update, including one whose installation failed. If installation was
+attempted, Cynthia attempts to reinstall the previous commit on the next
+startup; repair any broken environment if that fails.
 
 Staging does **not** pull into the working tree, run pip, reload a daemon, or
 restart Cynthia. It records the approved commit in `.cynthia-plugins/state.json`.
@@ -143,15 +182,10 @@ files beneath running plugin code. Normal later starts reuse that installed
 commit, even if a newer upstream commit exists. An offline update check leaves
 an installed plugin usable.
 
-When upgrading an existing set of 0.1.0 plugins to 1.0.0, stage and restart
-in dependency order **from dependents to providers**: first cynthia-twitch,
-then cynthia-obs, CyCV, and CyStream, and finally CyCapture. Skip plugins that
-are not installed. This lets the newer dependents accept either CyCapture
-version and avoids the old `<1` constraints blocking a provider update.
-Independent plugins can be updated at any time. For rollback, restore a tested
-environment backup, or restore providers before their old dependents.
-Before upgrading Cynthia from 1.11 to 2.0, update all installed official
-plugins to versions that allow Cynthia 2.0, then upgrade Cynthia itself.
+The Cynthia 2.0.1 / plugin 1.0.1 transition is a coordinated breaking upgrade, not a
+rolling plugin update. Prepare and validate the entire compatible set in an
+isolated environment as described above; do not stage individual new plugins
+into an older running installation.
 
 Do not edit managed checkouts. Remove a plugin's entry from `plugins.toml` and
 restart to stop loading its exports; installed Python packages are not
@@ -199,6 +233,86 @@ in API 1. Put Python package requirements in `[project].dependencies`.
 Plugin project names must not collide with Cynthia, another configured plugin,
 or an already installed unrelated distribution.
 
+### Compatibility and contracts
+
+`api = 1` is the plugin contract major version, separate from the Python package
+version. The host currently provides contract version `1.1`. Optional
+`api_requires = ">=1.1,<2"` declares compatible contract versions and is
+checked before plugin imports or installation. Omitting it means `>=1,<2`.
+Changes that invalidate an existing contract require a new major API; additive
+features increment the minor version. Declare a minimum minor version when
+using an interface introduced later. The optional schema, migration,
+redaction, health, conformance, and versioned IPC interfaces below require
+contract 1.1. The package's Cynthia dependency must
+also name a compatible host release; the API constraint does not replace it.
+
+Run `python -m cynthia.plugin_conformance /path/to/checkout` after installing the
+plugin in the current environment. It checks metadata, installed version,
+default configuration and exported symbols without starting services. It
+imports plugin code and therefore must only be run on trusted plugins. Plugin
+tests still need to exercise startup, shutdown, failures and packaged assets.
+The **Plugin candidates** workflow tests the core pull-request candidate with
+the official plugin `master` branches. After this workflow exists on the
+default branch, it can also be run manually with a common plugin branch or tag.
+Plugin release CI should separately test published Cynthia release tags.
+
+Application and cog loads track changes to the shared notice and message-action
+registries, and remove plugin commands and tracked changes on failure or
+deactivation. WebHost removes routes when the active set changes; cog extension
+unload and daemon shutdown use their normal lifecycle. Plugins remain responsible
+for cleaning up external resources, tasks, and any untracked side effects. These
+mechanisms are not a sandbox.
+
+### Optional configuration schema and migrations
+
+Declare `config_schema` as JSON text mapping dotted fields in owned sections to
+`string`, `integer`, `number`, `boolean`, `object`, or `array`. Fields are
+optional; unknown keys remain intact. Declared fields are checked after load
+and before runtime mutations, which fail atomically on invalid values.
+
+For versioned migrations, declare `config_version = 1` and
+`config_migrations = ["package.module:migrate_to_1"]`. Include one synchronous
+function for every version from zero. Each receives an isolated mapping of
+owned sections and returns a patch restricted to those sections. Patches merge
+without deleting unknown values. Functions must be deterministic and idempotent:
+if Cynthia stops before saving configuration, they run again. Successful
+versions are saved in `_plugin_config_versions` with the configuration at
+shutdown. A future configuration version is rejected rather than downgraded.
+Back up configuration and use the matching plugin versions for rollback.
+
+### Optional health and versioned IPC
+
+`ServiceDaemon` exposes `health` with `liveness`, `readiness`, `connectivity`,
+and `condition`; its default reports connectivity and condition as `unknown`.
+Plugins may override it with honest values, using `alive`/`dead`,
+`ready`/`not_ready`/`unknown`, `connected`/`disconnected`/`unknown`, and
+`healthy`/`degraded`/`failed`/`unknown`, respectively. Liveness does not imply
+external connectivity. Existing `status` and `ready` operations are unchanged.
+
+Declare `OPERATION_VERSIONS = {"example.read": 1}` on a service to expose a
+`capabilities` operation and its versioned operations. Call
+`request_versioned(peer, "example.read", 1)` to require that exact
+version. Versioned requests use a reserved operation namespace, so older
+servers reject them instead of silently running an unversioned operation.
+An incompatible version raises `DaemonIncompatible`; connection unavailability
+raises `DaemonUnavailable`. A rejected operation raises `DaemonOperationError`
+with `code` set to `unavailable` or `operation_failed`. Timeouts raise
+`DaemonTimeout` and leave the outcome uncertain. Never automatically replay a
+timed-out mutation. For events, use
+namespaced event names with an explicit version (for example `example.changed.v1`)
+and ignore unknown versions.
+
+### Sensitive metadata
+
+Declare `sensitive_environment = ["EXAMPLE_TOKEN"]` as a subset of
+`environment`, and optionally `sensitive_fields = ["example.private_id"]`
+for fields that must be masked in `/cget`. Declared environment values and
+core bot credentials are masked in Cynthia's own console/file log formatter,
+including tracebacks and IPC error messages. This is best-effort exact-value
+redaction, not a guarantee against transformed secrets, third-party handlers,
+or malicious plugins. Do not put secrets in configuration or drive files:
+use the working-directory environment instead.
+
 Optional `files` entries are regular files in the plugin checkout under `bin/`
 or `deploy/`. On installation and approved updates, the plugin manager copies
 them to the same relative paths beside `plugins.toml`, retaining permissions.
@@ -215,6 +329,45 @@ Duplicate Discord command names are rejected rather than replacing core commands
 Imports and application construction failures are reported without terminating
 the whole command-tree load.
 
+Plugins may export async lifecycle callbacks using `module:function` references:
+
+```toml
+on_ready = ["cynthia_example.lifecycle:ready"]
+on_restart = ["cynthia_example.lifecycle:restart"]
+on_shutdown = ["cynthia_example.lifecycle:shutdown"]
+```
+
+Each callback receives the bot client. Only active plugins participate, in
+dependency order, reversed for shutdown. `on_ready` runs after Discord becomes
+ready, including reconnections; make callbacks safe to repeat. `on_restart` runs before approved
+process restarts and host reboots, including non-graceful reboot.
+`on_shutdown` runs during `/shutdown`, not on every cleanup or
+signal exit. Hooks run sequentially with a 15-second timeout each. Ready and
+restart failures are logged and suppressed; shutdown failures propagate so the
+guardian can report an unconfirmed stop. Optional announcements should handle
+their own errors. Keep background work in daemons and check optional services
+before requesting them.
+
+Export `state = ["package.module:bot_state"]` for synchronous, side-effect-free
+callbacks accepting the bot and returning dictionaries of shared bot state.
+Only active plugins contribute; duplicate keys cannot overwrite host or other
+plugin state, and callback failures do not stop publication.
+
+Plugins may register daemon notice handlers with
+`client.daemon_notice_handlers.register(kind, handler)`. Handlers are async and
+receive the payload and an `alert` keyword; unhandled typed notices are ignored.
+Register named message actions in `OnMessage.action_handlers`; persisted actions
+remain inert while their provider is absent. Use
+`register_verbose_loggers(*names)` for plugin debug logs that should appear only
+in the log file unless verbose mode is enabled.
+
+Plugins may also declare `cli = ["cynthia_example.cli:configure_parser"]`.
+Each synchronous callback receives the argument parser and registers its own
+options. Core options are parsed first, plugins are prepared, then the complete
+command line is parsed with active-plugin options. Core `--help` exits without
+installing or fetching plugins. Plugin options require their owning plugin to
+be active; registration failures disable that plugin.
+
 Daemon exports use explicit `module:Class` references. Classes must derive from
 `cynthia.daemons.daemon.Daemon` or `cynthia.daemons.service.ServiceDaemon`.
 Declare daemon-level `REQUIRES` for worker ordering and plugin-level `requires`
@@ -222,12 +375,48 @@ for cross-plugin dependencies. Daemon names must be globally unique; missing
 daemon dependencies block that plugin. Daemons use the same DMan startup,
 IPC, configuration, and shutdown mechanisms as bundled daemons.
 
-A capture plugin can set `frame_provider` to a
-`module:factory` returning `(video_ring, native_ring, audio_ring)`. Cynthia
-calls the factory before starting workers and closes the rings during shutdown.
-The factory must clean up partial allocations if it fails. Only one active
-plugin may supply the rings; an invalid or conflicting provider is disabled.
-Without an active provider, no capture rings or capture workers are started.
+Status probes display boolean fields generically; declare daemon
+`STATUS_FIELDS = ("field_name",)` to additionally display selected string fields.
+Undeclared string fields are not shown.
+
+Daemon classes declare their manager-facing capabilities rather than relying
+on subsystem names in core:
+
+| Attribute | Contract |
+| --- | --- |
+| `AUTO_RESTART` | Opt in to bounded automatic process recovery; defaults off |
+| `RELOADABLE` | Opt in to explicit code reload; defaults off |
+| `MONITOR_HEARTBEAT` | Check the shared `heartbeat` timestamp for stalls |
+| `STOP_BEFORE` | Names of optional peers that must remain alive until this worker stops |
+| `HOT_CONFIG_KEYS` | Own-section keys that do not require a non-IPC worker restart |
+| `BOOT_CONFIG_PATHS` | Additional dotted keys that require a non-IPC worker restart |
+| `MANAGER_POLICY` | Optional factory receiving `(manager, daemon_name)` |
+
+A manager policy may implement synchronous `initialize()`,
+`configure(settings, failures)`, `stalled(now)`, `healthy()`, and
+`health(failed_names)` callbacks, and async `monitor()`, `before_stop()`, and
+`contain()` callbacks. Health returns a proxy-free mapping for the independent
+guardian; keys must not conflict with another provider or protocol fields.
+Initialization failures disable the owning plugin and its dependents.
+Async monitor calls have a 30-second limit, pre-stop calls 15 seconds, and
+containment calls use the policy's `CONTAIN_SECONDS` (default 15).
+Policies own subsystem decisions; core owns process limits and dependency
+ordering. Do not run heavyweight clients or background work in these callbacks.
+
+Plugins may set `resource_provider` to a `module:factory` returning a context
+manager. Entering it yields a mapping of nonempty resource names to plugin-owned
+objects; exiting releases them, including after partial setup failure. Cynthia
+enters providers before workers start and exits them in reverse order after all
+workers stop. Each provider owns its cleanup and must release partial
+allocations if entry fails. Multiple providers may coexist; duplicate names
+disable the later provider and its dependents. Provider and cleanup failures are
+logged; other providers are still cleaned up.
+
+Resources are available through `manager.resources` and
+`ServiceContext.resources`. For worker loops, pass `resources=("name", ...)`
+to `Daemon.__init__`; those objects precede ordinary worker arguments in the
+specified order, with `None` for absent names. Namespace names to avoid
+collisions, and declare plugin dependencies when a resource is required.
 
 Cog exports are importable discord.py extensions providing `async def setup(bot)`.
 Plugin module paths must not use the reserved `cynthia` namespace. Keep heavy
@@ -245,6 +434,8 @@ configuration. CyStream explicitly imports the optional status, SSIM, and
 controller-input GET routes onto its own listener under `/__cynthia/`, so its
 pages work even when their providers use different ports. Only explicitly
 imported GET routes are exposed there; the prefix is reserved by the host.
+Routers may declare `cynthia_web_config_paths` as an iterable of canonical
+configuration paths; changes to these values restart the host.
 
 The official plugin CI workflows use the `CYNTHIA_RELEASE_TAG` repository
 variable to select the Cynthia release used at publication. Until a compatible

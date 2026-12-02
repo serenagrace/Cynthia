@@ -8,7 +8,7 @@ are supplied by their corresponding plugins.
 
 Each daemon owns a process and namespace. The manager sets its `ns.run` flag
 false during shutdown; workers must finish their own I/O cleanup and mark
-`ns.done` where required. `Daemon` carries shared rings into workers and
+`ns.done` where required. `Daemon` carries selected plugin resources into workers and
 supports snapshots for restartable workers.
 
 ## Discovered daemon modules
@@ -35,7 +35,7 @@ before changing process lifecycle or shared data.
 ## Extending a daemon
 
 Use the base class and manager conventions rather than creating unmanaged
-processes. Pass only needed rings/arguments to `Daemon`, check the process
+processes. Pass only needed resources/arguments to `Daemon`, check the process
 namespace's `run` flag in worker loops, close sockets/processes/threads on
 shutdown. Use asynchronous operations for control requests and events; retain
 shared rings for high-volume media and small shared snapshots for readers.
@@ -51,7 +51,7 @@ must not prevent the Twitch service from receiving offline chat.
 Creating a cog or daemon, or adding substantial bot-process functionality,
 requires explicit user approval outside explicitly enabled autopilot mode.
 
-Add configuration defaults in `cynthia/context/defaults.py`, expose runtime
+Declare plugin configuration defaults in the plugin manifest, expose runtime
 changes through the appropriate service/command, and document the setting in
 the feature guide. Add a focused test in `tests/`; process discovery and
 shutdown tests live in `tests/test_dman.py`, controller protocols in the

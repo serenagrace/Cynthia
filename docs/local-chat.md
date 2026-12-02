@@ -131,7 +131,7 @@ drive if this data is not desired.
 
 ## Configuration reference
 
-See `examples/config.example.yaml` for the defaults. The most useful groups are:
+See CyLLM’s `examples/config.example.yaml` for representative settings and its manifest for complete defaults. The most useful groups are:
 
 | Settings | Purpose |
 | --- | --- |

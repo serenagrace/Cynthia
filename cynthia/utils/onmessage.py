@@ -16,9 +16,9 @@ class OnMessage:
         if self.logger is not None:
             self.logger.log_message(message)
 
-    async def nxbt_action(self, client, message):
-        """Dispatch legacy controller rules only while their plugin is active."""
-        handler = self.action_handlers.get("nxbt")
+    async def registered_action(self, client, message):
+        """Dispatch a named action only while its provider is active."""
+        handler = self.action_handlers.get(self.action_type)
         if handler is not None:
             await handler(client, message)
 
@@ -39,16 +39,15 @@ class OnMessage:
         self.guild = guild
         self.condition = self.default_condition
         self.condition_type = "default"
-        self.action_type = "default"
+        self.action_type = action_type or "default"
         self.persist = persist
         if condition_type is not None:
             self.condition = getattr(
                 self, condition_type + "_condition", self.default_condition
             )
         self.action = self.default_action
-        self.action_type = "default"
         if action_type is not None:
-            self.action = getattr(self, action_type + "_action", self.default_action)
+            self.action = getattr(self, action_type + "_action", self.registered_action)
 
     async def call(self, client, message):
         """Run this unit's action when the message matches its filters."""

@@ -9,16 +9,16 @@ import tempfile
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Mapping
+from contextlib import ExitStack
 from multiprocessing import Manager
 from pathlib import Path
-from types import SimpleNamespace
 
 from discord import app_commands
 
 from cynthia.utils.drive import Drive
 from cynthia.utils.ipc import Client, DaemonUnavailable, Server
 from cynthia.utils.namespace import Namespace
-from cynthia.utils.streamcfg import init_settings, shows_no_signal
 
 from .daemon import Daemon
 from .service import ServiceDaemon
@@ -26,36 +26,10 @@ from .service import ServiceDaemon
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
-DEFAULT_FREEZE_SECONDS = 120
-# Each failed repair doubles the wait before the next, up to this many times
-FREEZE_MAX_DOUBLINGS = 4
-# Picture changes needed after a repair before the capture counts as recovered;
-# a reset card shows a few black or no-signal frames before any frozen picture
-FREEZE_RECOVER_CHANGES = 5
-# DM the owner again when this many repairs in a row have not helped
-FREEZE_ESCALATE_ATTEMPTS = 3
-# Frames older than this are a stall, not a freeze
-FREEZE_FRESH_SECONDS = 5
-
 
 def _core_modules(directory):
-    """Discover core daemons without importing optional legacy media packages."""
-    excluded = {
-        "dman",
-        "daemon",
-        "frames",
-        "service",
-        "audio",
-        "cynx",
-        "cv",
-        "cystream",
-        "obs",
-        "obsfeed",
-        "nxbt",
-        "twitch",
-        "uvc",
-        "webrtc",
-    }
+    """Discover daemon modules, excluding the manager and base classes."""
+    excluded = {"dman", "daemon", "service"}
     prefix = "cynthia.daemons."
     modules = []
     for info in pkgutil.iter_modules([str(directory)], prefix=prefix):
@@ -73,98 +47,9 @@ def _core_modules(directory):
     return sorted(modules)
 
 
-def describe_seconds(seconds):
-    """Format a duration for an owner DM, e.g. "45 s" or "12 min"."""
-    if seconds < 120:
-        return f"{seconds:.0f} s"
-    return f"{seconds / 60:.0f} min"
-
-
-class FreezeWatch:
-    """Notice a capture that keeps publishing one identical picture.
-
-    The stall check only sees frames stop arriving. A hung capture card can
-    keep delivering frames whose content never changes; their hash then stays
-    the same while their timestamps advance.
-    """
-
-    def __init__(self):
-        """Start with no picture seen."""
-        self.hash = None
-        self.since = None
-        self.frozen_at = None
-        self.attempts = 0
-        self.changes = 0
-
-    def update(self, frame_hash, now, timeout, excused=False):
-        """Feed the newest frame hash; return "frozen", "recovered" or None.
-
-        `excused` marks moments a static picture is expected (the card's
-        no-signal screen, or no fresh frames, which the stall check handles).
-        "frozen" means a repair is due now; waits double after each failure.
-        """
-        if timeout <= 0 or not frame_hash:
-            self.__init__()
-            return None
-        if frame_hash != self.hash:
-            self.hash, self.since = frame_hash, now
-            if self.frozen_at is None:
-                return None
-            self.changes += 1
-            if self.changes < FREEZE_RECOVER_CHANGES:
-                return None
-            self.frozen_at = None
-            self.attempts = 0
-            self.changes = 0
-            return "recovered"
-        if excused or self.since is None:
-            self.since = now
-            return None
-        wait = timeout * 2 ** min(self.attempts, FREEZE_MAX_DOUBLINGS)
-        if now - self.since < wait:
-            return None
-        if self.frozen_at is None:
-            self.frozen_at = self.since
-        self.attempts += 1
-        self.changes = 0
-        self.since = now
-        return "frozen"
-
-
-class FB0:
-    """Dimensions and buffer helpers for captured video frames."""
-
-    WIDTH = 1920
-    HEIGHT = 1080
-    CHANNELS = 3
-
-    @staticmethod
-    def nbytes():
-        """Return the byte size of one RGB frame buffer."""
-        return FB0.WIDTH * FB0.HEIGHT * FB0.CHANNELS
-
-    @staticmethod
-    def shape():
-        """Return the array shape for one RGB frame buffer."""
-        return (FB0.HEIGHT, FB0.WIDTH, FB0.CHANNELS)
-
-    @staticmethod
-    def native_shape():
-        """Return the array shape of one NV12 frame: Y plane, then interleaved UV."""
-        return (FB0.HEIGHT * 3 // 2, FB0.WIDTH)
-
-
 class DMan:
-    """Manage daemon discovery, shared frame buffers, and process lifecycle."""
+    """Manage daemon discovery, shared resources, and process lifecycle."""
 
-    RELOADABLE = ("CYStream", "UVCDaemon")
-    RESTARTABLE = (
-        "UVCDaemon",
-        "CVDaemon",
-        "OBSDaemon",
-        "TwitchDaemon",
-        "WebHostDaemon",
-    )
     STALL_TIMEOUT = 30
     RESTART_BACKOFF = 10
     RECOVERY_LIMIT = 3
@@ -186,11 +71,11 @@ class DMan:
         self._healthy_since = {}
         self._guardian_incidents = {}
         self._guardian_snapshot = ()
-        self._guardian_capture_no_signal = None
+        self._guardian_health = {}
         self._contained = set()
         self._intentional_stops = set()
         self._shutting_down = False
-        self.freeze_watch = FreezeWatch()
+        self._policies = {}
         # Bot sets this to an `async (text, alert)` that DMs the owner
         self.notify = None
         self.manager = Manager()
@@ -205,12 +90,38 @@ class DMan:
         self._config_revision = 0
         self._applied_settings = {}
         self._pending_configuration = {}
-        self.uns.controller_backend = "none"
-        init_settings(self.uns, self.context.config)
+        self.resources = {}
+        self._resource_owners = {}
         try:
             self.load_daemons()
-            self.ring, self.native_ring, self.audio_ring = self._create_frame_rings()
+            self._create_resources()
+            for name, policy in self.manager_policies.items():
+                if name not in self.loaded_daemons:
+                    continue
+                initialize = getattr(policy, "initialize", None)
+                if initialize is not None:
+                    try:
+                        initialize()
+                    except Exception:
+                        logger.exception(
+                            "Daemon %s manager policy failed to initialize.", name
+                        )
+                        plugins = getattr(context, "plugins", None)
+                        owner = next(
+                            (
+                                plugin
+                                for plugin, names in self.plugin_daemons.items()
+                                if name in names
+                            ),
+                            None,
+                        )
+                        if plugins is None or owner is None:
+                            raise
+                        plugins.block(owner, "Manager policy failed to initialize.")
+                        self.load_daemons()
+                        self._prune_resources()
         except BaseException:
+            self._close_resources()
             self.manager.shutdown()
             self._runtime.cleanup()
             raise
@@ -220,10 +131,25 @@ class DMan:
         self._client = Client(self.endpoints)
         self.run_daemons()
 
+    @property
+    def manager_policies(self):
+        """Instantiate only policies explicitly supplied by loaded daemon classes."""
+        if not hasattr(self, "_policies"):
+            self._policies = {}
+        loaded = getattr(self, "_DMan__loaded_daemons", {})
+        for name, cls in loaded.items():
+            factory = getattr(cls, "MANAGER_POLICY", None)
+            if factory is not None and name not in self._policies:
+                self._policies[name] = factory(self, name)
+        return {
+            name: policy for name, policy in self._policies.items() if name in loaded
+        }
+
     def load_daemons(self):
         """Import daemon modules and register their daemon subclasses."""
         importlib.invalidate_caches()
         self.clear_daemons()
+        self._policies = {}
 
         self.__directory = Path(__file__).parent
         self.__modules = _core_modules(self.__directory)
@@ -316,11 +242,17 @@ class DMan:
                             replaced[daemon.__name__] = existing
                         self.__loaded_daemons[daemon.__name__] = daemon
                         added.append(daemon.__name__)
+                        factory = getattr(daemon, "MANAGER_POLICY", None)
+                        if factory is not None:
+                            self._policies[daemon.__name__] = factory(
+                                self, daemon.__name__
+                            )
                     self._dependency_order()
                     self.plugin_daemons[name] = added
                 except Exception:
                     for daemon_name in added:
                         self.__loaded_daemons.pop(daemon_name, None)
+                        self._policies.pop(daemon_name, None)
                     for daemon_name, daemon in replaced.items():
                         self.__loaded_daemons[daemon_name] = daemon
                     logger.exception("Could not load exports for plugin %s.", name)
@@ -335,33 +267,72 @@ class DMan:
         self._dependency_order()
         return len(self.loaded_daemons), errors
 
-    def _create_frame_rings(self):
-        """Create capture rings only when an active plugin provides them."""
+    def _create_resources(self):
+        """Enter each active provider's resource bundle in the parent."""
         plugins = getattr(self.context, "plugins", None)
-        if plugins is not None:
-            providers = [
-                (name, plugin.frame_provider)
-                for name, plugin in plugins.active.items()
-                if plugin.frame_provider
-            ]
-            if len(providers) > 1:
-                for name, _ in providers:
-                    plugins.block(name, "Multiple plugins provide capture frame rings.")
-                self.load_daemons()
-            elif providers:
-                name, export = providers[0]
+        if plugins is None:
+            return
+        failed = False
+        for name, plugin in list(plugins.active.items()):
+            if name not in plugins.active or not plugin.resource_provider:
+                continue
+            stack = ExitStack()
+            owned_keys = ()
+            try:
+                module, symbol = plugin.resource_provider.split(":")
+                factory = getattr(importlib.import_module(module), symbol)
+                supplied = stack.enter_context(factory())
+                if not isinstance(supplied, Mapping) or any(
+                    not isinstance(key, str) or not key for key in supplied
+                ):
+                    raise ValueError(
+                        "Resource bundle must map nonempty names to objects."
+                    )
+                supplied = dict(supplied)
+                duplicate = self.resources.keys() & supplied.keys()
+                if duplicate:
+                    raise ValueError(f"Duplicate resource names: {sorted(duplicate)}")
+                owned_keys = set(supplied)
+                self.resources.update(supplied)
+                self._resource_owners[name] = (owned_keys, stack)
+            except BaseException as error:
+                logger.exception("Could not create resources for plugin %s.", name)
+                self._resource_owners.pop(name, None)
+                for key in owned_keys:
+                    self.resources.pop(key, None)
                 try:
-                    module, symbol = export.split(":")
-                    factory = getattr(importlib.import_module(module), symbol)
-                    ring, native_ring, audio_ring = factory()
-                    return ring, native_ring, audio_ring
+                    stack.close()
                 except Exception:
                     logger.exception(
-                        "Could not create frame rings for plugin %s.", name
+                        "Could not clean up resources for plugin %s.", name
                     )
-                    plugins.block(name, "Frame ring provider failed; check the logs.")
-                    self.load_daemons()
-        return None, None, None
+                if not isinstance(error, Exception):
+                    raise
+                plugins.block(name, "Resource provider failed; check the logs.")
+                failed = True
+                self._prune_resources()
+        if failed:
+            self.load_daemons()
+            self._prune_resources()
+
+    def _release_resources(self, name):
+        keys, stack = self._resource_owners.pop(name)
+        for key in keys:
+            self.resources.pop(key, None)
+        try:
+            stack.close()
+        except Exception:
+            logger.exception("Could not clean up resources for plugin %s.", name)
+
+    def _prune_resources(self):
+        plugins = getattr(self.context, "plugins", None)
+        for name in reversed(list(self._resource_owners)):
+            if plugins is None or name not in plugins.active:
+                self._release_resources(name)
+
+    def _close_resources(self):
+        for name in reversed(list(self._resource_owners)):
+            self._release_resources(name)
 
     def _dependency_order(self, names=None):
         ordered, visiting, visited = [], set(), set()
@@ -459,15 +430,11 @@ class DMan:
             or not isinstance(text, (str, dict))
         ):
             raise ValueError("Invalid daemon notification.")
-        event_id = None
-        if isinstance(text, dict) and text.get("kind") == "cv.shiny":
-            event_id = text.get("event_id")
-            if (
-                source != "CVDaemon"
-                or not isinstance(event_id, str)
-                or not 1 <= len(event_id) <= 128
-            ):
-                raise ValueError("Invalid shiny notification.")
+        event_id = text.get("event_id") if isinstance(text, dict) else None
+        if event_id is not None:
+            if not isinstance(event_id, str) or not 1 <= len(event_id) <= 128:
+                raise ValueError("Invalid notification ID.")
+            event_id = (source, event_id)
             notices = self._notice_ids
             now = time.monotonic()
             while notices and next(iter(notices.values())) < now:
@@ -495,7 +462,9 @@ class DMan:
         section = getattr(cls, "CONFIG_SECTION", None)
         if section is None or not isinstance(changes, dict):
             raise ValueError("Invalid daemon configuration update.")
-        normalized = Config(changes).dict()
+        config = self.context.config
+        registry = config.registry if issubclass(type(config), Config) else {}
+        normalized = Config(changes, registry=registry).dict()
         if set(normalized) - {section}:
             raise ValueError("Daemon may only change its own configuration section.")
         self.context.config.update(changes)
@@ -516,65 +485,41 @@ class DMan:
     async def request(self, name, operation, *, timeout=10, **arguments):
         return await self._client.request(name, operation, timeout=timeout, **arguments)
 
+    async def request_versioned(
+        self, name, operation, version, /, *, timeout=10, **arguments
+    ):
+        return await self._client.request_versioned(
+            name, operation, version, timeout=timeout, **arguments
+        )
+
     async def configure(self, settings):
         """Apply a full configuration snapshot and report unavailable services."""
-        from cynthia.utils.config import Config
-        from cynthia.utils.streamcfg import parse_fps, parse_height, setting
-
         self._config_revision += 1
         revision = self._config_revision
         failures = {}
-        config = Config(settings)
-        for key, parser, owner in (
-            ("web_fps", parse_fps, "CYStream"),
-            ("web_height", parse_height, "CYStream"),
-            ("obs_fps", parse_fps, "OBSFeedDaemon"),
-            ("obs_height", parse_height, "OBSFeedDaemon"),
-        ):
-            try:
-                value = parser(config.get(key, setting(self.uns, key)))
-                if owner not in self.endpoints:
-                    setattr(self.uns, key, value)
-            except (TypeError, ValueError):
-                failures[key] = (
-                    "Invalid media setting; previous runtime value retained."
-                )
-
         applied = getattr(self, "_applied_settings", {})
-        for section, daemon, hot in (
-            ("obsfeed", "OBSFeedDaemon", {"fps", "height"}),
-            ("cystream", "CYStream", {"fps", "height"}),
-            ("cynx", "CyNXDaemon", set()),
-            ("nxbt", "NXBTDaemon", set()),
-            ("webrtc", "WebRTCDaemon", set()),
-            ("uvc", "UVCDaemon", {"freeze_seconds"}),
-            ("cv", "CVDaemon", set()),
-            ("audio", "AudioDaemon", set()),
-        ):
-            if daemon in self.endpoints:
+        for name, cls in getattr(self, "_DMan__loaded_daemons", {}).items():
+            if name in self.endpoints:
                 continue
-            previous = applied.get(daemon, settings)
+            section = getattr(cls, "CONFIG_SECTION", None)
+            if section is None:
+                continue
+            hot = getattr(cls, "HOT_CONFIG_KEYS", ())
+            previous = applied.get(name, settings)
             old = {k: v for k, v in previous.get(section, {}).items() if k not in hot}
             new = {k: v for k, v in settings.get(section, {}).items() if k not in hot}
             if old != new:
-                failures[daemon] = "restart required to apply boot-time settings."
-        previous = applied.get("CYStream", settings)
-        if "CYStream" not in self.endpoints and previous.get("obsfeed", {}).get(
-            "delay_ms"
-        ) != settings.get("obsfeed", {}).get("delay_ms"):
-            failures["CYStream"] = "restart required to apply OBS feed delay."
-        previous = applied.get("WebRTCDaemon", settings)
-        if "WebRTCDaemon" not in self.endpoints and previous.get("cystream", {}).get(
-            "delay_ms"
-        ) != settings.get("cystream", {}).get("delay_ms"):
-            failures["WebRTCDaemon"] = "restart required to apply browser video delay."
-        previous = applied.get("NXBTDaemon", settings)
-        if "NXBTDaemon" not in self.endpoints and previous.get("cynx", {}).get(
-            "auto_connect"
-        ) != settings.get("cynx", {}).get("auto_connect"):
-            failures["NXBTDaemon"] = (
-                "restart required to apply startup connection policy."
-            )
+                failures[name] = "restart required to apply boot-time settings."
+            for path in getattr(cls, "BOOT_CONFIG_PATHS", ()):
+                section, key = path.split(".", 1)
+                if previous.get(section, {}).get(key) != settings.get(section, {}).get(
+                    key
+                ):
+                    failures[name] = "restart required to apply boot-time settings."
+        for policy in self.manager_policies.values():
+            configure = getattr(policy, "configure", None)
+            if configure is not None:
+                configure(settings, failures)
 
         async def apply(name):
             try:
@@ -629,7 +574,7 @@ class DMan:
         stopping_all = daemons is None
         if stopping_all:
             self._shutting_down = True
-            self._guardian_capture_no_signal = None
+            self._guardian_health = {}
             daemons = list(self.__running_daemons.keys())
             # Stop service dependents before their dependencies.
             if hasattr(self, "_DMan__loaded_daemons"):
@@ -646,14 +591,9 @@ class DMan:
         self._intentional_stops.update(daemons)
         if hasattr(self, "_needs_restart"):
             self._needs_restart.difference_update(daemons)
-        if "CVDaemon" in daemons:
-            self._guardian_capture_no_signal = None
-        if stopping_all:
-            services = [
-                name
-                for name in daemons
-                if getattr(type(self.__running_daemons[name]), "IPC_SERVICE", False)
-            ]
+        self._guardian_health = {}
+        if len(daemons) > 1:
+            services = list(daemons)
             remaining = set(services)
             loaded = getattr(self, "_DMan__loaded_daemons", {})
             while remaining:
@@ -668,7 +608,11 @@ class DMan:
                         for other in remaining
                         if other != name
                     )
-                    and not (name == "CyNXDaemon" and "NXBTDaemon" in remaining)
+                    and not any(
+                        name in getattr(loaded.get(other), "STOP_BEFORE", ())
+                        for other in remaining
+                        if other != name
+                    )
                 ]
                 if not batch:
                     logger.error("Cannot determine safe daemon shutdown order.")
@@ -682,19 +626,15 @@ class DMan:
                         logger.error("Failed to stop daemon %s: %s", name, result)
                     remaining.remove(name)
                     daemons.remove(name)
-        if "NXBTDaemon" in daemons and "CyNXDaemon" in daemons:
-            # NXBT needs the transport alive for its final disconnect.
-            await self.stop_daemons(daemons=["NXBTDaemon"])
-            daemons.remove("NXBTDaemon")
         for _daemon in daemons:
-            if _daemon == "NXBTDaemon":
-                if getattr(type(self.__running_daemons[_daemon]), "IPC_SERVICE", False):
-                    try:
-                        await self.request(_daemon, "stop", timeout=15)
-                    except Exception:
-                        logger.warning("Controller stop IPC unavailable.")
-                else:
-                    self.__running_daemons[_daemon].stop()
+            policy = self.manager_policies.get(_daemon)
+            before_stop = getattr(policy, "before_stop", None)
+            if before_stop is not None:
+                try:
+                    async with asyncio.timeout(15):
+                        await before_stop()
+                except Exception:
+                    logger.exception("Daemon %s pre-stop policy failed.", _daemon)
             if getattr(type(self.__running_daemons[_daemon]), "IPC_SERVICE", False):
                 try:
                     await self.request(_daemon, "shutdown", timeout=2)
@@ -768,12 +708,7 @@ class DMan:
             if getattr(self, "_event_server", None) is not None:
                 await self._event_server.close()
                 self._event_server = None
-            if self.ring is not None:
-                self.ring.close(unlink=True)
-            if self.native_ring is not None:
-                self.native_ring.close(unlink=True)
-            if self.audio_ring is not None:
-                self.audio_ring.close()
+            self._close_resources()
             # Without this the shared-state manager process outlives the bot
             self.manager.shutdown()
             if hasattr(self, "_runtime"):
@@ -808,39 +743,23 @@ class DMan:
         return unexpected
 
     def stalled_daemons(self, now=None):
-        """Return names of live capture/CV daemons that stopped producing data."""
+        """Return workers that fail their declared heartbeat or health policy."""
         now = time.time() if now is None else now
         stalled = []
-        uvc = self.__running_daemons.get("UVCDaemon", None)
-        if (
-            uvc is not None
-            and self.ring is not None
-            and uvc.process.is_alive()
-            and uvc.ns.run
-        ):
-            last = getattr(uvc, "started_at", now)
-            last = max(last, self.ring.last_time_ns / 1e9)
-            if now - last > self.STALL_TIMEOUT:
-                stalled.append("UVCDaemon")
-        cv = self.__running_daemons.get("CVDaemon", None)
-        if cv is not None and cv.process.is_alive() and cv.ns.run:
-            beat = getattr(cv.ns, "heartbeat", None)
-            if beat is not None:
-                beat = max(beat, getattr(cv, "started_at", beat))
-                if now - beat > self.STALL_TIMEOUT:
-                    stalled.append("CVDaemon")
+        for policy in self.manager_policies.values():
+            check = getattr(policy, "stalled", None)
+            if check is not None:
+                stalled.extend(check(now))
         for name, daemon in self.__running_daemons.items():
             if (
-                (
-                    name in {"OBSDaemon", "TwitchDaemon"}
-                    or getattr(type(daemon), "MONITOR_HEARTBEAT", False)
-                )
+                getattr(type(daemon), "MONITOR_HEARTBEAT", False)
                 and daemon.process.is_alive()
                 and daemon.ns.run
             ):
                 beat = getattr(
                     daemon.ns, "heartbeat", getattr(daemon, "started_at", now)
                 )
+                beat = max(beat, getattr(daemon, "started_at", beat))
                 if now - beat > self.STALL_TIMEOUT:
                     stalled.append(name)
         for name, daemon in self.__running_daemons.items():
@@ -907,31 +826,24 @@ class DMan:
         return [dict(item) for item in getattr(self, "_guardian_snapshot", ())]
 
     @property
-    def guardian_capture_no_signal(self):
-        """Return the last CV no-signal decision, or None when unavailable."""
-        return getattr(self, "_guardian_capture_no_signal", None)
+    def guardian_health(self):
+        """Return the last proxy-free health snapshot contributed by plugins."""
+        return dict(getattr(self, "_guardian_health", {}))
 
-    def _update_capture_health(self, failures):
-        """Publish the existing CV score decision without proxy reads by the bot."""
-        self._guardian_capture_no_signal = None
-        try:
-            cv = self.__running_daemons.get("CVDaemon")
-            if (
-                cv is None
-                or "CVDaemon" in failures
-                or "CVDaemon" in self._contained
-                or "CVDaemon" in self._intentional_stops
-                or not cv.process.is_alive()
-                or not cv.ns.run
-            ):
-                return
-            scores = list(getattr(self.uns, "ssim_scores", None) or [])
-            if scores:
-                self._guardian_capture_no_signal = shows_no_signal(
-                    SimpleNamespace(ssim_scores=scores)
-                )
-        except Exception:
-            logger.exception("Could not update capture no-signal health.")
+    def _update_health(self, failures):
+        snapshot = {}
+        for name, policy in self.manager_policies.items():
+            health = getattr(policy, "health", None)
+            if health is None:
+                continue
+            try:
+                values = health(failures)
+                if set(values) & set(snapshot):
+                    raise ValueError("Duplicate plugin health keys.")
+                snapshot.update(values)
+            except Exception:
+                logger.exception("Could not update daemon %s health.", name)
+        self._guardian_health = snapshot
 
     def reset_daemon_failure(self, name):
         """Explicitly clear an incident and its retry history, without starting it."""
@@ -955,27 +867,17 @@ class DMan:
                 daemon.ns.run = False
             except Exception:
                 logger.exception("Could not signal daemon %s to stop.", name)
-        if name == "NXBTDaemon":
+        policy = self.manager_policies.get(name)
+        contain = getattr(policy, "contain", None)
+        if contain is not None:
             try:
-                result = await self.request(
-                    "CyNXDaemon", "command", command="stop", timeout=10
-                )
-                if not isinstance(result, dict) or not result.get("ok"):
-                    logger.error(
-                        "CyNX stop was not confirmed after NXBT failure: %s", result
-                    )
+                async with asyncio.timeout(getattr(policy, "CONTAIN_SECONDS", 15)):
+                    await contain()
             except Exception:
-                logger.exception("CyNX stop was not confirmed after NXBT failure.")
+                logger.exception("Daemon %s containment policy failed.", name)
         if daemon is None:
             return
         process = daemon.process
-        if process.is_alive() and name == "NXBTDaemon":
-            if getattr(type(daemon), "IPC_SERVICE", False):
-                try:
-                    await self.request(name, "shutdown", timeout=2)
-                except Exception:
-                    logger.warning("NXBT graceful shutdown was not confirmed.")
-            await asyncio.to_thread(process.join, 10)
         if process.is_alive():
             try:
                 process.terminate()
@@ -1043,8 +945,10 @@ class DMan:
         visit(name)
         return sorted(missing)
 
-    async def _attempt_recovery(self, name, *, frozen=False):
-        """Bound attempts until sustained health, including capture freeze repairs."""
+    async def _attempt_recovery(
+        self, name, *, persistent=False, operation=None, reason="daemon failure"
+    ):
+        """Bound recovery attempts, with optional plugin-supplied repair operations."""
         if (
             self._shutting_down
             or name in self._contained
@@ -1063,12 +967,10 @@ class DMan:
             return False
         now = time.monotonic()
         attempts = self._recovery_attempts.setdefault(name, [])
-        if not frozen:
+        if not persistent:
             attempts[:] = [t for t in attempts if now - t < self.RECOVERY_WINDOW]
         if len(attempts) >= self.RECOVERY_LIMIT:
-            await self._exhaust_daemon(
-                name, "capture frozen" if frozen else "daemon failure"
-            )
+            await self._exhaust_daemon(name, reason)
             return False
         if now - self._last_restart.get(name, -1e9) < self.RESTART_BACKOFF:
             return False
@@ -1078,15 +980,15 @@ class DMan:
         try:
             daemon = self.__running_daemons.get(name)
             if (
-                frozen
+                operation is not None
                 and daemon is not None
                 and getattr(type(daemon), "IPC_SERVICE", False)
             ):
                 try:
-                    await self.request(name, "recover", timeout=10)
+                    await self.request(name, operation, timeout=10)
                     return True
                 except Exception:
-                    logger.warning("Capture recovery IPC failed; restarting daemon.")
+                    logger.warning("Daemon repair IPC failed; restarting daemon.")
             if daemon is None:
                 self.run_daemons(daemons=[name])
                 return True
@@ -1105,7 +1007,7 @@ class DMan:
 
     async def _monitor_daemons_once(self):
         failures = set(self.reap_exited_daemons()) | set(self.stalled_daemons())
-        self._update_capture_health(failures)
+        self._update_health(failures)
         ignored = self._contained | self._intentional_stops
         self._needs_restart.update(failures - ignored)
         now = time.monotonic()
@@ -1117,8 +1019,9 @@ class DMan:
                 and daemon is not None
                 and daemon.process.is_alive()
                 and daemon.ns.run
-                and not (
-                    name == "UVCDaemon" and self.freeze_watch.frozen_at is not None
+                and (
+                    not hasattr(self.manager_policies.get(name), "healthy")
+                    or self.manager_policies[name].healthy()
                 )
             )
             if not healthy:
@@ -1131,7 +1034,7 @@ class DMan:
             if self._shutting_down or name in self._intentional_stops:
                 self._needs_restart.discard(name)
                 continue
-            if name not in self.RESTARTABLE and not getattr(
+            if not getattr(
                 getattr(self, "_DMan__loaded_daemons", {}).get(name),
                 "AUTO_RESTART",
                 False,
@@ -1152,19 +1055,23 @@ class DMan:
                 continue
             if await self._attempt_recovery(name):
                 self._needs_restart.discard(name)
-        if (
-            "UVCDaemon" not in self._needs_restart
-            and "UVCDaemon" not in self._contained
-        ):
-            await self.watch_capture_freeze()
+        for name, policy in self.manager_policies.items():
+            monitor = getattr(policy, "monitor", None)
+            if (
+                monitor is not None
+                and name not in self._needs_restart
+                and name not in ignored
+            ):
+                async with asyncio.timeout(30):
+                    await monitor()
         if getattr(self, "_pending_configuration", None):
             await self.retry_configuration()
 
     async def monitor_daemons(self):
-        """Recover allowlisted failures at most three times in five minutes.
+        """Recover explicitly opted-in failures at most three times in five minutes.
 
-        A capture freeze remains one incident until its picture moves again;
-        other retry histories reset after five minutes of observed health.
+        Plugin health policies may retain incidents until observed recovery;
+        retry histories reset after five minutes of observed health.
         Exhausted daemons stay contained until recovery or an explicit reset.
         Non-allowlisted failures are contained and reported without restarting;
         missing dependencies are left stopped without a reboot incident.
@@ -1175,68 +1082,9 @@ class DMan:
                 if not self._shutting_down:
                     await self._monitor_daemons_once()
             except Exception:
-                self._guardian_capture_no_signal = None
+                self._guardian_health = {}
                 logger.exception("Daemon monitor error.")
             await asyncio.sleep(1)
-
-    async def watch_capture_freeze(self, now=None):
-        """Reset the capture card when its picture stops changing, and tell the owner.
-
-        Returns the `FreezeWatch` event ("frozen", "recovered" or None).
-        """
-        now = time.time() if now is None else now
-        uvc = self.__running_daemons.get("UVCDaemon", None)
-        if uvc is None or self.ring is None or not uvc.process.is_alive():
-            return None
-        timeout = float(
-            self.context.config.get("capture_freeze_seconds", DEFAULT_FREEZE_SECONDS)
-        )
-        watch = self.freeze_watch
-        frozen_at = watch.frozen_at
-        # Stale frames are the stall check's job; only a moving clock counts here
-        stale = now - self.ring.last_time_ns / 1e9 > FREEZE_FRESH_SECONDS
-        event = watch.update(
-            self.ring.last_hash,
-            now,
-            timeout,
-            excused=stale or shows_no_signal(self.uns),
-        )
-        if event == "frozen":
-            frozen_for = describe_seconds(now - watch.frozen_at)
-            if (
-                len(self._recovery_attempts.get("UVCDaemon", ())) >= self.RECOVERY_LIMIT
-                or "UVCDaemon" in self._guardian_incidents
-            ):
-                logger.error("Capture remains frozen; local recovery is exhausted.")
-                await self._attempt_recovery("UVCDaemon", frozen=True)
-                return event
-            logger.error(
-                "Capture picture unchanged for %s while frames keep arriving; "
-                "resetting the capture card (attempt %d).",
-                frozen_for,
-                watch.attempts,
-            )
-            if watch.attempts == 1:
-                await self._notify(
-                    f"🧊 The capture picture has been frozen for {frozen_for} "
-                    "while frames kept arriving. Resetting the capture card.",
-                    alert=True,
-                )
-            elif watch.attempts == FREEZE_ESCALATE_ATTEMPTS:
-                await self._notify(
-                    f"🧊 The capture is still frozen after {watch.attempts} card "
-                    f"resets ({frozen_for}). Check the Switch and the HDMI cable; "
-                    "one further freeze will stop automatic resets.",
-                    alert=True,
-                )
-            await self._attempt_recovery("UVCDaemon", frozen=True)
-        elif event == "recovered":
-            logger.info("Capture picture is moving again.")
-            await self._notify(
-                "✅ The capture picture is moving again after "
-                f"{describe_seconds(now - frozen_at)}."
-            )
-        return event
 
     async def _notify(self, text, alert=False):
         """DM the owner through the bot, never letting a Discord error escape."""
@@ -1249,7 +1097,7 @@ class DMan:
 
     async def reload_daemon(self, name):
         """Stop one daemon, reload its module from disk and start it again."""
-        if name not in self.RELOADABLE:
+        if not getattr(self.loaded_daemons.get(name), "RELOADABLE", False):
             raise ValueError(f"Daemon `{name}` is not reloadable.")
         daemon_cls = self.__loaded_daemons.get(name, None)
         if daemon_cls is None:

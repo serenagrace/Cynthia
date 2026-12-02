@@ -13,6 +13,7 @@ import discord
 from discord.ext import commands
 
 from cynthia.daemons import DMan
+from cynthia.plugins import collect_plugin_state, run_plugin_hooks
 from cynthia.utils import Namespace
 from cynthia.utils.about import build_about_embed
 from cynthia.utils.db import Database
@@ -74,6 +75,7 @@ class Bot(commands.Bot):
         self._config_task = None
         self._state_task = None
         self.daemon_notice_handlers = NoticeHandlers()
+        self._cog_registrations = {}
         self._config_pending = None
         self._config_failures = None
         self.onexit = {}
@@ -195,6 +197,8 @@ class Bot(commands.Bot):
 
     async def load_cogs(self):
         """Discover and load cog extensions, logging individual failures."""
+        if not hasattr(self, "_cog_registrations"):
+            self._cog_registrations = {}
         cogs_pkg_path = "cynthia.bot.cogs"
         cogs_pkg = importlib.resources.files(cogs_pkg_path)
 
@@ -210,11 +214,33 @@ class Bot(commands.Bot):
                 cog in plugin.cogs for plugin in plugins.disabled.values()
             ):
                 continue
+            owner = (
+                next(
+                    (
+                        plugin.name
+                        for plugin in plugins.active.values()
+                        if cog in plugin.cogs
+                    ),
+                    None,
+                )
+                if plugins is not None
+                else None
+            )
+            tree = getattr(self, "tree", None)
+            snapshots = (
+                tree._snapshot_registries()
+                if owner is not None and tree is not None
+                else None
+            )
             try:
                 await self.load_extension(cog)
+                if snapshots is not None:
+                    self._cog_registrations[cog] = tree._registration_changes(snapshots)
                 _logger.info(f"  `{cog.removeprefix(cogs_pkg_path + '.')}`")
                 count += 1
             except Exception as e:
+                if snapshots is not None:
+                    tree._rollback_registrations(tree._registration_changes(snapshots))
                 _logger.error(f"  `{cog}`: failed: {e}")
                 if plugins is not None:
                     for plugin in list(plugins.active.values()):
@@ -236,12 +262,18 @@ class Bot(commands.Bot):
         if not plugins.disabled:
             return
         for plugin in reversed(list(plugins.disabled.values())):
+            tree = getattr(self, "tree", None)
+            if tree is not None and hasattr(tree, "remove_plugin"):
+                tree.remove_plugin(plugin.name)
             for cog in reversed(plugin.cogs):
                 if cog in self.extensions:
                     try:
                         await self.unload_extension(cog)
                     except Exception:
                         _logger.exception("Could not unload failed plugin cog %s.", cog)
+                changes = getattr(self, "_cog_registrations", {}).pop(cog, ())
+                if changes and tree is not None:
+                    tree._rollback_registrations(changes)
         names = {
             daemon
             for name in plugins.disabled
@@ -264,14 +296,44 @@ class Bot(commands.Bot):
                 self.discovered_cogs.extend(plugin.cogs)
         if extension not in self.discovered_cogs:
             return f"Unknown cog: {extension}"
+        owner = (
+            next(
+                (
+                    plugin.name
+                    for plugin in plugins.active.values()
+                    if extension in plugin.cogs
+                ),
+                None,
+            )
+            if plugins is not None
+            else None
+        )
+        tree = getattr(self, "tree", None)
+        tracked = getattr(self, "_cog_registrations", {})
+        previous = tracked.get(extension, ())
+        if owner is not None and tree is not None:
+            tree._rollback_registrations(previous)
+            snapshots = tree._snapshot_registries()
+        else:
+            snapshots = None
         try:
             if extension in self.extensions:
                 await self.reload_extension(extension)
             else:
                 await self.load_extension(extension)
         except Exception as e:
+            if snapshots is not None:
+                tree._rollback_registrations(tree._registration_changes(snapshots))
+                for registry, key, old, new, missing in previous:
+                    if registry.get(key, missing) is old:
+                        if new is missing:
+                            registry.pop(key, None)
+                        else:
+                            registry[key] = new
             _logger.error(f"Failed to reload cog `{extension}`: {e!r}")
             return repr(e)
+        if snapshots is not None:
+            tracked[extension] = tree._registration_changes(snapshots)
         self.loaded_cog_count = len(self.extensions)
         await self._sync_command_tree()
         return None
@@ -348,45 +410,9 @@ class Bot(commands.Bot):
                             content.get("kind")
                         )
                         if handler is not None:
-                            await handler(content)
+                            await handler(content, alert=event.get("alert", False))
                             continue
-                        if content.get("kind") == "cv.shiny":
-                            from cynthia.utils.preview import preview_file
-
-                            if content.pop("preview_stale", False):
-                                try:
-                                    preview = await self.dman.request(
-                                        "CVDaemon", "preview", timeout=10
-                                    )
-                                except Exception:
-                                    content["preview_stale"] = True
-                                    raise
-                                content.pop("artifact", None)
-                                content.pop("png", None)
-                                content.update(preview)
-                            try:
-                                async with asyncio.timeout(10):
-                                    async with preview_file(
-                                        self.dman, content
-                                    ) as stream:
-                                        image = discord.File(
-                                            stream, filename="frame.png"
-                                        )
-                                        try:
-                                            await self.messenger.msg_owner(
-                                                content["text"],
-                                                embed=discord.Embed.from_dict(
-                                                    content["embed"]
-                                                ),
-                                                file=image,
-                                                alert=event.get("alert", False),
-                                            )
-                                        finally:
-                                            image.close()
-                            except Exception:
-                                if content.get("artifact"):
-                                    content["preview_stale"] = True
-                                raise
+                        if "kind" in content:
                             continue
                         content = discord.Embed.from_dict(content)
                     async with asyncio.timeout(10):
@@ -403,11 +429,13 @@ class Bot(commands.Bot):
 
     async def publish_bot_state(self):
         while True:
-            self.dman.uns.bot_state = {
-                "started_at_ms": self.started_at_ms,
-                "status": self.vars.status.text,
-                "hunt": self.args.get("hunt", None),
-            }
+            self.dman.uns.bot_state = collect_plugin_state(
+                self,
+                {
+                    "started_at_ms": self.started_at_ms,
+                    "status": self.vars.status.text,
+                },
+            )
             await asyncio.sleep(3)
 
     def start_daemon_monitor(self):
@@ -425,6 +453,7 @@ class Bot(commands.Bot):
         await load_onmessage(self)
         _logger.notice("Ready.")
         await self.change_presence(status=discord.Status.online)
+        await run_plugin_hooks(self, "on_ready")
         if getattr(self, "plugins", None) is not None and not self._plugins_reported:
             self._plugins_reported = True
             from cynthia.views.plugins import report_plugins
@@ -636,12 +665,7 @@ class _DisabledDMan:
         """Initialize empty daemon state for test-mode operation."""
         self.running_daemons = {}
         self.loaded_daemons = {}
-        self.uns = SimpleNamespace(
-            nxbt_daemon_stop=False,
-            nxbt_connection_lost=False,
-            controller_notice="",
-            controller_error="",
-        )
+        self.uns = SimpleNamespace()
 
     async def stop_daemons(self):
         """Match the daemon manager shutdown API without starting daemons."""

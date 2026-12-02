@@ -88,6 +88,5 @@ listener's actions.
 - Drive-backed Discord logs and `OnMessage` rules use `cynthia.db`; saved rules
   load after the bot is ready and persist during cleanup.
 
-The package also includes optional game-reference commands. `/pokemon` and
-`/ev` require a `pokemonDB_dataset.csv` dataset in the drive and are disabled
-when it is absent.
+The CyCV plugin includes game-reference commands. `/pokemon` and
+`/ev` require a `pokemonDB_dataset.csv` dataset on the drive to return results.

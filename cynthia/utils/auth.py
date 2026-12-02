@@ -57,19 +57,6 @@ def privileged_only():
     return app_commands.check(predicate)
 
 
-def nxbt_permission():
-    """Require the NXBT permission for a command."""
-
-    async def predicate(interaction: discord.Interaction) -> bool:
-        """Check whether the interaction user has the NXBT permission."""
-        return _require(
-            interaction.client.perms_check(interaction, perm="nxbt"),
-            "You need the `nxbt` permission to use this command.",
-        )
-
-    return app_commands.check(predicate)
-
-
 def drive_permission():
     """Require the drive permission for a command."""
 
