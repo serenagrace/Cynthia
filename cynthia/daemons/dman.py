@@ -485,6 +485,13 @@ class DMan:
     async def request(self, name, operation, *, timeout=10, **arguments):
         return await self._client.request(name, operation, timeout=timeout, **arguments)
 
+    async def request_versioned(
+        self, name, operation, version, /, *, timeout=10, **arguments
+    ):
+        return await self._client.request_versioned(
+            name, operation, version, timeout=timeout, **arguments
+        )
+
     async def configure(self, settings):
         """Apply a full configuration snapshot and report unavailable services."""
         self._config_revision += 1

@@ -80,6 +80,27 @@ def normalize_config(values, registry=None):
     return result
 
 
+def validate_config(values, registry=None):
+    """Validate declared fields while leaving unknown keys untouched."""
+    types = {
+        "string": lambda value: isinstance(value, str),
+        "integer": lambda value: type(value) is int,
+        "number": lambda value: type(value) in (int, float),
+        "boolean": lambda value: type(value) is bool,
+        "object": lambda value: isinstance(value, Mapping),
+        "array": lambda value: isinstance(value, list),
+    }
+    for path, kind in (registry or {}).get("schemas", {}).items():
+        value = values
+        for part in path.split("."):
+            if not isinstance(value, Mapping) or part not in value:
+                break
+            value = value[part]
+        else:
+            if kind not in types or not types[kind](value):
+                raise ValueError(f"Configuration `{path}` must have type {kind}.")
+
+
 class Config(Namespace):
     """Namespace-compatible canonical mapping with mutation notifications.
 
@@ -90,11 +111,9 @@ class Config(Namespace):
 
     def __init__(self, values=None, registry=None):
         object.__setattr__(self, "_registry", deepcopy(registry or {}))
-        object.__setattr__(
-            self,
-            "_nspace_dict",
-            normalize_config({} if values is None else values, self._registry),
-        )
+        normalized = normalize_config({} if values is None else values, self._registry)
+        validate_config(normalized, self._registry)
+        object.__setattr__(self, "_nspace_dict", normalized)
         object.__setattr__(self, "_change_callback", None)
 
     def __getattribute__(self, name):
@@ -164,6 +183,7 @@ class Config(Namespace):
             replacement = replacement[part]
         updated = deepcopy(self._nspace_dict)
         _put(updated, path, replacement)
+        validate_config(updated, self._registry)
         self._nspace_dict = updated
         self._notify(path, self._lookup(path))
 
@@ -173,7 +193,9 @@ class Config(Namespace):
     def update(self, values):
         """Recursively merge a patch, retaining keys the patch does not mention."""
         normalized = normalize_config(values, self._registry)
-        self._nspace_dict = merge_config(self._nspace_dict, normalized)
+        updated = merge_config(self._nspace_dict, normalized)
+        validate_config(updated, self._registry)
+        self._nspace_dict = updated
         for key in normalized:
             self._notify(key, self._lookup(key))
 
@@ -185,6 +207,7 @@ class Config(Namespace):
         """
         previous = self._nspace_dict
         normalized = normalize_config(snapshot, self._registry)
+        validate_config(normalized, self._registry)
         self._nspace_dict = normalized
         for key in dict.fromkeys((*previous, *normalized)):
             if (

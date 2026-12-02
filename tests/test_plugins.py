@@ -38,6 +38,44 @@ def manifest(
     )
 
 
+def test_api_requirement_is_checked_without_importing_plugin(tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(manifest() + 'api_requires = ">=1.2,<2"\n')
+    with pytest.raises(PluginError, match="host provides"):
+        read_manifest(tmp_path, Plugin("sample", ""))
+    path.write_text(manifest() + 'api_requires = ">=1,<2"\n')
+    assert read_manifest(tmp_path, Plugin("sample", "")).api_requires == ">=1,<2"
+
+
+def test_optional_manifest_contracts_are_validated_and_survive_owner_handoff(tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        manifest()
+        + 'config_defaults = "{\\"sample\\": {}}"\n'
+        + 'config_schema = "{\\"sample.count\\": \\"integer\\"}"\n'
+        + 'config_version = 1\nconfig_migrations = ["sample.migrate:to_one"]\n'
+        + 'environment = ["SAMPLE_TOKEN"]\n'
+        + 'sensitive_environment = ["SAMPLE_TOKEN"]\n'
+        + 'sensitive_fields = ["sample.private"]\n'
+    )
+    plugin = read_manifest(tmp_path, Plugin("sample", ""))
+    manager = PluginManager(tmp_path / "plugins.toml")
+    manager.active["sample"] = plugin
+    before = manager.settings_registry()
+    manager._restore(manager._snapshot())
+    assert manager.settings_registry() == before
+    assert before["schemas"] == {"sample.count": "integer"}
+    assert before["migrations"]["sample"]["steps"] == ("sample.migrate:to_one",)
+    assert before["sensitive_environment"] == ["SAMPLE_TOKEN"]
+    path.write_text(
+        path.read_text().replace(
+            '["SAMPLE_TOKEN"]\nsensitive_fields', '["NOT_DECLARED"]\nsensitive_fields'
+        )
+    )
+    with pytest.raises(PluginError, match="must be declared"):
+        read_manifest(tmp_path, Plugin("sample", ""))
+
+
 def git(path, *args):
     return subprocess.run(
         ["git", "-C", str(path), *args],

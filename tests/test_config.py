@@ -454,3 +454,26 @@ def test_command_reports_runtime_acknowledgement_or_unavailability(failures):
         assert "unavailable/rejected for: WidgetDaemon" in text
     else:
         assert "acknowledged" in text
+
+
+def test_plugin_schema_validation_preserves_unknown_values_and_is_atomic():
+    from cynthia.utils.config import Config
+
+    registry = {"sections": ["sample"], "schemas": {"sample.count": "integer"}}
+    config = Config({"sample": {"count": 2, "unknown": "kept"}}, registry=registry)
+    with pytest.raises(ValueError, match="sample.count"):
+        config.set("sample.count", True)
+    assert config.dict() == {"sample": {"count": 2, "unknown": "kept"}}
+    with pytest.raises(ValueError, match="sample.count"):
+        config.update({"sample": {"count": "bad"}})
+    assert config.get("sample.unknown") == "kept"
+
+
+def test_declared_sensitive_fields_are_redacted_for_sections_and_exact_keys():
+    assert config_app._redact(
+        {"opaque": "hidden", "visible": "shown"}, "sample", ("sample.opaque",)
+    ) == {"opaque": "[redacted]", "visible": "shown"}
+    assert (
+        config_app._redact("hidden", "sample.opaque", ("sample.opaque",))
+        == "[redacted]"
+    )

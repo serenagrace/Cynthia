@@ -8,11 +8,14 @@ import time
 import uuid
 from contextlib import suppress
 
+from cynthia.utils.log import redact_text
+
 logger = logging.getLogger(__name__)
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 MAX_REQUESTS = 16
 MAX_SECONDS = 300
 VERSION = 1
+VERSIONED_PREFIX = "__cynthia_versioned__."
 
 
 class IPCError(Exception):
@@ -29,6 +32,14 @@ class DaemonTimeout(TimeoutError, IPCError):
 
 class DaemonOperationError(IPCError):
     """The peer rejected or failed an operation."""
+
+    def __init__(self, message, *, code="operation_failed"):
+        super().__init__(message)
+        self.code = code
+
+
+class DaemonIncompatible(DaemonOperationError):
+    """The peer does not provide the requested operation version."""
 
 
 def _encode(value):
@@ -87,6 +98,19 @@ class Client:
         self._retry_at = {}
         self._probing = set()
 
+    async def request_versioned(
+        self, peer, operation, version, /, *, timeout=10, **arguments
+    ):
+        """Request one exact operation version without falling back to an old server."""
+        if type(version) is not int or version < 1:
+            raise ValueError("Operation version must be a positive integer.")
+        return await self.request(
+            peer,
+            f"{VERSIONED_PREFIX}{version}.{operation}",
+            timeout=timeout,
+            **arguments,
+        )
+
     async def request(self, peer, operation, *, timeout=10, **arguments):
         """Send an operation once; a timeout leaves its outcome uncertain."""
         path = self.endpoints.get(peer)
@@ -113,16 +137,14 @@ class Client:
                 reader, writer = await asyncio.open_unix_connection(
                     path, limit=MAX_MESSAGE_BYTES
                 )
-                await send(
-                    writer,
-                    {
-                        "version": VERSION,
-                        "id": request_id,
-                        "operation": operation,
-                        "arguments": arguments,
-                        "timeout": timeout,
-                    },
-                )
+                request = {
+                    "version": VERSION,
+                    "id": request_id,
+                    "operation": operation,
+                    "arguments": arguments,
+                    "timeout": timeout,
+                }
+                await send(writer, request)
                 reply = await receive(reader)
                 if (
                     reply.get("id") != request_id
@@ -134,7 +156,13 @@ class Client:
                     raise DaemonOperationError("Invalid daemon response.")
                 self._retry_at.pop(peer, None)
                 if not reply["ok"]:
-                    raise DaemonOperationError(reply.get("error", "Operation failed."))
+                    code = reply.get("code", "operation_failed")
+                    error_type = (
+                        DaemonIncompatible
+                        if code == "incompatible"
+                        else DaemonOperationError
+                    )
+                    raise error_type(reply.get("error", "Operation failed."), code=code)
                 return reply.get("result")
         except TimeoutError as exc:
             self._retry_at[peer] = time.monotonic() + self.backoff
@@ -156,9 +184,19 @@ class Client:
 class Server:
     """Dispatch an explicit operation registry; never execute arbitrary attributes."""
 
-    def __init__(self, path, operations, *, max_requests=MAX_REQUESTS):
+    def __init__(
+        self, path, operations, *, max_requests=MAX_REQUESTS, operation_versions=None
+    ):
         self.path = path
         self.operations = dict(operations)
+        if any(name.startswith(VERSIONED_PREFIX) for name in self.operations):
+            raise ValueError("The versioned operation namespace is reserved.")
+        self.operation_versions = dict(operation_versions or {})
+        if any(
+            name not in self.operations or type(version) is not int or version < 1
+            for name, version in self.operation_versions.items()
+        ):
+            raise ValueError("Operation versions must name registered operations.")
         self.max_requests = max_requests
         self.instance = uuid.uuid4().hex
         self._tasks = set()
@@ -197,6 +235,19 @@ class Server:
                 or not 0 < budget <= MAX_SECONDS
             ):
                 raise DaemonOperationError("Invalid daemon request.")
+            if operation.startswith(VERSIONED_PREFIX):
+                version_text, separator, operation = operation.removeprefix(
+                    VERSIONED_PREFIX
+                ).partition(".")
+                if (
+                    not separator
+                    or not version_text.isascii()
+                    or not version_text.isdecimal()
+                    or int(version_text) != self.operation_versions.get(operation)
+                ):
+                    raise DaemonIncompatible(
+                        f"Unsupported version for operation {operation}."
+                    )
             handler = self.operations.get(operation)
             if handler is None:
                 raise DaemonOperationError(f"Unsupported operation: {operation}.")
@@ -226,8 +277,17 @@ class Server:
                             "id": request_id,
                             "instance": self.instance,
                             "ok": False,
+                            "code": (
+                                "incompatible"
+                                if isinstance(exc, DaemonIncompatible)
+                                else (
+                                    "unavailable"
+                                    if isinstance(exc, DaemonUnavailable)
+                                    else "operation_failed"
+                                )
+                            ),
                             "error": (
-                                str(exc)
+                                redact_text(str(exc))
                                 if isinstance(exc, IPCError)
                                 else f"{type(exc).__name__}: daemon operation failed."
                             ),

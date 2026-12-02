@@ -4,6 +4,7 @@ import threading
 
 from cynthia.utils import Namespace
 from cynthia.utils.config import Config
+from cynthia.utils.log import register_sensitive_values
 
 from .app_info import get_app_info
 from .config import ConfigLoader
@@ -27,6 +28,14 @@ class Context:
             **{name: None for name in registry.get("environment", ())},
         }
         self.env = Namespace(EnvLoader(".env", env_defaults)())
+        register_sensitive_values(
+            self.env.get(name)
+            for name in (
+                "DISCORD_BOT_TOKEN",
+                "OTP_SECRET",
+                *registry.get("sensitive_environment", ()),
+            )
+        )
         self.config = Config(self.configloader(), registry=registry)
         # DRIVE_PATH from the environment wins over `drive_path` in config.yaml
         self.drive_path = self.env.get("DRIVE_PATH", None) or self.config.get(

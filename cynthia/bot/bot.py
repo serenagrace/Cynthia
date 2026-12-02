@@ -75,6 +75,7 @@ class Bot(commands.Bot):
         self._config_task = None
         self._state_task = None
         self.daemon_notice_handlers = NoticeHandlers()
+        self._cog_registrations = {}
         self._config_pending = None
         self._config_failures = None
         self.onexit = {}
@@ -196,6 +197,8 @@ class Bot(commands.Bot):
 
     async def load_cogs(self):
         """Discover and load cog extensions, logging individual failures."""
+        if not hasattr(self, "_cog_registrations"):
+            self._cog_registrations = {}
         cogs_pkg_path = "cynthia.bot.cogs"
         cogs_pkg = importlib.resources.files(cogs_pkg_path)
 
@@ -211,11 +214,33 @@ class Bot(commands.Bot):
                 cog in plugin.cogs for plugin in plugins.disabled.values()
             ):
                 continue
+            owner = (
+                next(
+                    (
+                        plugin.name
+                        for plugin in plugins.active.values()
+                        if cog in plugin.cogs
+                    ),
+                    None,
+                )
+                if plugins is not None
+                else None
+            )
+            tree = getattr(self, "tree", None)
+            snapshots = (
+                tree._snapshot_registries()
+                if owner is not None and tree is not None
+                else None
+            )
             try:
                 await self.load_extension(cog)
+                if snapshots is not None:
+                    self._cog_registrations[cog] = tree._registration_changes(snapshots)
                 _logger.info(f"  `{cog.removeprefix(cogs_pkg_path + '.')}`")
                 count += 1
             except Exception as e:
+                if snapshots is not None:
+                    tree._rollback_registrations(tree._registration_changes(snapshots))
                 _logger.error(f"  `{cog}`: failed: {e}")
                 if plugins is not None:
                     for plugin in list(plugins.active.values()):
@@ -237,12 +262,18 @@ class Bot(commands.Bot):
         if not plugins.disabled:
             return
         for plugin in reversed(list(plugins.disabled.values())):
+            tree = getattr(self, "tree", None)
+            if tree is not None and hasattr(tree, "remove_plugin"):
+                tree.remove_plugin(plugin.name)
             for cog in reversed(plugin.cogs):
                 if cog in self.extensions:
                     try:
                         await self.unload_extension(cog)
                     except Exception:
                         _logger.exception("Could not unload failed plugin cog %s.", cog)
+                changes = getattr(self, "_cog_registrations", {}).pop(cog, ())
+                if changes and tree is not None:
+                    tree._rollback_registrations(changes)
         names = {
             daemon
             for name in plugins.disabled
@@ -265,14 +296,44 @@ class Bot(commands.Bot):
                 self.discovered_cogs.extend(plugin.cogs)
         if extension not in self.discovered_cogs:
             return f"Unknown cog: {extension}"
+        owner = (
+            next(
+                (
+                    plugin.name
+                    for plugin in plugins.active.values()
+                    if extension in plugin.cogs
+                ),
+                None,
+            )
+            if plugins is not None
+            else None
+        )
+        tree = getattr(self, "tree", None)
+        tracked = getattr(self, "_cog_registrations", {})
+        previous = tracked.get(extension, ())
+        if owner is not None and tree is not None:
+            tree._rollback_registrations(previous)
+            snapshots = tree._snapshot_registries()
+        else:
+            snapshots = None
         try:
             if extension in self.extensions:
                 await self.reload_extension(extension)
             else:
                 await self.load_extension(extension)
         except Exception as e:
+            if snapshots is not None:
+                tree._rollback_registrations(tree._registration_changes(snapshots))
+                for registry, key, old, new, missing in previous:
+                    if registry.get(key, missing) is old:
+                        if new is missing:
+                            registry.pop(key, None)
+                        else:
+                            registry[key] = new
             _logger.error(f"Failed to reload cog `{extension}`: {e!r}")
             return repr(e)
+        if snapshots is not None:
+            tracked[extension] = tree._registration_changes(snapshots)
         self.loaded_cog_count = len(self.extensions)
         await self._sync_command_tree()
         return None

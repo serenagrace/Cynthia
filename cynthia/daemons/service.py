@@ -64,6 +64,14 @@ class ServiceContext:
         """Send one bounded request to a named peer without replaying it."""
         return await self.client.request(peer, operation, timeout=timeout, **arguments)
 
+    async def request_versioned(
+        self, peer, operation, version, /, *, timeout=10, **arguments
+    ):
+        """Request an exact peer operation version."""
+        return await self.client.request_versioned(
+            peer, operation, version, timeout=timeout, **arguments
+        )
+
     async def notify(self, text, alert=False):
         """Queue a notification or send it to the bot through IPC."""
         if self.notifications is not None:
@@ -98,6 +106,7 @@ class ServiceDaemon(Daemon):
     CONFIG_SECTION = None
     REQUIRES = ()
     IPC_SERVICE = True
+    OPERATION_VERSIONS = {}
 
     def __init__(self, dman):
         super().__init__(dman)
@@ -154,9 +163,17 @@ class ServiceDaemon(Daemon):
                 "shutdown": self.request_shutdown,
             }
         )
+        if "health" not in operations:
+            operations["health"] = self.health
+        if self.OPERATION_VERSIONS:
+            if "capabilities" in operations:
+                raise ValueError("The capabilities operation is reserved.")
+            operations["capabilities"] = self.capabilities
         path = Path(self._endpoints[type(self).__name__])
         path.unlink(missing_ok=True)
-        server = Server(str(path), operations)
+        server = Server(
+            str(path), operations, operation_versions=self.OPERATION_VERSIONS
+        )
         await server.start()
         worker = asyncio.create_task(self.run())
         try:
@@ -195,6 +212,19 @@ class ServiceDaemon(Daemon):
     async def ready(self):
         """Report service initialization readiness, not external connectivity."""
         return {"ready": True, "daemon": type(self).__name__}
+
+    async def capabilities(self):
+        """Report explicitly versioned operations."""
+        return {"operations": dict(self.OPERATION_VERSIONS)}
+
+    async def health(self):
+        """Report service readiness without guessing external connectivity."""
+        return {
+            "liveness": "alive",
+            "readiness": "ready",
+            "connectivity": "unknown",
+            "condition": "unknown",
+        }
 
     async def configure(self, settings, revision=0):
         """Apply a complete configuration snapshot unless its revision is stale."""

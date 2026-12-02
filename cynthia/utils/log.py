@@ -11,6 +11,7 @@ import logging.handlers
 import os
 import re
 import sys
+from copy import deepcopy
 
 RESET = "\033[0m"
 DIM = "\033[2m"
@@ -50,6 +51,36 @@ VERBOSE_LOGGERS = set()
 LOG_FILE = "cynthia.log"
 LOG_FILE_MAX_BYTES = 20 * 1024 * 1024
 LOG_FILE_BACKUPS = 10
+_SENSITIVE_VALUES = set()
+
+
+def register_sensitive_values(values):
+    """Redact declared secret values in Cynthia's own log formatters."""
+    _SENSITIVE_VALUES.update(
+        value for value in values if isinstance(value, str) and value
+    )
+
+
+def redact_text(text):
+    for value in sorted(_SENSITIVE_VALUES, key=len, reverse=True):
+        text = text.replace(value, "[REDACTED]")
+    return text
+
+
+def redact_fields(values, paths):
+    """Return a copy with explicitly declared dotted fields masked."""
+    result = deepcopy(values)
+    for path in paths:
+        parts = path.split(".")
+        current = result
+        for part in parts[:-1]:
+            if not isinstance(current, dict) or part not in current:
+                break
+            current = current[part]
+        else:
+            if isinstance(current, dict) and parts[-1] in current:
+                current[parts[-1]] = "[REDACTED]"
+    return result
 
 
 class ColorFormatter(logging.Formatter):
@@ -70,6 +101,7 @@ class ColorFormatter(logging.Formatter):
             message = f"{message}\n{record.exc_text}"
         if record.stack_info:
             message = f"{message}\n{self.formatStack(record.stack_info)}"
+        message = redact_text(message)
         time = self.formatTime(record, self.time_format)
         name = record.name.removeprefix("cynthia.")
         if record.levelno >= logging.WARNING and record.funcName not in (

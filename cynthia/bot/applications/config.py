@@ -8,12 +8,14 @@ import yaml
 from discord import app_commands
 
 from cynthia.utils.auth import is_owner
+from cynthia.utils.config import Config, canonical_key
 
 
-def _redact(value, key=""):
+def _redact(value, key="", sensitive=()):
     name = key.lower().split(".")[-1]
     if (
-        name
+        key in sensitive
+        or name
         in (
             "token",
             "tokens",
@@ -30,9 +32,12 @@ def _redact(value, key=""):
     ):
         return "[redacted]"
     if isinstance(value, dict):
-        return {k: _redact(v, str(k)) for k, v in value.items()}
+        return {
+            k: _redact(v, f"{key}.{k}" if key else str(k), sensitive)
+            for k, v in value.items()
+        }
     if isinstance(value, list):
-        return [_redact(v) for v in value]
+        return [_redact(v, key, sensitive) for v in value]
     return value
 
 
@@ -101,7 +106,12 @@ async def cget(interaction: discord.Interaction, key: str):
             f"Invalid key `{key}` not found in config.", ephemeral=True
         )
     else:
-        text = yaml.safe_dump(_redact(value, key), sort_keys=False).strip()
+        config = interaction.client.config
+        registry = config.registry if issubclass(type(config), Config) else {}
+        path = canonical_key(key, registry)
+        text = yaml.safe_dump(
+            _redact(value, path, registry.get("sensitive_fields", ())), sort_keys=False
+        ).strip()
         await interaction.response.send_message(
             text[:1900], ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )

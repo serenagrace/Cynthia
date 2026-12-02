@@ -233,6 +233,85 @@ in API 1. Put Python package requirements in `[project].dependencies`.
 Plugin project names must not collide with Cynthia, another configured plugin,
 or an already installed unrelated distribution.
 
+### Compatibility and contracts
+
+`api = 1` is the plugin contract major version, separate from the Python package
+version. The host currently provides contract version `1.1`. Optional
+`api_requires = ">=1.1,<2"` declares compatible contract versions and is
+checked before plugin imports or installation. Omitting it means `>=1,<2`.
+Changes that invalidate an existing contract require a new major API; additive
+features increment the minor version. Declare a minimum minor version when
+using an interface introduced later. The optional schema, migration,
+redaction, health, conformance, and versioned IPC interfaces below require
+contract 1.1. The package's Cynthia dependency must
+also name a compatible host release; the API constraint does not replace it.
+
+Run `python -m cynthia.plugin_conformance /path/to/checkout` after installing the
+plugin in the current environment. It checks metadata, installed version,
+default configuration and exported symbols without starting services. It
+imports plugin code and therefore must only be run on trusted plugins. Plugin
+tests still need to exercise startup, shutdown, failures and packaged assets.
+Run the manually triggered **Plugin candidates** workflow against a core
+candidate and a common plugin branch or tag to test the coordinated set.
+Plugin release CI should separately test published Cynthia release tags.
+
+Application and cog loads track changes to the shared notice and message-action
+registries, and remove plugin commands and tracked changes on failure or
+deactivation. WebHost removes routes when the active set changes; cog extension
+unload and daemon shutdown use their normal lifecycle. Plugins remain responsible
+for cleaning up external resources, tasks, and any untracked side effects. These
+mechanisms are not a sandbox.
+
+### Optional configuration schema and migrations
+
+Declare `config_schema` as JSON text mapping dotted fields in owned sections to
+`string`, `integer`, `number`, `boolean`, `object`, or `array`. Fields are
+optional; unknown keys remain intact. Declared fields are checked after load
+and before runtime mutations, which fail atomically on invalid values.
+
+For versioned migrations, declare `config_version = 1` and
+`config_migrations = ["package.module:migrate_to_1"]`. Include one synchronous
+function for every version from zero. Each receives an isolated mapping of
+owned sections and returns a patch restricted to those sections. Patches merge
+without deleting unknown values. Functions must be deterministic and idempotent:
+if Cynthia stops before saving configuration, they run again. Successful
+versions are saved in `_plugin_config_versions` with the configuration at
+shutdown. A future configuration version is rejected rather than downgraded.
+Back up configuration and use the matching plugin versions for rollback.
+
+### Optional health and versioned IPC
+
+`ServiceDaemon` exposes `health` with `liveness`, `readiness`, `connectivity`,
+and `condition`; its default reports connectivity and condition as `unknown`.
+Plugins may override it with honest values, using `alive`/`dead`,
+`ready`/`not_ready`/`unknown`, `connected`/`disconnected`/`unknown`, and
+`healthy`/`degraded`/`failed`/`unknown`, respectively. Liveness does not imply
+external connectivity. Existing `status` and `ready` operations are unchanged.
+
+Declare `OPERATION_VERSIONS = {"example.read": 1}` on a service to expose a
+`capabilities` operation and its versioned operations. Call
+`request_versioned(peer, "example.read", 1)` to require that exact
+version. Versioned requests use a reserved operation namespace, so older
+servers reject them instead of silently running an unversioned operation.
+An incompatible version raises `DaemonIncompatible`; connection unavailability
+raises `DaemonUnavailable`. A rejected operation raises `DaemonOperationError`
+with `code` set to `unavailable` or `operation_failed`. Timeouts raise
+`DaemonTimeout` and leave the outcome uncertain. Never automatically replay a
+timed-out mutation. For events, use
+namespaced event names with an explicit version (for example `example.changed.v1`)
+and ignore unknown versions.
+
+### Sensitive metadata
+
+Declare `sensitive_environment = ["EXAMPLE_TOKEN"]` as a subset of
+`environment`, and optionally `sensitive_fields = ["example.private_id"]`
+for fields that must be masked in `/cget`. Declared environment values and
+core bot credentials are masked in Cynthia's own console/file log formatter,
+including tracebacks and IPC error messages. This is best-effort exact-value
+redaction, not a guarantee against transformed secrets, third-party handlers,
+or malicious plugins. Do not put secrets in configuration or drive files:
+use the working-directory environment instead.
+
 Optional `files` entries are regular files in the plugin checkout under `bin/`
 or `deploy/`. On installation and approved updates, the plugin manager copies
 them to the same relative paths beside `plugins.toml`, retaining permissions.

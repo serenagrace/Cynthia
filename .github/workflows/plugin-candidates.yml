@@ -1,0 +1,56 @@
+name: Plugin candidates
+
+on:
+  workflow_dispatch:
+    inputs:
+      plugin_ref:
+        description: Common branch or tag for the ten candidate plugin repositories
+        required: true
+        default: master
+
+permissions:
+  contents: read
+
+jobs:
+  candidate-set:
+    runs-on: ubuntu-latest
+    env:
+      PLUGIN_REF: ${{ inputs.plugin_ref }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install system dependencies
+        run: |
+          sudo sed -i '\|azure\.archive\.ubuntu\.com/ubuntu|d' /etc/apt/apt-mirrors.txt
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg libdbus-1-dev libglib2.0-dev pkg-config
+      - name: Check out candidate plugins
+        run: |
+          for name in cycapture cystream cynthia-obs cynthia-twitch cycv cynx cyapi cyllm cymod cydj; do
+            git clone --branch "$PLUGIN_REF" --single-branch "https://github.com/serenagrace/$name.git" ".candidate/$name"
+          done
+      - name: Install candidate set
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          python -m pip install .candidate/cycapture .candidate/cystream .candidate/cynthia-obs \
+            .candidate/cynthia-twitch ".candidate/cycv[cpu]" .candidate/cynx \
+            .candidate/cyapi .candidate/cyllm .candidate/cymod .candidate/cydj
+          python -m pip check
+      - name: Check installed plugin contracts
+        run: |
+          for name in cycapture cystream cynthia-obs cynthia-twitch cycv cynx cyapi cyllm cymod cydj; do
+            python -m cynthia.plugin_conformance ".candidate/$name"
+          done
+      - name: Test candidate set
+        env:
+          PYTHONPATH: ${{ github.workspace }}/.candidate/cynthia-obs/tests
+        run: |
+          python -m pytest -q -m "not discord_live" --import-mode=importlib \
+            tests .candidate/cycapture/tests .candidate/cystream/tests \
+            .candidate/cynthia-obs/tests .candidate/cynthia-twitch/tests \
+            .candidate/cycv/tests .candidate/cynx/tests .candidate/cyapi/tests \
+            .candidate/cyllm/tests .candidate/cymod/tests .candidate/cydj/tests

@@ -129,3 +129,37 @@ def test_daemon_crash_is_logged(caplog):
     assert exit_info.value.code == 1
     assert "_crash` crashed" in caplog.text
     assert "capture exploded" in caplog.text
+
+
+def test_declared_secrets_redact_messages_tracebacks_and_structured_fields():
+    import logging
+
+    from cynthia.utils import log
+
+    secret = "sample-secret-for-redaction"
+    log.register_sensitive_values([secret])
+    try:
+        try:
+            raise ValueError(f"failure {secret}")
+        except ValueError:
+            import sys
+
+            record = logging.LogRecord(
+                "example",
+                logging.ERROR,
+                __file__,
+                1,
+                "token %s",
+                (secret,),
+                sys.exc_info(),
+            )
+        output = log.ColorFormatter(color=False).format(record)
+        assert secret not in output
+        assert output.count("[REDACTED]") == 2
+        values = {"plugin": {"password": secret, "visible": 4}}
+        assert log.redact_fields(values, ["plugin.password"]) == {
+            "plugin": {"password": "[REDACTED]", "visible": 4}
+        }
+        assert values["plugin"]["password"] == secret
+    finally:
+        log._SENSITIVE_VALUES.discard(secret)

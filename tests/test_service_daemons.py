@@ -501,3 +501,15 @@ def test_manager_does_not_write_owned_media_controls_before_ipc():
         assert (dman.uns.obs_fps, dman.uns.obs_height) == (30, 720)
 
     asyncio.run(run())
+
+
+def test_default_health_does_not_claim_connectivity_or_feature_health():
+    from cynthia.daemons.service import ServiceDaemon
+
+    daemon = ServiceDaemon.__new__(ServiceDaemon)
+    assert asyncio.run(daemon.health()) == {
+        "liveness": "alive",
+        "readiness": "ready",
+        "connectivity": "unknown",
+        "condition": "unknown",
+    }

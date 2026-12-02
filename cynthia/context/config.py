@@ -2,12 +2,14 @@
 Config Loader and handler.
 """
 
+import importlib
+from copy import deepcopy
 from pathlib import Path
 
 import yaml
 
 from cynthia.utils.atomic import atomic_write
-from cynthia.utils.config import merge_config, normalize_config
+from cynthia.utils.config import merge_config, normalize_config, validate_config
 
 from .defaults import Defaults
 
@@ -29,10 +31,47 @@ class ConfigLoader:
         overrides = normalize_config(
             {} if self._file_config is None else self._file_config, self.registry
         )
+        migrations = self.registry.get("migrations", {})
+        if migrations:
+            versions = overrides.get("_plugin_config_versions", {})
+            if not isinstance(versions, dict):
+                raise ValueError("Plugin configuration versions must be a mapping.")
+            versions = dict(versions)
+            for name, declaration in migrations.items():
+                version = versions.get(name, 0)
+                target = declaration["version"]
+                if type(version) is not int or version < 0 or version > target:
+                    raise ValueError(
+                        f"Unsupported configuration version for plugin {name}."
+                    )
+                for entry in declaration["steps"][version:target]:
+                    module, symbol = entry.split(":")
+                    patch = getattr(importlib.import_module(module), symbol)(
+                        deepcopy(
+                            {
+                                key: overrides.get(key, {})
+                                for key in declaration["sections"]
+                            }
+                        )
+                    )
+                    if (
+                        not isinstance(patch, dict)
+                        or set(patch) - set(declaration["sections"])
+                        or any(not isinstance(value, dict) for value in patch.values())
+                    ):
+                        raise ValueError(
+                            f"Invalid configuration migration for plugin {name}."
+                        )
+                    overrides = merge_config(overrides, patch)
+                    version += 1
+                versions[name] = version
+            overrides["_plugin_config_versions"] = versions
         defaults = merge_config(
             Defaults.config.dict(), self.registry.get("defaults", {})
         )
-        return merge_config(defaults, overrides)
+        merged = merge_config(defaults, overrides)
+        validate_config(merged, self.registry)
+        return merged
 
     def __call__(self):
         """Return the cached configuration, loading it on first access."""
@@ -43,6 +82,7 @@ class ConfigLoader:
     def save(self, updated_config):
         """Write updated configuration when it differs from the loaded file."""
         updated_config = normalize_config(updated_config, self.registry)
+        validate_config(updated_config, self.registry)
         if not hasattr(self, "_file_config"):
             self()
         if self._file_config != updated_config:

@@ -33,6 +33,7 @@ REPOSITORY = re.compile(
 )
 MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 COMMIT = re.compile(r"[0-9a-f]{40,64}")
+PLUGIN_API_VERSION = Version("1.1")
 
 
 class PluginError(RuntimeError):
@@ -66,6 +67,12 @@ class Plugin:
     config_prefixes: dict = field(default_factory=dict)
     environment: tuple = ()
     permissions: tuple = ()
+    api_requires: str = ">=1,<2"
+    sensitive_environment: tuple = ()
+    sensitive_fields: tuple = ()
+    config_schema: dict = field(default_factory=dict)
+    config_version: int = 0
+    config_migrations: tuple = ()
 
 
 def _strings(value, label):
@@ -118,6 +125,13 @@ def read_manifest(source, plugin):
             or meta["name"] != plugin.name
         ):
             raise PluginError("Plugin name or API version does not match.")
+        api_requires = meta.get("api_requires", ">=1,<2")
+        if not isinstance(api_requires, str) or not api_requires:
+            raise PluginError("Plugin API requirement must be a version specifier.")
+        if not SpecifierSet(api_requires).contains(PLUGIN_API_VERSION):
+            raise PluginError(
+                f"Plugin requires API {api_requires}; host provides {PLUGIN_API_VERSION}."
+            )
         name, version = project["name"], project["version"]
         if not isinstance(name, str) or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9_.-]*", name
@@ -189,6 +203,9 @@ def read_manifest(source, plugin):
             if not path.is_file():
                 raise PluginError(f"Plugin file does not exist: {relative}")
         defaults = json.loads(meta.get("config_defaults", "{}"))
+        schema = json.loads(meta.get("config_schema", "{}"))
+        config_version = meta.get("config_version", 0)
+        migrations = _strings(meta.get("config_migrations", []), "config_migrations")
         aliases = meta.get("config_aliases", {})
         prefixes = meta.get("config_prefixes", {})
         if not isinstance(defaults, dict) or any(
@@ -198,6 +215,27 @@ def read_manifest(source, plugin):
             for key, value in defaults.items()
         ):
             raise PluginError("Config defaults must contain named mapping sections.")
+        if not isinstance(schema, dict) or any(
+            not isinstance(path, str)
+            or not MODULE.fullmatch(path)
+            or path.split(".")[0] not in defaults
+            or kind not in ("string", "integer", "number", "boolean", "object", "array")
+            for path, kind in schema.items()
+        ):
+            raise PluginError("Invalid config schema.")
+        if type(config_version) is not int or config_version < 0:
+            raise PluginError("Config version must be a non-negative integer.")
+        if len(migrations) != config_version:
+            raise PluginError("Config migrations must cover every version from zero.")
+        for entry in migrations:
+            module, separator, symbol = entry.partition(":")
+            if (
+                not MODULE.fullmatch(module)
+                or module.split(".")[0] == "cynthia"
+                or not separator
+                or not symbol.isidentifier()
+            ):
+                raise PluginError(f"Invalid config migration: {entry}")
         for label, mapping in (
             ("config_aliases", aliases),
             ("config_prefixes", prefixes),
@@ -213,10 +251,22 @@ def read_manifest(source, plugin):
                 raise PluginError(f"Invalid {label}.")
         environment = _strings(meta.get("environment", []), "environment")
         permissions = _strings(meta.get("permissions", []), "permissions")
+        sensitive_environment = _strings(
+            meta.get("sensitive_environment", []), "sensitive_environment"
+        )
+        sensitive_fields = _strings(
+            meta.get("sensitive_fields", []), "sensitive_fields"
+        )
         if any(not re.fullmatch(r"[A-Z][A-Z0-9_]*", name) for name in environment):
             raise PluginError("Invalid environment name.")
         if any(not IDENTIFIER.fullmatch(name) for name in permissions):
             raise PluginError("Invalid permission name.")
+        if not set(sensitive_environment) <= set(environment):
+            raise PluginError(
+                "Sensitive environment names must be declared in environment."
+            )
+        if any(not MODULE.fullmatch(name) for name in sensitive_fields):
+            raise PluginError("Sensitive fields must be dotted identifiers.")
         return Plugin(
             plugin.name,
             plugin.repository,
@@ -232,6 +282,12 @@ def read_manifest(source, plugin):
             config_prefixes=prefixes,
             environment=environment,
             permissions=permissions,
+            api_requires=api_requires,
+            sensitive_environment=sensitive_environment,
+            sensitive_fields=sensitive_fields,
+            config_schema=schema,
+            config_version=config_version,
+            config_migrations=migrations,
             **exports,
         )
     except (KeyError, TypeError, ValueError, OSError) as error:
@@ -287,6 +343,9 @@ class PluginManager:
                     "state",
                     "environment",
                     "permissions",
+                    "sensitive_environment",
+                    "sensitive_fields",
+                    "config_migrations",
                 ):
                     fields[field] = tuple(fields.get(field, ()))
                 result[name] = Plugin(**fields)
@@ -311,8 +370,21 @@ class PluginManager:
             "prefixes": {},
             "environment": [],
             "permissions": [],
+            "sensitive_environment": [],
+            "sensitive_fields": [],
+            "schemas": {},
+            "migrations": {},
         }
         for plugin in self.active.values():
+            result["sensitive_environment"].extend(plugin.sensitive_environment)
+            result["sensitive_fields"].extend(plugin.sensitive_fields)
+            result["schemas"].update(plugin.config_schema)
+            if plugin.config_version:
+                result["migrations"][plugin.name] = {
+                    "version": plugin.config_version,
+                    "steps": plugin.config_migrations,
+                    "sections": tuple(plugin.config_defaults),
+                }
             for section, value in plugin.config_defaults.items():
                 if section in CORE_SECTIONS or section in result["defaults"]:
                     raise PluginError(f"Duplicate config section: {section}")
