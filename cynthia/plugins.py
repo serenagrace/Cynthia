@@ -584,13 +584,14 @@ class PluginManager:
             if os.path.exists(name):
                 os.unlink(name)
 
-    def _run(self, *args, cwd=None, timeout=120):
+    def _run(self, *args, cwd=None, timeout=120, input=None):
         try:
             result = subprocess.run(
                 args,
                 cwd=cwd,
                 capture_output=True,
                 text=True,
+                input=input,
                 timeout=timeout,
                 env={
                     **{
@@ -619,15 +620,21 @@ class PluginManager:
             raise PluginError(f"{args[0]} failed (exit status {result.returncode}).")
         return result.stdout.strip()
 
-    def _git(self, source, *args):
+    def _git(self, source, *args, input=None):
         return self._run(
-            "git", "-c", "core.hooksPath=/dev/null", "-C", str(source), *args
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+            str(source),
+            *args,
+            input=input,
         )
 
     def _fetch(self, plugin, source):
         tag = None
         if plugin.ref and COMMIT.fullmatch(plugin.ref):
-            ref = plugin.ref
+            ref = object_id = plugin.ref
         else:
             tags = {}
             for line in self._git(
@@ -639,7 +646,7 @@ class PluginManager:
                     and COMMIT.fullmatch(commit)
                     and ref.startswith("refs/tags/")
                 ):
-                    tags[ref.removeprefix("refs/tags/")] = ref
+                    tags[ref.removeprefix("refs/tags/")] = (ref, commit)
             if plugin.ref:
                 tag = plugin.ref.removeprefix("refs/tags/")
                 if tag not in tags:
@@ -658,10 +665,16 @@ class PluginManager:
                 if not versions:
                     raise PluginError("No stable versioned release tags are available.")
                 _, tag = max(versions)
-            ref = tags[tag]
-        self._progress(plugin.name, "Fetching release")
-        self._git(source, "fetch", "--no-tags", "origin", ref)
-        commit = self._git(source, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+            ref, object_id = tags[tag]
+        cached = self._git(
+            source, "cat-file", "--batch-check", input=f"{object_id}^{{commit}}\n"
+        ).split()
+        if len(cached) == 3 and cached[1] == "commit":
+            commit = cached[0]
+        else:
+            self._progress(plugin.name, "Fetching release")
+            self._git(source, "fetch", "--no-tags", "origin", ref)
+            commit = self._git(source, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
         if not COMMIT.fullmatch(commit):
             raise PluginError("Git returned an invalid commit.")
         if tag is not None:
