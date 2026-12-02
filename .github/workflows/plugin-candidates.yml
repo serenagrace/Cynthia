@@ -1,6 +1,7 @@
 name: Plugin candidates
 
 on:
+  pull_request:
   workflow_dispatch:
     inputs:
       plugin_ref:
@@ -15,7 +16,7 @@ jobs:
   candidate-set:
     runs-on: ubuntu-latest
     env:
-      PLUGIN_REF: ${{ inputs.plugin_ref }}
+      PLUGIN_REF: ${{ inputs.plugin_ref || 'master' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

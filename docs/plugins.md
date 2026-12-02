@@ -251,8 +251,9 @@ plugin in the current environment. It checks metadata, installed version,
 default configuration and exported symbols without starting services. It
 imports plugin code and therefore must only be run on trusted plugins. Plugin
 tests still need to exercise startup, shutdown, failures and packaged assets.
-Run the manually triggered **Plugin candidates** workflow against a core
-candidate and a common plugin branch or tag to test the coordinated set.
+The **Plugin candidates** workflow tests the core pull-request candidate with
+the official plugin `master` branches. After this workflow exists on the
+default branch, it can also be run manually with a common plugin branch or tag.
 Plugin release CI should separately test published Cynthia release tags.
 
 Application and cog loads track changes to the shared notice and message-action
