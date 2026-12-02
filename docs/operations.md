@@ -75,17 +75,23 @@ external stop racing that last check and the host failure could be missed.
 
 ### Installation and rollback
 
-The repository includes four **sample** units:
+The Cynthia and cynthia-obs repositories include four **sample** units:
 `cynthia-guardian.service`, `cynthia-guardian-failed.service`,
-`cynthia-bot.service`, and `cynthia-obs.service`. Installing them is an
-operator action; changing the checkout does not replace an installed service.
-Guardian scripts and sample units require a repository checkout; they are not
-included in the Python wheel or source distribution.
+`cynthia-bot.service`, and cynthia-obs's `deploy/cynthia-obs.service`. Installing
+them is an operator action; updating a plugin does not replace an installed unit.
+Guardian scripts and sample units require repository checkouts; they are not
+included in the Python wheels.
 Plan a broadcast outage, back up the existing unit and configuration, and
 review the paths in each file. Set `User=` in the OBS unit to the account that
 owns the OBS profile and scene collection. The guardian and bot run as root;
 the OBS account still needs the headless-display permissions described below.
 Keep `.env` and all credentials in the working directory, never on the drive.
+Before restarting an existing OBS unit, install the updated Cynthia and
+cynthia-obs plugin. On startup, the plugin manager copies the OBS launcher and
+deployment files into the working directory. Existing files are never
+overwritten unless they are unchanged managed copies; check the logs for
+conflicts and review any retained older files. The sample unit uses
+`/srv/usr/cynthia/bin/obs.sh`; adjust its paths if your installation differs.
 
 Stop the old tmux-based unit and verify that its bot and OBS processes have
 exited before enabling these units: running both supervision schemes would
@@ -116,9 +122,12 @@ containment.
 
 To roll back, first stop the broadcast, then stop the guardian-managed bot,
 OBS, and guardian. Disable the two enabled guardian units and restore the
-previously backed-up tmux service. Start only one supervision scheme. Retain
-the guardian state and configuration backups; do not reset them as part of
-rollback.
+previously backed-up tmux service or matching OBS unit and checkout. Start
+only one supervision scheme. Retain the guardian state and configuration
+backups; do not reset them as part of rollback. Removing cynthia-obs from
+`plugins.toml` removes unchanged managed deployment files on the next startup,
+but does not disable or remove an installed systemd unit; stop and manage that
+unit separately before removing the plugin.
 
 ## Legacy systemd and tmux example
 
@@ -142,10 +151,10 @@ sudo systemctl enable --now cynthia.service
 tmux attach -t cynthia
 ```
 
-`tmux` is optional if you run the bot another way. `bin/obs.sh` runs OBS
-headless and is used by the sample script; its NVIDIA Xorg path requires the
-provided headless configuration and noninteractive `sudo`, and it falls back
-to Xvfb/software rendering.
+`tmux` is optional if you run the bot another way. The sample script uses
+`bin/obs.sh`, installed by the cynthia-obs plugin. Install the plugin first.
+Its NVIDIA Xorg path requires the installed headless configuration and
+noninteractive `sudo`, and it falls back to Xvfb/software rendering.
 
 ## Publishing the documentation site
 

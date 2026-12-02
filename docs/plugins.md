@@ -156,6 +156,11 @@ plugins to versions that allow Cynthia 2.0, then upgrade Cynthia itself.
 Do not edit managed checkouts. Remove a plugin's entry from `plugins.toml` and
 restart to stop loading its exports; installed Python packages are not
 automatically uninstalled. Remove dependents too, or they will fail validation.
+On the next startup with a valid `plugins.toml`, unchanged deployment files
+installed by the removed plugin are removed. Pre-existing and modified files
+are preserved, as are installed systemd units, services, OBS profiles, and
+configuration. Stop or reconfigure services separately before removing their
+plugin. Removing `plugins.toml` itself does not run cleanup.
 Keep the configuration and managed state outside the drive. Neither should
 contain secrets.
 
@@ -182,6 +187,7 @@ requires = []
 applications = ["cynthia_example.applications"]
 daemons = ["cynthia_example.worker:ExampleDaemon"]
 cogs = []
+files = ["bin/example.sh", "deploy/example.service"]
 
 [tool.setuptools.packages.find]
 include = ["cynthia_example*"]
@@ -192,6 +198,15 @@ or pip requirements. Versioned plugin-to-plugin requirements are not supported
 in API 1. Put Python package requirements in `[project].dependencies`.
 Plugin project names must not collide with Cynthia, another configured plugin,
 or an already installed unrelated distribution.
+
+Optional `files` entries are regular files in the plugin checkout under `bin/`
+or `deploy/`. On installation and approved updates, the plugin manager copies
+them to the same relative paths beside `plugins.toml`, retaining permissions.
+It tracks content and mode in its installation receipt, updates or removes only
+unchanged managed copies, and logs conflicts instead of overwriting existing or
+locally modified files. Symbolic links and paths outside those directories are
+rejected. Files removed from a plugin manifest are cleaned up the same way.
+Installing a file does not install or activate a systemd unit.
 
 Application modules export `__application__`, following the bundled command,
 iterable, or application-class contract. Use `interaction.client` for services,

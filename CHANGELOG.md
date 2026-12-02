@@ -1,5 +1,35 @@
 # Changelog
 
+## 2.0.0
+
+### Changed
+- Capture, OBS, Twitch, streaming, CV, controller, API, music, moderation, and
+  local-model integrations are optional plugins. Configure their dependencies in
+  `plugins.toml`; existing configuration and drive data are preserved.
+- CyLLM owns local-model commands, filtering, memory, and voice. CyClient ships
+  with CyAPI. `/about` and `/plugin_versions` display plugin versions.
+- The headless OBS service, launcher, Xorg configuration, and sample scene live
+  in cynthia-obs; the plugin manager installs them into `bin/` and `deploy/`.
+  Unchanged managed files are removed when the plugin is disabled.
+- Configuration and dotenv examples are under `examples/`.
+- The published `v2.0.0` tag was moved. Refresh previously fetched tags and
+  reinstall from the updated source; cached builds may contain older code.
+
+### Added
+- Twitch chat forwarding to the owner, controlled independently of stream state.
+- Plugin installation, update approval, version-bump tools, and release-based CI.
+- Plugin deployment-file receipts preserve pre-existing or locally edited files.
+
+### Upgrade
+- Back up the current environment and configuration. Configure and install
+  the required plugins before restarting. See [Plugins](docs/plugins.md) and
+  [Operations](docs/operations.md) for plugin and service migration.
+
+## 1.8.2–1.10.2
+
+See the [commit comparison](https://github.com/serenagrace/cynthia/compare/12652fb...5ec143f)
+for changes between the documented 1.8.1 release and 1.10.2.
+
 ## 1.8.1
 
 ### Added

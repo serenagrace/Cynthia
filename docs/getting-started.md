@@ -145,7 +145,7 @@ on the Raspberry Pi, not on the Cynthia host.
 Copy the example configuration files:
 
 ```bash
-cp .env.example .env
+cp examples/.env.example .env
 cp examples/config.example.yaml config.yaml
 cp examples/perms.example.yaml perms.yaml
 ```

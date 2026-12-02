@@ -1,6 +1,7 @@
 import asyncio
 import importlib.metadata
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -14,7 +15,9 @@ from discord import app_commands
 from cynthia.plugins import Plugin, PluginError, PluginManager, read_manifest
 
 
-def manifest(name="sample", requires=(), applications=(), daemons=(), cogs=()):
+def manifest(
+    name="sample", requires=(), applications=(), daemons=(), cogs=(), files=()
+):
     return (
         "[project]\n"
         f'name = "cynthia-test-{name}"\n'
@@ -25,6 +28,7 @@ def manifest(name="sample", requires=(), applications=(), daemons=(), cogs=()):
         f"applications = {json.dumps(list(applications))}\n"
         f"daemons = {json.dumps(list(daemons))}\n"
         f"cogs = {json.dumps(list(cogs))}\n"
+        f"files = {json.dumps(list(files))}\n"
     )
 
 
@@ -124,6 +128,174 @@ def test_missing_config_is_noop(tmp_path):
     manager.prepare()
     assert not manager.active and not manager.errors
     assert not manager.root.exists()
+
+
+def test_plugin_files_follow_install_update_and_removal(repositories, tmp_path):
+    repo = repositories
+    names = ["bin/obs.sh", "deploy/obs/Cynthia.json"]
+    remote = repo.create("sample", files=names)
+    for name in names:
+        path = remote / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"initial {name}")
+    (remote / names[0]).chmod(0o755)
+    git(remote, "add", *names)
+    commit(remote, manifest(files=names))
+
+    manager = repo.manager([("sample", None)])
+    manager.prepare()
+    assert not manager.errors
+    assert (tmp_path / names[0]).read_text() == "initial bin/obs.sh"
+    assert (tmp_path / names[0]).stat().st_mode & 0o777 == 0o755
+
+    (remote / names[0]).write_text("updated launcher")
+    git(remote, "add", names[0])
+    updated = commit(remote, manifest(files=[names[0]]))
+    manager = repo.manager([("sample", None)])
+    manager.prepare()
+    manager.stage_update("sample", updated)
+    manager = repo.manager([("sample", None)])
+    manager.prepare()
+    assert not manager.errors
+    assert (tmp_path / names[0]).read_text() == "updated launcher"
+    assert not (tmp_path / names[1]).exists()
+
+    (tmp_path / names[0]).write_text("user customization")
+    manager = repo.manager([])
+    manager.prepare()
+    assert (tmp_path / names[0]).read_text() == "user customization"
+    assert not manager._state["sample"]["files"]
+    manager = repo.manager([("sample", None)])
+    manager.prepare()
+    assert "sample" in manager.active
+    assert (tmp_path / names[0]).read_text() == "user customization"
+
+
+def test_plugin_removal_deletes_only_unchanged_owned_files(repositories, tmp_path):
+    names = ["bin/obs.sh", "deploy/example"]
+    remote = repositories.create("sample", files=names)
+    for name in names:
+        path = remote / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    git(remote, "add", *names)
+    commit(remote, manifest(files=names))
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    (tmp_path / names[1]).chmod(0o600)
+    manager = repositories.manager([])
+    manager.prepare()
+    assert not (tmp_path / names[0]).exists()
+    assert (tmp_path / names[1]).read_text() == names[1]
+
+
+def test_plugin_files_do_not_overwrite_existing_files(repositories, tmp_path):
+    remote = repositories.create("sample", files=["bin/obs.sh"])
+    (remote / "bin").mkdir()
+    (remote / "bin/obs.sh").write_text("plugin")
+    git(remote, "add", "bin/obs.sh")
+    commit(remote, manifest(files=["bin/obs.sh"]))
+    (tmp_path / "bin").mkdir()
+    target = tmp_path / "bin/obs.sh"
+    target.write_text("existing")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert "sample" in manager.active
+    assert target.read_text() == "existing"
+    repositories.manager([]).prepare()
+    assert target.read_text() == "existing"
+
+
+def test_plugin_update_preserves_edited_managed_file(repositories, tmp_path):
+    remote = repositories.create("sample", files=["bin/obs.sh"])
+    (remote / "bin").mkdir()
+    (remote / "bin/obs.sh").write_text("initial")
+    git(remote, "add", "bin/obs.sh")
+    commit(remote, manifest(files=["bin/obs.sh"]))
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    target = tmp_path / "bin/obs.sh"
+    target.write_text("customized")
+    (remote / "bin/obs.sh").write_text("upstream update")
+    git(remote, "add", "bin/obs.sh")
+    updated = commit(remote, manifest(files=["bin/obs.sh"]))
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    manager.stage_update("sample", updated)
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert "sample" in manager.active
+    assert target.read_text() == "customized"
+    repositories.manager([]).prepare()
+    assert target.read_text() == "customized"
+
+
+def test_interrupted_plugin_file_install_can_be_retried(
+    repositories, tmp_path, monkeypatch
+):
+    remote = repositories.create("sample", files=["bin/obs.sh"])
+    (remote / "bin").mkdir()
+    (remote / "bin/obs.sh").write_text("plugin")
+    git(remote, "add", "bin/obs.sh")
+    commit(remote, manifest(files=["bin/obs.sh"]))
+    manager = repositories.manager([("sample", None)])
+    real_link = os.link
+    monkeypatch.setattr("cynthia.plugins.os.link", Mock(side_effect=OSError("failure")))
+    manager.prepare()
+    assert "sample" in manager.errors
+    assert not (tmp_path / "bin/obs.sh").exists()
+    monkeypatch.setattr("cynthia.plugins.os.link", real_link)
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert "sample" in manager.active
+    assert (tmp_path / "bin/obs.sh").read_text() == "plugin"
+    repositories.manager([]).prepare()
+    assert not (tmp_path / "bin/obs.sh").exists()
+
+
+def test_concurrent_file_creation_is_not_adopted(repositories, tmp_path, monkeypatch):
+    remote = repositories.create("sample", files=["bin/obs.sh"])
+    (remote / "bin").mkdir()
+    (remote / "bin/obs.sh").write_text("plugin")
+    git(remote, "add", "bin/obs.sh")
+    commit(remote, manifest(files=["bin/obs.sh"]))
+    real_link = os.link
+
+    def create_before_link(source, destination):
+        Path(destination).write_text("plugin")
+        real_link(source, destination)
+
+    monkeypatch.setattr("cynthia.plugins.os.link", create_before_link)
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert "appeared during installation" in manager.errors["sample"]
+    assert not manager._state["sample"]["files"]
+    repositories.manager([]).prepare()
+    assert (tmp_path / "bin/obs.sh").read_text() == "plugin"
+
+
+@pytest.mark.parametrize(
+    "name", ["../outside", "bin/../outside", "/bin/obs.sh", "other/file", "bin//x"]
+)
+def test_plugin_manifest_rejects_unsafe_file_paths(tmp_path, name):
+    (tmp_path / "pyproject.toml").write_text(manifest(files=[name]))
+    with pytest.raises(PluginError, match="Invalid plugin file path"):
+        read_manifest(tmp_path, Plugin("sample", "https://github.com/example/sample"))
+
+
+def test_plugin_files_reject_symlink_destination(repositories, tmp_path):
+    remote = repositories.create("sample", files=["bin/obs.sh"])
+    (remote / "bin").mkdir()
+    (remote / "bin/obs.sh").write_text("plugin")
+    git(remote, "add", "bin/obs.sh")
+    commit(remote, manifest(files=["bin/obs.sh"]))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "bin").symlink_to(outside, target_is_directory=True)
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert "symlink" in manager.errors["sample"]
+    assert not (outside / "obs.sh").exists()
 
 
 def test_dependency_order_and_missing_plugin(repositories):

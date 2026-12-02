@@ -35,7 +35,7 @@ python3.11 -m venv env
 source env/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e .
-cp .env.example .env
+cp examples/.env.example .env
 cp examples/config.example.yaml config.yaml
 cp examples/perms.example.yaml perms.yaml
 ```

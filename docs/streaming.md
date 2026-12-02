@@ -35,7 +35,8 @@ audio is included. This requires an NVIDIA GPU and an FFmpeg build with
 disable this feed. `obsfeed.port`, `obsfeed.fps`, and `obsfeed.height` configure the
 endpoint.
 
-Import `deploy/obs/Cynthia.json` into OBS or create a Media Source using:
+Import `deploy/obs/Cynthia.json` installed by cynthia-obs into OBS, or
+create a Media Source using:
 
 ```text
 udp://127.0.0.1:5000?overrun_nonfatal=1&fifo_size=5000000&buffer_size=4194304
@@ -50,8 +51,8 @@ stream independently.
 The layout is read from `obs_layout.yaml` (copy
 `examples/obs_layout.example.yaml`). It can include game video, input visualizer, scene
 scores, hunt statistics, Twitch chat, and a version watermark. Browser
-overlay panes require OBS's browser-source plugin. `bin/obs.sh` supplies the
-optional headless OBS launch used in the sample deployment.
+overlay panes require OBS's browser-source plugin. The cynthia-obs plugin
+supplies the optional headless OBS launcher used in the sample deployment.
 
 ## Feed recovery and overlay timing
 

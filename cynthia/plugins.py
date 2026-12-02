@@ -1,11 +1,13 @@
 """Install explicitly trusted plugins before any bot or daemon imports them."""
 
 import fcntl
+import hashlib
 import importlib.metadata
 import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -13,7 +15,7 @@ import threading
 import tomllib
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
@@ -51,6 +53,7 @@ class Plugin:
     replaces: tuple = ()
     frame_provider: str = ""
     web: tuple = ()
+    files: tuple = ()
 
 
 def _strings(value, label):
@@ -59,6 +62,36 @@ def _strings(value, label):
     if len(set(value)) != len(value):
         raise PluginError(f"Duplicate values in {label}.")
     return tuple(value)
+
+
+def _file_path(value):
+    path = PurePosixPath(value)
+    if (
+        not value
+        or path.is_absolute()
+        or str(path) != value
+        or len(path.parts) < 2
+        or path.parts[0] not in {"bin", "deploy"}
+        or any(part in {".", ".."} for part in path.parts)
+    ):
+        raise PluginError(f"Invalid plugin file path: {value}")
+    return path
+
+
+def _local_file(root, name):
+    path = root
+    for part in _file_path(name).parts:
+        path = path / part
+        if path.is_symlink():
+            raise PluginError(f"Plugin file path contains a symlink: {path}")
+    return path
+
+
+def _file_identity(path):
+    return {
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "mode": stat.S_IMODE(path.stat().st_mode),
+    }
 
 
 def read_manifest(source, plugin):
@@ -129,6 +162,11 @@ def read_manifest(source, plugin):
                 raise PluginError("Invalid frame provider.")
         elif not isinstance(frame_provider, str):
             raise PluginError("Invalid frame provider.")
+        files = _strings(meta.get("files", []), "files")
+        for relative in files:
+            path = _local_file(source, relative)
+            if not path.is_file():
+                raise PluginError(f"Plugin file does not exist: {relative}")
         return Plugin(
             plugin.name,
             plugin.repository,
@@ -138,6 +176,7 @@ def read_manifest(source, plugin):
             requires=requires,
             replaces=replaces,
             frame_provider=frame_provider,
+            files=files,
             **exports,
         )
     except (KeyError, TypeError, ValueError, OSError) as error:
@@ -280,6 +319,93 @@ class PluginManager:
             self._run(*command, str(source), timeout=600)
             self._run(sys.executable, "-m", "pip", "check")
 
+    def _remove_files(self, name, keep=()):
+        receipt = self._state[name]
+        files = receipt.get("files", {})
+        if not isinstance(files, dict):
+            raise PluginError(f"Invalid file receipt for {name}.")
+        for relative, recorded in list(files.items()):
+            if relative in keep:
+                continue
+            if not isinstance(relative, str) or not isinstance(recorded, dict):
+                raise PluginError(f"Invalid file receipt for {name}.")
+            try:
+                target = _local_file(self.filename.parent, relative)
+                if target.exists():
+                    if target.is_file() and _file_identity(target) in (
+                        recorded.get("current"),
+                        recorded.get("pending"),
+                    ):
+                        target.unlink()
+                    else:
+                        logger.warning("Preserving modified plugin file %s.", target)
+            except PluginError as error:
+                logger.warning("Preserving plugin file: %s", error)
+            del files[relative]
+            self._save()
+
+    def _sync_files(self, plugin, source):
+        receipt = self._state[plugin.name]
+        files = receipt.setdefault("files", {})
+        if not isinstance(files, dict):
+            raise PluginError(f"Invalid file receipt for {plugin.name}.")
+        self._remove_files(plugin.name, plugin.files)
+        for relative in plugin.files:
+            target = _local_file(self.filename.parent, relative)
+            asset = _local_file(source, relative)
+            identity = _file_identity(asset)
+            recorded = files.get(relative)
+            current = None
+            if recorded is not None and not isinstance(recorded, dict):
+                raise PluginError(f"Invalid file receipt for {plugin.name}.")
+            if target.exists():
+                if not target.is_file() or recorded is None:
+                    logger.warning("Preserving existing plugin file %s.", target)
+                    continue
+                current = _file_identity(target)
+                if current not in (recorded.get("current"), recorded.get("pending")):
+                    logger.warning("Preserving modified plugin file %s.", target)
+                    continue
+                if current == identity:
+                    if recorded != {"current": identity}:
+                        files[relative] = {"current": identity}
+                        self._save()
+                    continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Record both identities before replacing a file so interrupted updates
+            # can be retried or uninstalled without losing ownership information.
+            files[relative] = {
+                "current": current,
+                "pending": identity,
+            }
+            self._save()
+            descriptor, temporary = tempfile.mkstemp(
+                dir=target.parent, prefix=f".{target.name}."
+            )
+            try:
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write(asset.read_bytes())
+                    stream.flush()
+                    os.fchmod(stream.fileno(), identity["mode"])
+                    os.fsync(stream.fileno())
+                if current is not None:
+                    os.replace(temporary, target)
+                else:
+                    try:
+                        os.link(temporary, target)
+                    except FileExistsError:
+                        del files[relative]
+                        self._save()
+                        raise PluginError(
+                            f"Plugin file appeared during installation: {target}"
+                        )
+                    os.unlink(temporary)
+                files[relative] = {"current": identity}
+                self._save()
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+
     def _read_config(self):
         try:
             data = tomllib.loads(self.filename.read_text())
@@ -374,6 +500,11 @@ class PluginManager:
             raise PluginError("Invalid plugin state file.")
         if any(not isinstance(value, dict) for value in self._state.values()):
             raise PluginError("Invalid plugin installation receipt.")
+        for name in self._state.keys() - self.configured.keys():
+            try:
+                self._remove_files(name)
+            except (PluginError, OSError, ValueError) as error:
+                self.errors[name] = str(error)
         manifests, commits = {}, {}
         for name, plugin in self.configured.items():
             try:
@@ -476,8 +607,10 @@ class PluginManager:
                     "commit": commits[name],
                     "environment": str(Path(sys.prefix).resolve()),
                     "project": plugin.project,
+                    "files": receipt.get("files", {}),
                 }
                 self._save()
+                self._sync_files(plugin, self.root / name)
                 self.active[name] = plugin
                 try:
                     latest = self._fetch(plugin, self.root / name)
