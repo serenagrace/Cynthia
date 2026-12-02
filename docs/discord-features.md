@@ -7,9 +7,11 @@ apply.
 
 ## Music
 
-`/music` plays YouTube audio in the invoking user's voice channel. Add `music`
-to `allowed_commands` in the global or relevant guild context before using the
-group.
+The optional [CyDJ plugin](https://github.com/serenagrace/cydj) provides
+`/music` for YouTube audio in the invoking user's voice channel. Install it
+through [Plugins](plugins.md) and add `music` to `allowed_commands` in the
+global or relevant guild context before using the group. Music is unavailable
+without CyDJ.
 
 | Command | Purpose |
 | --- | --- |
@@ -56,8 +58,12 @@ supported by the manager.
 
 ## Member screening and moderation
 
-When the bot has a role named `Bouncer`, the Bouncer cog inspects new members,
-can post an interactive insight view in the configured channel, and greets
+Member screening is provided by the optional CyMod plugin, not bundled with
+Cynthia. See [Plugins](plugins.md) for installation. Without CyMod, Cynthia
+does not screen or moderate joining members.
+
+With CyMod installed, when the bot has a role named `Bouncer`, its cog inspects
+new members, can post an interactive insight view in `user-insights`, and greets
 members that pass screening in `general-chat`. The cog may automatically kick
 or ban based on its fixed suspicion rules (including flagged spammer status,
 account age, digit-heavy names, default avatars, and whether the member

@@ -1,7 +1,7 @@
 # Controller and macro daemon
 
-**Source:** `cynthia/daemons/nxbt.py` — `NXBTDaemon`; macro parser and
-Bluetooth setup are in `cynthia/utils/nxbt_utils.py`.
+**Source:** CyNX plugin `cynx/nxbt.py` — `NXBTDaemon`; macro parsing and
+Bluetooth setup are in `cynx/macros.py`.
 
 ## Responsibility
 
@@ -55,5 +55,5 @@ the owner's preview notice through the bot's bounded event endpoint.
 Preserve epoch invalidation, one active controller owner, step acknowledgment
 ordering, and playback resumption. Do not add a second macro queue in a command
 or cog. Controller and macro regression tests are in
-`tests/test_nxbt_macros.py`, `tests/test_cynx.py`, and
+CyNX plugin `tests/test_nxbt_macros.py`, `tests/test_cynx.py`, and
 `tests/test_simulated_commands.py`.

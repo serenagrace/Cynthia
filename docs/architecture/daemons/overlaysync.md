@@ -1,6 +1,6 @@
 # OBS overlay synchronization
 
-**Source:** `cynthia/daemons/obs/sync.py`, owned by `OBSDaemon`.
+**Source:** cynthia-obs's `cynthia_obs/overlaysync.py`, owned by `OBSDaemon`.
 
 ## Responsibility and measurement
 
@@ -23,6 +23,6 @@ does not acquire the capture ring lock or wait for an overlay worker at exit.
 Keep matching conservative and preserve the existing no-update behavior when
 confidence is low. Separate image sampling from the decision to change OBS
 settings so matching can be tested without a live OBS instance. Tests belong
-in `tests/test_overlaysync.py` and `tests/test_streaming.py`; operator setup
+in cynthia-obs's `tests/test_overlaysync.py`; operator setup
 is in the
 [streaming guide](../../streaming.md).

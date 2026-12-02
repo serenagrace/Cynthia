@@ -1,12 +1,11 @@
 """Define and persist handlers for selected incoming Discord messages."""
 
-from cynthia.utils.nxbt_utils import submit_macro
-
 
 class OnMessage:
     """Match incoming messages to a condition and run the configured action."""
 
     units = dict()
+    action_handlers = {}
 
     async def default_condition(self, client, message):
         """Accept every message by default."""
@@ -18,16 +17,10 @@ class OnMessage:
             self.logger.log_message(message)
 
     async def nxbt_action(self, client, message):
-        """Queue a message's macro when the NXBT daemon is connected."""
-        if hasattr(client, "dman"):
-            NXBTDaemon = client.dman.running_daemons.get("NXBTDaemon", None)
-            if NXBTDaemon is None:
-                return
-            if not NXBTDaemon.connected:
-                return
-
-            macro = await submit_macro(client.dman, message.content)
-            await client.dman.request("NXBTDaemon", "queue", macro=str(macro))
+        """Dispatch legacy controller rules only while their plugin is active."""
+        handler = self.action_handlers.get("nxbt")
+        if handler is not None:
+            await handler(client, message)
 
     def __init__(
         self,

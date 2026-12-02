@@ -11,12 +11,7 @@ from cynthia.bot.applications import auth as auth_app
 from cynthia.bot.applications import cogs as cogs_app
 from cynthia.bot.applications import config as config_app
 from cynthia.bot.applications import control
-from cynthia.bot.applications import nxbt as nxbt_app
-from cynthia.bot.applications import twitch as twitch_app
-from cynthia.context.config import ConfigLoader
 from cynthia.context.perms import PermsLoader
-from cynthia.utils.config import Config
-from cynthia.utils.ipc import DaemonUnavailable
 from cynthia.utils.namespace import Namespace
 
 
@@ -48,63 +43,6 @@ def make_interaction(tmp_path, *, user_id=10, guild_id=20):
         ),
         perms_file,
     )
-
-
-def test_twitch_chat_toggle_is_owner_only_and_persists(tmp_path):
-    async def run():
-        interaction, _ = make_interaction(tmp_path)
-        config_path = tmp_path / "config.yaml"
-        config_path.write_text("owner: '10'\n")
-        loader = ConfigLoader(config_path)
-        interaction.client.config = Config(loader())
-        interaction.client.env = {"TWITCH_CHANNEL": "streamer"}
-        interaction.client.dman = SimpleNamespace(request=AsyncMock())
-        for on in (False, True):
-            await twitch_app.notifychat.callback(interaction, on)
-            assert interaction.client.config["twitch_forward_chat"] is on
-            loader.save(interaction.client.config.dict())
-            assert Config(ConfigLoader(config_path)())["twitch_forward_chat"] is on
-        calls = interaction.client.dman.request.await_args_list
-        assert [call.args for call in calls] == [
-            ("TwitchDaemon", "sync_forwarding"),
-            ("TwitchDaemon", "sync_forwarding"),
-        ]
-        assert [call.kwargs for call in calls] == [
-            {"timeout": 30, "on": False},
-            {"timeout": 30, "on": True},
-        ]
-        assert await twitch_app.twitch.interaction_check(interaction)
-        interaction.user.id = 99
-        with pytest.raises(app_commands.CheckFailure, match="Only the bot owner"):
-            await twitch_app.twitch.interaction_check(interaction)
-        assert not twitch_app.twitch.allowed_contexts.guild
-        assert twitch_app.twitch.allowed_contexts.dm_channel
-
-    asyncio.run(run())
-
-
-def test_twitch_chat_toggle_requires_a_channel_and_available_daemon(tmp_path):
-    async def run():
-        interaction, _ = make_interaction(tmp_path)
-        interaction.client.config = Namespace({})
-        interaction.client.env = {}
-        interaction.client.dman = SimpleNamespace(request=AsyncMock())
-        with pytest.raises(app_commands.CheckFailure, match="TWITCH_CHANNEL"):
-            await twitch_app.notifychat.callback(interaction, True)
-        assert "twitch_forward_chat" not in interaction.client.config
-        interaction.client.dman.request.assert_not_awaited()
-        await twitch_app.notifychat.callback(interaction, False)
-        interaction.client.dman.request.assert_awaited_once_with(
-            "TwitchDaemon", "sync_forwarding", timeout=30, on=False
-        )
-        interaction.client.env = {"TWITCH_CHANNEL": "streamer"}
-        interaction.client.dman.request.side_effect = DaemonUnavailable(
-            "Daemon TwitchDaemon is unavailable."
-        )
-        with pytest.raises(DaemonUnavailable, match="TwitchDaemon"):
-            await twitch_app.notifychat.callback(interaction, True)
-
-    asyncio.run(run())
 
 
 def test_simulated_command_allow_disallow_and_persistence(tmp_path):
@@ -253,7 +191,7 @@ def test_reload_autocomplete_lists_discovered_apps_and_cogs():
             client=SimpleNamespace(
                 tree=SimpleNamespace(modules=["auth", "control", "web"]),
                 discovered_cogs=[
-                    "cynthia.bot.cogs.bouncer",
+                    "cynthia.bot.cogs.example",
                     "cynthia.bot.cogs.status",
                 ],
             )
@@ -265,22 +203,6 @@ def test_reload_autocomplete_lists_discovered_apps_and_cogs():
         assert [option.value for option in modules] == ["auth"]
         assert [option.name for option in cogs] == ["status"]
         assert cogs[0].value == "cynthia.bot.cogs.status"
-
-    asyncio.run(run())
-
-
-def test_nxbt_macro_autocomplete_is_bounded_and_case_insensitive(monkeypatch):
-    async def run():
-        from cynthia.utils.nxbt_utils import Macro
-
-        old_tree = Macro._macro_tree
-        Macro._macro_tree = {"zoom": "A", "cleanup": "B", "uxie": "X"}
-        try:
-            choices = await nxbt_app.macro_autocomplete(SimpleNamespace(), "O")
-        finally:
-            Macro._macro_tree = old_tree
-
-        assert [choice.value for choice in choices] == ["zoom"]
 
     asyncio.run(run())
 
@@ -340,118 +262,6 @@ def test_non_graceful_reboot_reports_request_failure(monkeypatch, failure):
             "launch": "Could not start",
         }
         assert expected[failure] in message
-
-    asyncio.run(run())
-
-
-def test_simulated_switch_connect_and_disconnect_only_call_daemon():
-    async def run():
-        daemon = SimpleNamespace(
-            connected=False,
-            connect=AsyncMock(return_value=True),
-            disconnect=AsyncMock(return_value=True),
-        )
-        interaction = SimpleNamespace(
-            client=SimpleNamespace(
-                dman=SimpleNamespace(
-                    running_daemons={"NXBTDaemon": daemon},
-                    request=AsyncMock(return_value=True),
-                )
-            ),
-            response=SimpleNamespace(defer=AsyncMock()),
-            followup=SimpleNamespace(send=AsyncMock()),
-        )
-
-        await nxbt_app.connect.callback(interaction)
-        interaction.client.dman.request.assert_awaited_once_with(
-            "NXBTDaemon", "connect", backend=None, timeout=40
-        )
-        assert "Connected" in interaction.followup.send.await_args.args[0]
-
-        interaction.response.defer.reset_mock()
-        interaction.followup.send.reset_mock()
-        daemon.connected = True
-        await nxbt_app.disconnect.callback(interaction)
-        interaction.client.dman.request.assert_awaited_with(
-            "NXBTDaemon", "disconnect", backend=None, timeout=70
-        )
-        assert "Disconnected" in interaction.followup.send.await_args.args[0]
-
-    asyncio.run(run())
-
-
-def test_simulated_switch_and_queue_macro_only_queue_mocked_daemon():
-    async def run():
-        from cynthia.utils.nxbt_utils import Macro
-
-        old_tree = Macro._macro_tree
-        Macro._macro_tree = {"zoom": "A"}
-        try:
-            daemon = SimpleNamespace(
-                connected=True,
-                queue=Mock(),
-                unpause=Mock(),
-            )
-            interaction = SimpleNamespace(
-                client=SimpleNamespace(
-                    dman=SimpleNamespace(
-                        running_daemons={"NXBTDaemon": daemon}, request=AsyncMock()
-                    )
-                ),
-                response=SimpleNamespace(defer=AsyncMock()),
-                followup=SimpleNamespace(send=AsyncMock()),
-            )
-
-            await nxbt_app.switch.callback(
-                interaction,
-                app_commands.Choice(name="A", value="A"),
-            )
-            request = interaction.client.dman.request
-            assert request.await_args_list[0].args == ("NXBTDaemon", "queue")
-            assert request.await_args_list[1].args == ("NXBTDaemon", "unpause")
-
-            request.reset_mock()
-            interaction.followup.send.reset_mock()
-            await nxbt_app.queue_macro.callback(interaction, "zoom")
-            request.assert_awaited_once_with("NXBTDaemon", "queue", macro="A")
-            assert "Queued" in interaction.followup.send.await_args.args[0]
-        finally:
-            Macro._macro_tree = old_tree
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize(
-    "name,arguments,operation,fields",
-    [
-        ("pause", (), "pause", {}),
-        ("unpause", (), "unpause", {}),
-        ("loop", (True,), "set_loop", {"loop": True}),
-        ("stop", (), "stop", {"timeout": 15}),
-    ],
-)
-def test_controller_commands_defer_before_ipc(name, arguments, operation, fields):
-    async def run():
-        events = []
-
-        async def defer(**kwargs):
-            assert kwargs == {"thinking": False, "ephemeral": True}
-            events.append("defer")
-
-        async def request(peer, op, **kwargs):
-            assert (peer, op, kwargs) == ("NXBTDaemon", operation, fields)
-            events.append("ipc")
-
-        async def send(*args, **kwargs):
-            events.append("followup")
-
-        interaction = SimpleNamespace(
-            client=SimpleNamespace(dman=SimpleNamespace(request=request)),
-            response=SimpleNamespace(defer=defer),
-            followup=SimpleNamespace(send=send),
-        )
-        await getattr(nxbt_app, name).callback(interaction, *arguments)
-        assert events == ["defer", "ipc", "followup"]
 
     asyncio.run(run())
 

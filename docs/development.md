@@ -95,14 +95,16 @@ server as part of routine local tests.
 
 ## HTTP API and StreamElements
 
-The CYStream daemon serves a local FastAPI application at
-`http://127.0.0.1:8000`. It serves the video viewer and JSON/stream endpoints.
+The shared web host serves registered plugin routes on localhost, defaulting to
+`http://127.0.0.1:8000`. It is offline unless a plugin registers routes. CyStream
+provides the video viewer and streaming endpoints; CyAPI, CyCV, and
+cynthia-twitch provide their respective optional endpoints.
 The listener is bound to loopback; a reverse proxy is needed for remote access.
 The application does not provide API authentication, so proxy only the
 specific resources needed and use suitable access controls. Do not expose
 controller actions or private status data to an untrusted network.
 
-While the bot is running, FastAPI's generated schema is available locally at
+While a listener is running, FastAPI's generated schema is available locally at
 `http://127.0.0.1:8000/openapi.json`; its interactive docs are at
 `http://127.0.0.1:8000/docs`. These are local development/inspection
 interfaces and should not be made public without an explicit need and proxy
@@ -174,14 +176,15 @@ features.
 
 ## Discord Rich Presence client
 
-`tools/cyclient.py` polls the bot's `/api/user_status` endpoint and publishes
+CyAPI's `cyapi/cyclient.py` polls the bot's `/api/user_status` endpoint and publishes
 the detected game and hunt through the Discord desktop app's Rich Presence.
 The bot must be running, and the desktop host must be able to reach it.
 
-Install the optional dependencies:
+From a [CyAPI checkout](https://github.com/serenagrace/cyapi), install the
+client extra:
 
 ```bash
-python -m pip install -e ".[cyclient]"
+python -m pip install -e ".[client]"
 ```
 
 That extra adds `pypresence` and `requests`, but installing the project also
@@ -194,7 +197,7 @@ to `https://` or `http://`. The same values are used to build video links.
 Start the client where Discord desktop is running:
 
 ```bash
-python tools/cyclient.py
+cyclient
 ```
 
 By default, the script uses the project's public application ID and art

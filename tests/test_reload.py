@@ -53,7 +53,7 @@ def test_test_mode_syncs_only_the_designated_guild():
     tree.sync.assert_awaited_once_with(guild=discord.Object(id=123))
 
 
-def test_setup_loads_commands_then_starts_the_daemon_monitor():
+def test_setup_validates_services_before_commands_and_starts_monitor():
     async def run():
         bot = object.__new__(Bot)
         calls = []
@@ -80,7 +80,7 @@ def test_setup_loads_commands_then_starts_the_daemon_monitor():
         await Bot.setup_hook(bot)
         await asyncio.wait_for(monitor.wait(), 1)
 
-        assert calls == ["cogs", "tree", "services", "monitor"]
+        assert calls == ["services", "cogs", "tree", "monitor"]
         await bot.dman.notify("frozen", alert=True)
         bot.messenger.msg_owner.assert_awaited_once_with("frozen", alert=True)
 

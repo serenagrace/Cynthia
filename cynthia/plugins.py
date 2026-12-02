@@ -1,0 +1,524 @@
+"""Install explicitly trusted plugins before any bot or daemon imports them."""
+
+import fcntl
+import importlib.metadata
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import tomllib
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+from packaging.utils import canonicalize_name
+from packaging.version import Version
+
+from cynthia.utils.atomic import atomic_write
+
+logger = logging.getLogger(__name__)
+IDENTIFIER = re.compile(r"[a-z][a-z0-9_-]*")
+REPOSITORY = re.compile(
+    r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?"
+)
+MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+COMMIT = re.compile(r"[0-9a-f]{40,64}")
+
+
+class PluginError(RuntimeError):
+    """A plugin cannot be safely installed or activated."""
+
+
+@dataclass(frozen=True)
+class Plugin:
+    """Validated plugin configuration and explicitly exported Python objects."""
+
+    name: str
+    repository: str
+    ref: str | None = None
+    project: str = ""
+    version: str = ""
+    applications: tuple = ()
+    daemons: tuple = ()
+    cogs: tuple = ()
+    requires: tuple = ()
+    replaces: tuple = ()
+    frame_provider: str = ""
+    web: tuple = ()
+
+
+def _strings(value, label):
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise PluginError(f"{label} must be a list of strings.")
+    if len(set(value)) != len(value):
+        raise PluginError(f"Duplicate values in {label}.")
+    return tuple(value)
+
+
+def read_manifest(source, plugin):
+    """Validate metadata without importing or executing a plugin."""
+    try:
+        data = tomllib.loads((source / "pyproject.toml").read_text())
+        project = data["project"]
+        meta = data["tool"]["cynthia"]["plugin"]
+        if (
+            type(meta["api"]) is not int
+            or meta["api"] != 1
+            or meta["name"] != plugin.name
+        ):
+            raise PluginError("Plugin name or API version does not match.")
+        name, version = project["name"], project["version"]
+        if not isinstance(name, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.-]*", name
+        ):
+            raise PluginError("Invalid Python project name.")
+        Version(version)
+        if not SpecifierSet(project["requires-python"]).contains(
+            ".".join(map(str, sys.version_info[:3])), prereleases=True
+        ):
+            raise PluginError("Plugin does not support this Python version.")
+        for requirement in _strings(
+            project.get("dependencies", []), "project.dependencies"
+        ):
+            parsed = Requirement(requirement)
+            if canonicalize_name(parsed.name) == "cynthia" and parsed.url:
+                raise PluginError(
+                    "Plugins cannot replace Cynthia with a URL dependency."
+                )
+        exports = {}
+        for field in ("applications", "daemons", "cogs", "web"):
+            exports[field] = _strings(meta.get(field, []), field)
+            for entry in exports[field]:
+                module, separator, symbol = entry.partition(":")
+                if (
+                    not MODULE.fullmatch(module)
+                    or module.split(".")[0] == "cynthia"
+                    or (
+                        field in {"daemons", "web"}
+                        and (not separator or not symbol.isidentifier())
+                    )
+                    or (field not in {"daemons", "web"} and separator)
+                ):
+                    raise PluginError(f"Invalid {field} export: {entry}")
+        requires = _strings(meta.get("requires", []), "requires")
+        if any(not IDENTIFIER.fullmatch(name) for name in requires):
+            raise PluginError("Invalid plugin dependency name.")
+        replaces = _strings(meta.get("replaces", []), "replaces")
+        daemon_names = {entry.partition(":")[2] for entry in exports["daemons"]}
+        if any(
+            not name.isidentifier() or name not in daemon_names for name in replaces
+        ):
+            raise PluginError("Replaced daemons must be exported by the plugin.")
+        frame_provider = meta.get("frame_provider", "")
+        if frame_provider:
+            if not isinstance(frame_provider, str):
+                raise PluginError("Invalid frame provider.")
+            module, separator, symbol = frame_provider.partition(":")
+            if (
+                not MODULE.fullmatch(module)
+                or module.split(".")[0] == "cynthia"
+                or not separator
+                or not symbol.isidentifier()
+            ):
+                raise PluginError("Invalid frame provider.")
+        elif not isinstance(frame_provider, str):
+            raise PluginError("Invalid frame provider.")
+        return Plugin(
+            plugin.name,
+            plugin.repository,
+            plugin.ref,
+            name,
+            version,
+            requires=requires,
+            replaces=replaces,
+            frame_provider=frame_provider,
+            **exports,
+        )
+    except (KeyError, TypeError, ValueError, OSError) as error:
+        raise PluginError(
+            f"Invalid pyproject.toml for {plugin.name}: {error}"
+        ) from error
+
+
+class PluginManager:
+    """Own repository snapshots, installation receipts, and staged update intent."""
+
+    def __init__(self, filename="plugins.toml"):
+        self.filename = Path(filename).absolute()
+        self.root = self.filename.parent / ".cynthia-plugins"
+        self.active = {}
+        self.disabled = {}
+        self.errors = {}
+        self.updates = {}
+        self.configured = {}
+        self._state = {}
+        self._lock = threading.Lock()
+
+    @contextmanager
+    def _exclusive(self):
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self._lock, (self.root / "lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise PluginError("Another process is managing plugins.") from error
+            try:
+                yield
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def _save(self):
+        state = self.root / "state.json"
+        if state.exists():
+            atomic_write(state, lambda stream: json.dump(self._state, stream, indent=2))
+            return
+        descriptor, name = tempfile.mkstemp(dir=self.root, prefix=".state-")
+        try:
+            with os.fdopen(descriptor, "w") as stream:
+                json.dump(self._state, stream, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, state)
+            directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+
+    def _run(self, *args, cwd=None, timeout=120):
+        try:
+            result = subprocess.run(
+                args,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "PIP_NO_INPUT": "1"},
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise PluginError(f"Plugin command failed: {args[0]}") from error
+        if result.returncode:
+            # Build output can contain private package-index credentials.
+            logger.error(
+                "Plugin command %s failed with status %s.", args[0], result.returncode
+            )
+            raise PluginError(f"{args[0]} failed (exit status {result.returncode}).")
+        return result.stdout.strip()
+
+    def _git(self, source, *args):
+        return self._run(
+            "git", "-c", "core.hooksPath=/dev/null", "-C", str(source), *args
+        )
+
+    def _fetch(self, plugin, source):
+        args = ["fetch", "--no-tags", "origin"]
+        if plugin.ref:
+            args.append(plugin.ref)
+        else:
+            args.append("HEAD")
+        self._git(source, *args)
+        commit = self._git(source, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+        if not COMMIT.fullmatch(commit):
+            raise PluginError("Git returned an invalid commit.")
+        return commit
+
+    def _install(self, plugin, source):
+        if os.geteuid() == 0 or sys.prefix == sys.base_prefix:
+            raise PluginError(
+                "Plugin installation requires a non-root Python virtual environment."
+            )
+        with tempfile.TemporaryDirectory(prefix="cynthia-pip-") as directory:
+            report = Path(directory) / "report.json"
+            constraints = Path(directory) / "constraints.txt"
+            constraints.write_text(
+                "\n".join(
+                    f"{dist.metadata['Name']}=={dist.version}"
+                    for dist in importlib.metadata.distributions()
+                    if dist.metadata.get("Name")
+                    and canonicalize_name(dist.metadata["Name"])
+                    != canonicalize_name(plugin.project)
+                )
+            )
+            command = (
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--no-input",
+                "--disable-pip-version-check",
+                "--constraint",
+                str(constraints),
+            )
+            self._run(
+                *command, "--dry-run", "--report", str(report), str(source), timeout=600
+            )
+            plan = json.loads(report.read_text())
+            for item in plan["install"]:
+                metadata = item["metadata"]
+                name = canonicalize_name(metadata["name"])
+                if name == canonicalize_name(plugin.project):
+                    continue
+                try:
+                    installed = importlib.metadata.version(name)
+                except importlib.metadata.PackageNotFoundError:
+                    continue
+                if Version(installed) != Version(metadata["version"]) or item.get(
+                    "is_direct"
+                ):
+                    raise PluginError(
+                        f"Installation would replace shared package {name}."
+                    )
+            self._run(*command, str(source), timeout=600)
+            self._run(sys.executable, "-m", "pip", "check")
+
+    def _read_config(self):
+        try:
+            data = tomllib.loads(self.filename.read_text())
+            entries = data.get("plugins", [])
+            if not isinstance(entries, list):
+                raise PluginError("plugins must be an array of tables.")
+            for entry in entries:
+                name, url = entry["name"], entry["repository"]
+                ref = entry.get("ref")
+                if (
+                    not isinstance(name, str)
+                    or not IDENTIFIER.fullmatch(name)
+                    or name == "lock"
+                ):
+                    raise PluginError("Invalid plugin name.")
+                match = REPOSITORY.fullmatch(url) if isinstance(url, str) else None
+                if not match or any(part in {".", ".."} for part in match.groups()):
+                    raise PluginError(
+                        "Only HTTPS github.com owner/repository URLs are supported."
+                    )
+                if ref is not None and (
+                    not isinstance(ref, str)
+                    or not ref
+                    or ref.startswith("-")
+                    or any(c.isspace() for c in ref)
+                ):
+                    raise PluginError("Invalid plugin ref.")
+                if name in self.configured:
+                    raise PluginError(f"Duplicate configured plugin: {name}")
+                self.configured[name] = Plugin(name, url, ref)
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            raise PluginError(f"Invalid plugins file: {error}") from error
+
+    def block(self, name, reason):
+        """Deactivate a plugin and recursively block its declared dependents."""
+        self.errors[name] = reason
+        plugin = self.active.pop(name, None)
+        if plugin is not None:
+            self.disabled[name] = plugin
+        for other, plugin in list(self.active.items()):
+            if name in plugin.requires:
+                self.block(other, f"Required plugin {name} failed to load.")
+
+    def _ordered(self, manifests):
+        ordered, visiting = [], set()
+
+        def visit(name):
+            if name in self.errors or name in ordered:
+                return
+            if name in visiting:
+                raise PluginError("Plugin dependency cycle.")
+            plugin = manifests.get(name)
+            if plugin is None:
+                raise PluginError(
+                    f"Required plugin {name} is not installed/configured."
+                )
+            visiting.add(name)
+            try:
+                for dependency in plugin.requires:
+                    visit(dependency)
+                    if dependency in self.errors:
+                        raise PluginError(
+                            f"Required plugin {dependency} failed to load."
+                        )
+                ordered.append(name)
+            finally:
+                visiting.remove(name)
+
+        for name in manifests:
+            try:
+                visit(name)
+            except PluginError as error:
+                self.errors[name] = str(error)
+        return ordered
+
+    def prepare(self):
+        """Install at startup; fetch update offers without modifying active code."""
+        if not self.filename.exists():
+            return
+        try:
+            self._read_config()
+            with self._exclusive():
+                self._prepare()
+        except (PluginError, OSError, ValueError) as error:
+            self.errors["plugins"] = str(error)
+            logger.error("Plugin preparation failed: %s", error)
+
+    def _prepare(self):
+        state_file = self.root / "state.json"
+        self._state = json.loads(state_file.read_text()) if state_file.exists() else {}
+        if not isinstance(self._state, dict):
+            raise PluginError("Invalid plugin state file.")
+        if any(not isinstance(value, dict) for value in self._state.values()):
+            raise PluginError("Invalid plugin installation receipt.")
+        manifests, commits = {}, {}
+        for name, plugin in self.configured.items():
+            try:
+                source = self.root / name
+                if not source.exists():
+                    if os.geteuid() == 0:
+                        raise PluginError(
+                            "Install new plugins as the non-root virtual-environment owner."
+                        )
+                    self._run(
+                        "git",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "clone",
+                        "--",
+                        plugin.repository,
+                        str(source),
+                    )
+                if (
+                    self._git(source, "remote", "get-url", "origin")
+                    != plugin.repository
+                ):
+                    raise PluginError(
+                        "Cached repository origin does not match plugins.toml."
+                    )
+                if self._git(source, "status", "--porcelain", "--untracked-files=no"):
+                    raise PluginError(
+                        "Plugin has local modifications; refusing to overwrite them."
+                    )
+                receipt = self._state.get(name, {})
+                if receipt and receipt.get("repository") != plugin.repository:
+                    raise PluginError(
+                        "Installed plugin repository changed; review its cached state."
+                    )
+                current = receipt.get("commit")
+                candidate = receipt.get("pending") or current
+                if not candidate:
+                    candidate = self._fetch(plugin, source)
+                if not isinstance(candidate, str) or not COMMIT.fullmatch(candidate):
+                    raise PluginError("Invalid saved plugin commit.")
+                self._git(source, "checkout", "--detach", candidate)
+                manifest = read_manifest(source, plugin)
+                manifests[name], commits[name] = manifest, candidate
+            except (PluginError, OSError, ValueError) as error:
+                self.errors[name] = str(error)
+        projects = {}
+        for name, plugin in manifests.items():
+            project = canonicalize_name(plugin.project)
+            if project == "cynthia" or project in projects:
+                self.errors[name] = (
+                    "Plugin Python project name conflicts with another project."
+                )
+                if project in projects:
+                    self.errors[projects[project]] = self.errors[name]
+            projects[project] = name
+        for name in self._ordered(manifests):
+            plugin = manifests[name]
+            if name in self.errors or any(
+                dep not in self.active for dep in plugin.requires
+            ):
+                self.errors.setdefault(name, "A required plugin did not install.")
+                continue
+            try:
+                receipt = self._state.get(name, {})
+                installed = False
+                exists = False
+                try:
+                    exists = True
+                    installed = Version(
+                        importlib.metadata.version(plugin.project)
+                    ) == Version(plugin.version)
+                except importlib.metadata.PackageNotFoundError:
+                    exists = False
+                if receipt and receipt.get("project") != plugin.project:
+                    raise PluginError(
+                        "Plugin Python project name changed; review the update."
+                    )
+                if exists and not receipt:
+                    raise PluginError(
+                        "Python project is already installed outside this plugin manager."
+                    )
+                if (
+                    receipt.get("commit") != commits[name]
+                    or receipt.get("environment") != str(Path(sys.prefix).resolve())
+                    or not installed
+                ):
+                    self._install(plugin, self.root / name)
+                    try:
+                        installed_version = importlib.metadata.version(plugin.project)
+                    except importlib.metadata.PackageNotFoundError as error:
+                        raise PluginError(
+                            "Installer did not provide the declared Python project."
+                        ) from error
+                    if Version(installed_version) != Version(plugin.version):
+                        raise PluginError(
+                            "Installed plugin version does not match its manifest."
+                        )
+                self._state[name] = {
+                    "repository": plugin.repository,
+                    "commit": commits[name],
+                    "environment": str(Path(sys.prefix).resolve()),
+                    "project": plugin.project,
+                }
+                self._save()
+                self.active[name] = plugin
+                try:
+                    latest = self._fetch(plugin, self.root / name)
+                    if latest != commits[name]:
+                        self._git(
+                            self.root / name,
+                            "merge-base",
+                            "--is-ancestor",
+                            commits[name],
+                            latest,
+                        )
+                        self.updates[name] = latest
+                except PluginError:
+                    logger.warning(
+                        "Could not check updates for plugin %s; using installed code.",
+                        name,
+                    )
+            except (PluginError, OSError, ValueError) as error:
+                self.errors[name] = str(error)
+
+    def stage_update(self, name, expected):
+        """Approve only the offered fast-forward commit; install on next startup."""
+        with self._exclusive():
+            if name not in self.active or self.updates.get(name) != expected:
+                raise PluginError("This update offer is no longer available.")
+            source = self.root / name
+            receipt = self._state[name]
+            saved = json.loads((self.root / "state.json").read_text())
+            if saved.get(name) != receipt:
+                raise PluginError(
+                    "Plugin state changed; restart Cynthia to refresh the offer."
+                )
+            current = receipt["commit"]
+            if self._git(source, "status", "--porcelain", "--untracked-files=no"):
+                raise PluginError("Plugin has local modifications.")
+            if self._fetch(self.configured[name], source) != expected:
+                raise PluginError(
+                    "The remote changed; restart Cynthia to refresh the offer."
+                )
+            self._git(source, "merge-base", "--is-ancestor", current, expected)
+            self._git(source, "show", f"{expected}:pyproject.toml")
+            receipt["pending"] = expected
+            self._save()
+            self.updates.pop(name, None)

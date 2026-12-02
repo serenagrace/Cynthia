@@ -285,19 +285,6 @@ def test_freeze_ignores_no_signal_stale_frames_and_disabled_setting():
     asyncio.run(run())
 
 
-def test_frame_ring_publishes_last_hash():
-    from cynthia.daemons.frames import FrameRing
-
-    ring = FrameRing((2, 2, 3))
-    try:
-        assert ring.last_hash == 0
-        slot = ring.begin_write()
-        ring.end_write(slot, 1, 0xDEADBEEF)
-        assert ring.last_hash == 0xDEADBEEF
-    finally:
-        ring.close(unlink=True)
-
-
 def test_shutdown_grace_covers_worker_cleanup_limit(monkeypatch):
     import asyncio
 

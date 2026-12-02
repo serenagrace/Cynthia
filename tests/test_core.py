@@ -1,7 +1,6 @@
 import asyncio
 import gzip
 import importlib
-import logging
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -11,8 +10,6 @@ import yaml
 
 from cynthia.bot.applications.tree import CommandTree
 from cynthia.context.perms import PermsLoader, guild_key
-from cynthia.daemons.cystream import GzipLogHandler
-from cynthia.daemons.nxbt import NXBTDaemon
 from cynthia.utils.drive import Drive
 from cynthia.utils.encounters import (
     DEFAULT_ENCOUNTER_LOG,
@@ -63,14 +60,6 @@ def test_average_interval_ms_drops_outliers():
     assert average_interval_ms(lines) == 1333.3333333333333
     assert average_interval_ms(lines[:1]) is None
     assert average_interval_ms([]) is None
-
-
-def test_watchdog_timeout_never_drops_below_default(tmp_path):
-    drive = Drive(tmp_path)
-    stamps = [f"00:00:{i:02d}" for i in range(20)]
-    with drive.open("fast.csv", "w") as f:
-        f.writelines(f"2026-01-01 {t}.0,Game,500\n" for t in stamps)
-    assert NXBTDaemon.watchdog_timeout(drive, "fast.csv") == 600.0
 
 
 def test_stop_start_markers_are_excluded_from_hunt_time():
@@ -162,20 +151,6 @@ def test_permission_check_does_not_mutate_context_lists(tmp_path):
     assert loader._perms["global"]["privileged"] == before
 
 
-def test_gzip_access_handler_writes_readable_records(tmp_path):
-    path = tmp_path / "access.log.gz"
-    handler = GzipLogHandler(path)
-    record = logging.LogRecord(
-        "uvicorn.access", logging.INFO, "", 0, 'GET / HTTP/1.1" 200', (), None
-    )
-
-    handler.emit(record)
-    handler.close()
-
-    with gzip.open(path, "rt") as stream:
-        assert 'GET / HTTP/1.1" 200' in stream.read()
-
-
 def test_tree_reloads_one_application_and_preserves_old_commands(monkeypatch):
     async def run():
         client = discord.Client(intents=discord.Intents.none())
@@ -265,23 +240,3 @@ def test_every_application_module_and_command_is_registered():
         await client.close()
 
     asyncio.run(run())
-
-
-def test_ternary_waits_out_stale_cv_data(monkeypatch):
-    import asyncio
-    import time
-    from types import SimpleNamespace
-
-    from cynthia.utils.nxbt_utils import Ternary
-
-    monkeypatch.setattr(Ternary, "CV_WAIT_TIMEOUT", 0.5)
-    uns = SimpleNamespace(cv_frame_time=time.time() - 60, scene_matched=False)
-    try:
-        asyncio.run(Ternary("a", "b", "c")._evaluate(uns=uns))
-    except TimeoutError:
-        pass
-    else:
-        raise AssertionError("stale CV data must not yield a false result")
-
-    uns.cv_frame_time = time.time() + 100
-    assert asyncio.run(Ternary("a", "b", "c")._evaluate(uns=uns)) is False

@@ -6,7 +6,6 @@ import logging
 import discord
 from discord import app_commands
 
-from cynthia.daemons.twitch.adapter import request
 from cynthia.exceptions import ExitCynthia
 from cynthia.utils.auth import is_owner
 from cynthia.utils.guardian import GuardianBusyError, GuardianError
@@ -19,6 +18,10 @@ logger = logging.getLogger(__name__)
 # Time for the goodbye to show in the stream's chat pane before it ends
 GOODBYE_SECONDS = 5
 GUARDIAN_BUSY = object()
+
+
+async def request(client, peer, operation, timeout=30, **kwargs):
+    return await client.dman.request(peer, operation, timeout=timeout, **kwargs)
 
 
 async def announce(client, key):
@@ -42,6 +45,9 @@ async def end_stream(client):
     """Say goodbye in Twitch chat, let it show on stream, then end the stream."""
     if await announce(client, "twitch_goodbye_message"):
         await asyncio.sleep(GOODBYE_SECONDS)
+    daemons = getattr(getattr(client, "dman", None), "loaded_daemons", None)
+    if daemons is not None and "OBSDaemon" not in daemons:
+        return
     await request(client, "OBSDaemon", "end_stream")
 
 

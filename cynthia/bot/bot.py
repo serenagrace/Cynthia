@@ -20,7 +20,6 @@ from cynthia.utils.drive import Drive
 from cynthia.utils.guardian import Guardian, publish_heartbeats
 from cynthia.utils.ipc import IPCError
 from cynthia.utils.logger import Logger
-from cynthia.utils.nxbt_utils import load_macros
 from cynthia.utils.onmessage import OnMessage, load_onmessage, save_onmessage
 
 from .applications import CommandTree
@@ -48,6 +47,8 @@ class Bot(commands.Bot):
         self.guardian_reboot_supervised = False
         self.guardian_checkpoint_allowed = False
         self._context = context
+        self.plugins = getattr(context, "plugins", None)
+        self._plugins_reported = False
         self._guardian_task = None
         self._guardian_signal_task = None
         self._guardian_signal_previous = None
@@ -62,7 +63,6 @@ class Bot(commands.Bot):
         self.drive = Drive(context.drive_path)
         self.sync_guild_id = context.env.get("SYNC_GUILD_ID", None) or None
         hosts = context.env.get("STATUS_HOSTS", None) or ""
-        self.ytdl_cookies = context.env.get("YTDL_COOKIES_FILE", None) or None
         self.status_hosts = [h.strip() for h in hosts.split(",") if h.strip()]
         self.database = Database(self.drive)
         if test_mode:
@@ -100,8 +100,6 @@ class Bot(commands.Bot):
         if self.logger.logging_enabled:
             self.onexit["logging"] = self.logger.log_stop
 
-            load_macros(self.drive)
-
             async def onmessage_cleanup(*_):
                 """Persist message handlers during bot shutdown."""
                 save_onmessage(self.database)
@@ -124,6 +122,8 @@ class Bot(commands.Bot):
         """Load command modules, sync commands, and report reload results."""
         n = 0
         n, errors = await self.tree.load_commands()
+        if getattr(self, "plugins", None) is not None:
+            await self._contain_failed_plugins()
         if n:
             self.loaded_command_count = n
             await self._sync_command_tree()
@@ -201,24 +201,68 @@ class Bot(commands.Bot):
 
         count = 0
         self.discovered_cogs = self._discover_cogs(cogs_pkg, cogs_pkg_path)
+        plugins = getattr(self, "plugins", None)
+        if plugins is not None:
+            for plugin in plugins.active.values():
+                self.discovered_cogs.extend(plugin.cogs)
         _logger.notice(f"Loading {len(self.discovered_cogs)} cogs:")
         for cog in self.discovered_cogs:
+            if plugins is not None and any(
+                cog in plugin.cogs for plugin in plugins.disabled.values()
+            ):
+                continue
             try:
                 await self.load_extension(cog)
                 _logger.info(f"  `{cog.removeprefix(cogs_pkg_path + '.')}`")
                 count += 1
             except Exception as e:
                 _logger.error(f"  `{cog}`: failed: {e}")
+                if plugins is not None:
+                    for plugin in list(plugins.active.values()):
+                        if cog in plugin.cogs:
+                            plugins.block(
+                                plugin.name,
+                                "Cog exports failed to load; check the logs.",
+                            )
 
         if count == 0:
             _logger.warning("No cogs loaded.")
         self.loaded_cog_count = count
+        if plugins is not None:
+            await Bot._contain_failed_plugins(self)
+
+    async def _contain_failed_plugins(self):
+        """Unload failed plugin cogs and stop their workers before serving commands."""
+        plugins = self.plugins
+        if not plugins.disabled:
+            return
+        for plugin in reversed(list(plugins.disabled.values())):
+            for cog in reversed(plugin.cogs):
+                if cog in self.extensions:
+                    try:
+                        await self.unload_extension(cog)
+                    except Exception:
+                        _logger.exception("Could not unload failed plugin cog %s.", cog)
+        names = {
+            daemon
+            for name in plugins.disabled
+            for daemon in getattr(self.dman, "plugin_daemons", {}).get(name, [])
+        }
+        if names:
+            for name in reversed(self.dman._dependency_order()):
+                if name in names and name in self.dman.running_daemons:
+                    await self.dman.stop_daemons(daemons=[name])
+        self.loaded_cog_count = len(self.extensions)
 
     async def reload_cog(self, extension):
         """Reload one cog; discord.py rolls back to the old cog if the new one fails."""
         self.discovered_cogs = self._discover_cogs(
             importlib.resources.files("cynthia.bot.cogs"), "cynthia.bot.cogs"
         )
+        plugins = getattr(self, "plugins", None)
+        if plugins is not None:
+            for plugin in plugins.active.values():
+                self.discovered_cogs.extend(plugin.cogs)
         if extension not in self.discovered_cogs:
             return f"Unknown cog: {extension}"
         try:
@@ -246,10 +290,11 @@ class Bot(commands.Bot):
         _logger.notice(f"Member of {len(guilds)} guilds.")
         self.perms = Namespace(self.permsloader(self))
         self.perms_check = self.permsloader.check
+        if not self.test_mode:
+            await self.dman.start_services()
         await self.load_cogs()
         await self.reload_tree()
         if not self.test_mode:
-            await self.dman.start_services()
             self._daemon_events_task = asyncio.create_task(self.deliver_daemon_events())
             self._owner_chat_task = asyncio.create_task(self.owner_conversations())
             self._state_task = asyncio.create_task(self.publish_bot_state())
@@ -418,6 +463,11 @@ class Bot(commands.Bot):
         await load_onmessage(self)
         _logger.notice("Ready.")
         await self.change_presence(status=discord.Status.online)
+        if getattr(self, "plugins", None) is not None and not self._plugins_reported:
+            self._plugins_reported = True
+            from cynthia.views.plugins import report_plugins
+
+            await report_plugins(self)
 
     async def on_message(self, message):
         """Run registered message handlers and respond to permitted messages."""

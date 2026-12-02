@@ -1,7 +1,7 @@
 # CyNX network daemon
 
-**Source:** `cynthia/daemons/cynx.py` — `CyNXDaemon` and its `run_client`
-worker; protocol client in `cynthia/utils/cynx.py`.
+**Source:** CyNX plugin `cynx/wired.py` — `CyNXDaemon` and its `run_client`
+worker; protocol client in `cynx/transport.py`.
 
 ## Responsibility
 
@@ -56,8 +56,9 @@ unexpected network-loss recovery is unchanged.
 `cynx.enabled`, `cynx.auto_connect`, command/macro ports, heartbeat/discovery timing, and
 `CYNX_PASSPHRASE` are supplied to this daemon from `Context`. Discovery is LAN
 broadcast, not a configured static host. Do not log the shared passphrase; the
-error relay redacts it and remembers up to 256 error IDs per worker run. New
-error events continue to enter local logs; owner alerts throttle identical
+error relay redacts it and remembers up to 256 error IDs per worker run. The
+first connected error snapshot is treated as history; subsequent new events
+enter local logs. Owner alerts throttle identical
 messages for 60 seconds, and the child-owned notification queue is bounded to
 100 items.
 
@@ -68,4 +69,4 @@ can still recover from a later network interruption.
 Keep `CyNXClient` as the network protocol owner and use the IPC `request()`
 bridge for consumers outside this process. Do not open a second set of sockets
 from commands or cogs. Tests for step acknowledgment order, cancellation,
-reconnect, fallback and shutdown are in `tests/test_cynx.py`.
+reconnect, fallback and shutdown are in the CyNX plugin's `tests/test_cynx.py`.

@@ -14,7 +14,6 @@ class Defaults:
         "SYNC_GUILD_ID": None,
         "STATUS_HOSTS": None,
         "CYNX_PASSPHRASE": None,
-        "YTDL_COOKIES_FILE": None,
         # obs-websocket (OBS 28+): Tools > WebSocket Server Settings
         "OBS_WS_HOST": None,
         "OBS_WS_PORT": None,

@@ -13,93 +13,6 @@ from cynthia.utils.drive import Drive
 from cynthia.utils.onmessage import OnMessage
 
 
-@pytest.mark.parametrize("forced", [False, True])
-def test_named_macro_queue_preserves_or_persists_definition(
-    monkeypatch, tmp_path, forced
-):
-    import json
-    from unittest.mock import AsyncMock
-
-    from cynthia.bot.applications.nxbt import queue_macro_context
-    from cynthia.utils.nxbt_utils import Macro
-
-    monkeypatch.setattr(Macro, "_macro_tree", {"custom": "A"})
-    persisted = {"custom": "A"}
-
-    async def request(peer, operation, **fields):
-        if operation == "define_macro":
-            persisted[fields["name"]] = fields["macro"]
-            (tmp_path / "macros.json").write_text(json.dumps(persisted))
-
-    interaction = SimpleNamespace(
-        client=SimpleNamespace(
-            dman=SimpleNamespace(
-                request=AsyncMock(side_effect=request),
-                running_daemons={"NXBTDaemon": SimpleNamespace(connected=True)},
-            )
-        ),
-        response=SimpleNamespace(defer=AsyncMock()),
-        followup=SimpleNamespace(send=AsyncMock()),
-    )
-    text = ("$!custom" if forced else "$custom") + "\nB"
-    asyncio.run(
-        queue_macro_context.callback(interaction, SimpleNamespace(content=text))
-    )
-    assert Macro._macro_tree["custom"] == ("B" if forced else "A")
-    assert persisted == Macro._macro_tree
-    operations = [
-        call.args[1] for call in interaction.client.dman.request.await_args_list
-    ]
-    assert operations == (["define_macro", "queue"] if forced else ["queue"])
-    if forced:
-        assert json.loads((tmp_path / "macros.json").read_text()) == {"custom": "B"}
-
-
-def test_define_macro_ipc_failure_does_not_leave_local_phantom(monkeypatch):
-    from unittest.mock import AsyncMock
-
-    from cynthia.bot.applications.nxbt import define_macro
-    from cynthia.utils.nxbt_utils import Macro
-
-    monkeypatch.setattr(Macro, "_macro_tree", {"custom": "A"})
-    interaction = SimpleNamespace(
-        client=SimpleNamespace(
-            dman=SimpleNamespace(
-                request=AsyncMock(side_effect=RuntimeError("unavailable"))
-            )
-        ),
-        response=SimpleNamespace(defer=AsyncMock()),
-        followup=SimpleNamespace(send=AsyncMock()),
-    )
-    with pytest.raises(RuntimeError, match="unavailable"):
-        asyncio.run(
-            define_macro.callback(interaction, SimpleNamespace(content="$custom\nB"))
-        )
-    assert Macro._macro_tree == {"custom": "A"}
-
-
-def test_onmessage_named_definition_is_uploaded_before_queue(monkeypatch):
-    from unittest.mock import AsyncMock
-
-    from cynthia.utils.nxbt_utils import Macro
-
-    monkeypatch.setattr(Macro, "_macro_tree", {})
-    dman = SimpleNamespace(
-        request=AsyncMock(),
-        running_daemons={"NXBTDaemon": SimpleNamespace(connected=True)},
-    )
-    asyncio.run(
-        OnMessage().nxbt_action(
-            SimpleNamespace(dman=dman), SimpleNamespace(content="$custom\nB")
-        )
-    )
-    assert Macro._macro_tree == {"custom": "B"}
-    assert [call.args for call in dman.request.await_args_list] == [
-        ("NXBTDaemon", "define_macro"),
-        ("NXBTDaemon", "queue"),
-    ]
-
-
 def test_context_uses_isolated_config_permissions_and_env_files(tmp_path, monkeypatch):
     config_path = tmp_path / "config.yaml"
     perms_path = tmp_path / "perms.yaml"
@@ -210,34 +123,6 @@ def test_drive_path_env_overrides_config(tmp_path, monkeypatch):
     assert context.config.drive_path == "/from/config"
 
 
-def test_uvc_resets_usb_only_when_id_is_configured(monkeypatch):
-    from unittest.mock import AsyncMock
-
-    from cynthia.daemons import uvc
-
-    run = Mock()
-    monkeypatch.setattr(uvc.subprocess, "run", run)
-    monkeypatch.setattr(uvc.asyncio, "sleep", AsyncMock())
-    monkeypatch.setattr(
-        uvc.cv2,
-        "VideoCapture",
-        Mock(
-            return_value=Mock(
-                get=Mock(return_value=0), read=Mock(return_value=(False, None))
-            )
-        ),
-    )
-
-    for usb_id, expected in (("0fd9:009b", 1), (None, 0)):
-        run.reset_mock()
-        asyncio.run(uvc.UVC(usb_id).setup())
-        assert run.call_count == expected
-        if expected:
-            run.assert_called_once_with(
-                ["usbreset", usb_id], capture_output=True, text=True
-            )
-
-
 def test_env_loader_file_values_are_overridden_by_process_environment(
     tmp_path, monkeypatch
 ):
@@ -288,20 +173,17 @@ def test_onmessage_filters_channel_and_dispatches_matching_message():
     logger.log_message.assert_called_once_with(message)
 
 
-def test_onmessage_controller_input_uses_ipc_only_when_connected(monkeypatch):
+def test_legacy_controller_message_rule_is_inert_without_plugin(monkeypatch):
     from unittest.mock import AsyncMock
 
-    from cynthia.utils.nxbt_utils import Macro
-
-    monkeypatch.setattr(Macro, "_macro_tree", {})
-    daemon = SimpleNamespace(connected=False)
-    dman = SimpleNamespace(running_daemons={"NXBTDaemon": daemon}, request=AsyncMock())
-    unit = OnMessage(action_type="nxbt")
-    message = SimpleNamespace(content="A")
-    asyncio.run(unit.nxbt_action(SimpleNamespace(dman=dman), message))
+    monkeypatch.delitem(OnMessage.action_handlers, "nxbt", raising=False)
+    dman = SimpleNamespace(
+        running_daemons={"NXBTDaemon": SimpleNamespace(connected=True)},
+        request=AsyncMock(),
+    )
+    asyncio.run(
+        OnMessage(action_type="nxbt").nxbt_action(
+            SimpleNamespace(dman=dman), SimpleNamespace(content="A")
+        )
+    )
     dman.request.assert_not_awaited()
-    daemon.connected = True
-    asyncio.run(unit.nxbt_action(SimpleNamespace(dman=dman), message))
-    dman.request.assert_awaited_once()
-    assert dman.request.await_args.args == ("NXBTDaemon", "queue")
-    assert isinstance(dman.request.await_args.kwargs["macro"], str)

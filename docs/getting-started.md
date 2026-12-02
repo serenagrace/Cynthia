@@ -11,8 +11,8 @@ features are optional and have separate guides.
 - Root-capable host access for NXBT Bluetooth control. `bin/run.sh` invokes the
   bot with `sudo`.
 
-The package's PaddleOCR/PaddlePaddle stack is supported here on Python 3.11;
-Python 3.12+ is outside the declared package range. Capture and Switch control
+Python 3.12+ is outside the declared package range. Optional CyCV OCR uses
+PaddleOCR/PaddlePaddle. Capture and Switch control
 also require their corresponding hardware, drivers, and system packages. The
 optional local Ollama model is a separate service.
 
@@ -38,29 +38,38 @@ For headless OBS on Arch, add `obs-studio`, `obs-studio-plugin-browser`, and
 `xorg-server-xvfb`. Arch's official repositories may not provide Python 3.11;
 if using an AUR package such as `python311`, review its build files and use
 `python3.11` for the environment. The video capture stack
-uses `v4l2-ctl`, and Discord voice playback uses FFmpeg and Opus. `tmux` is
+uses `v4l2-ctl`, and the optional CyDJ plugin uses FFmpeg and Opus. `tmux` is
 needed only for the sample boot-time deployment.
 
 Create the virtual environment named `env` (the run and deployment scripts
-expect that name) and select exactly one Paddle build:
+expect that name):
 
 ```bash
 python3.11 -m venv env
 source env/bin/activate
 python -m pip install --upgrade pip
-python -m pip install -e ".[cpu]"
+python -m pip install -e .
 ```
 
-On an NVIDIA host with a CUDA 12.6-compatible driver, use the GPU wheel instead:
+Select the plugins you need in `plugins.toml` as described in
+[Plugins](plugins.md). CyCV additionally needs exactly one Paddle runtime,
+installed in the bot environment before starting Cynthia:
 
 ```bash
-python -m pip install -e ".[gpu]" \
+python -m pip install "paddlepaddle==3.2.2"
+```
+
+For an NVIDIA host with a CUDA 12.6-compatible driver, install the GPU
+runtime instead:
+
+```bash
+python -m pip install "paddlepaddle-gpu==3.2.2" \
   --extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu126/
 ```
 
-Do not install both `cpu` and `gpu`. To switch an existing environment,
-uninstall its current Paddle package before installing the other extra. The
-bot can use GPU OCR with the GPU build and otherwise runs on CPU.
+Do not install both runtimes. To switch an existing environment, uninstall its
+current Paddle package before installing the other. CyCV can use GPU OCR with
+the GPU build and otherwise runs on CPU.
 
 ### Optional Python packages
 
@@ -69,26 +78,21 @@ install Python packages, not operating-system programs or model weights.
 
 | Extra | Packages added | Install |
 | --- | --- | --- |
-| `cpu` | CPU PaddlePaddle OCR runtime | `python -m pip install -e ".[cpu]"` |
-| `gpu` | CUDA PaddlePaddle OCR runtime | Use the GPU command above, including Paddle's CUDA index. |
-| `dev` | Black, isort, pytest, and build | `python -m pip install -e ".[dev]"` |
-| `cyclient` | pypresence and requests for desktop Discord Rich Presence | `python -m pip install -e ".[cyclient]"` |
+| `dev` | Black, isort, pytest, build, HTTP and OBS test dependencies | `python -m pip install -e ".[dev]"` |
 
-Choose one OCR runtime, even when adding other extras. For a fresh CPU
-development environment with Rich Presence, install them together:
+The `cpu` and `gpu` core extras remain available for compatibility, but are
+not needed without CyCV.
 
-```bash
-python -m pip install -e ".[cpu,dev,cyclient]"
-```
-
-`cyclient` runs on the machine with Discord desktop, which may differ from
-the bot host. To avoid installing the full Python 3.11 bot stack there,
-install only its two dependencies and run the standalone script:
+CyClient now ships with [CyAPI](https://github.com/serenagrace/cyapi) and
+runs on the machine with Discord desktop, which may differ from the bot host.
+From a CyAPI checkout, install `.[client]` in a Python 3.11 environment and
+run `cyclient`. To avoid installing the full bot stack there, install only its
+two dependencies and run its standalone script from the CyAPI checkout:
 
 ```bash
 python3 -m venv client-env
 client-env/bin/python -m pip install pypresence requests
-client-env/bin/python tools/cyclient.py
+client-env/bin/python cyapi/cyclient.py
 ```
 
 See [Rich Presence configuration](development.md#discord-rich-presence-client)
@@ -132,8 +136,8 @@ Ollama is a separate optional service, not a Python extra; see the
 [Ollama and voice installation commands](local-chat.md#install-ollama).
 Piper TTS is already included in Cynthia's Python dependencies; selecting
 and downloading a voice does not require another `pip` extra.
-Wired Switch control instead requires the separate
-[CyNX installation](https://github.com/serenagrace/cynx/blob/development/docs/installation.md)
+Switch control requires the CyNX plugin. Wired control additionally requires
+the separate [CyNX Wired installation](https://github.com/serenagrace/cynx-wired/blob/master/docs/installation.md)
 on the Raspberry Pi, not on the Cynthia host.
 
 ## Runtime files
@@ -166,7 +170,7 @@ variables override values from that file.
 | `TWITCH_STREAM_KEY`, `OBS_STREAM_KEY` | No | Streaming key; `TWITCH_STREAM_KEY` takes precedence for `/twitch`. |
 | `TWITCH_CHANNEL` | No | Twitch channel used by the viewer's chat pane and related commands. |
 | `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET` | No | Twitch application credentials for broadcaster authorization. |
-| `YTDL_COOKIES_FILE` | No | Optional browser-exported cookies for restricted YouTube videos. |
+| `YTDL_COOKIES_FILE` | No | Optional CyDJ plugin browser-exported cookies for restricted YouTube videos. |
 
 Never put tokens or passphrases on the drive. Twitch authorization tokens and
 other local secrets belong in the bot's working directory; protect them from
@@ -261,9 +265,8 @@ there.
 
 ## Dependency maintenance
 
-The OCR dependencies are intentionally pinned and constrained as a compatible
+CyCV's OCR dependencies are intentionally pinned and constrained as a compatible
 set: PaddleOCR/PaddleX and PyYAML versions are coupled, and the current OpenCV
 and NumPy ranges avoid a NumPy 2 migration. Before changing these requirements,
 resolve dependencies, run the tests, and exercise OCR on the supported CPU and
-GPU environments. See `pyproject.toml` and the repository's Dependabot
-configuration for the active constraints.
+GPU environments. See CyCV's `pyproject.toml` for the active constraints.

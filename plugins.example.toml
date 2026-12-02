@@ -1,0 +1,8 @@
+# Copy to plugins.toml. Listing a repository authorizes execution of its code.
+# List every required plugin explicitly; see docs/plugins.md.
+plugins = []
+
+# [[plugins]]
+# name = "example"
+# repository = "https://github.com/your-account/cynthia-example"
+# ref = "main" # Optional branch, tag, or full commit; default: remote HEAD.

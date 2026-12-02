@@ -1,6 +1,6 @@
 # USB capture daemon
 
-**Source:** `cynthia/daemons/uvc.py` — `UVCDaemon` supervises the `UVC` reader.
+**Source:** CyCapture's `cycapture/uvc.py` — `UVCDaemon` supervises the `UVC` reader.
 
 ## Responsibility
 
@@ -30,5 +30,5 @@ resets a card that keeps delivering an unchanged picture.
 
 Keep device I/O inside `UVC` and supervise it from `UVCDaemon`. Publish complete
 frames with capture timestamps and release shared-ring claims promptly. Device
-format, mode selection, and capture recovery are exercised in
-`tests/test_streaming.py`, `tests/test_cv_scenes.py`, and `tests/test_frames.py`.
+format and recovery are exercised in CyCapture's `tests/test_capture_ipc.py`
+and `tests/test_frames.py`; core `tests/test_streaming.py` covers mode selection.

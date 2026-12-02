@@ -2,7 +2,7 @@
 
 ## Setup and validation
 
-- The package requires **Python 3.11** (`requires-python=">=3.11,<3.12"` in `pyproject.toml`); `paddlepaddle==3.2.2` and `numpy<2` have no Python 3.14 wheels. `tools/cyclient.py` is a standalone script (`cyclient` extra) and is not tied to this constraint. Install it with `python -m pip install -e ".[cpu]"` (or `".[gpu]"` with Paddle's CUDA index, see README); the `cynthia` console entry point resolves to `cynthia.__main__:main`.
+- The package requires **Python 3.11** (`requires-python=">=3.11,<3.12"` in `pyproject.toml`); `paddlepaddle==3.2.2` and `numpy<2` have no Python 3.14 wheels. CyClient ships with CyAPI; its standalone script is not tied to the bot's Python constraint. Install Cynthia with `python -m pip install -e ".[cpu]"` (or `".[gpu]"` with Paddle's CUDA index, see README); the `cynthia` console entry point resolves to `cynthia.__main__:main`.
 - Run the bot with `cynthia --config config.yaml --perms perms.yaml`. It reads `DISCORD_BOT_TOKEN` (required) and `OTP_SECRET` (optional) from the repository-root `.env`. `config.yaml` must exist; nested values are recursively merged over `context.defaults.Defaults`.
 - Format Python with `bin/black.sh`; it runs Black over the repository using the `py311` target. There is a pytest suite in `tests/` (`python -m pytest`; `-m "not discord_live"` skips the live-bot checks). `cynthia/bot/applications/test.py` defines Discord test commands, not Python tests.
 - Copilot CLI's `.github/mcp.json` exposes only the read-only `/api/user_status` and `/api/viewers` endpoints. Start the bot so the local FastAPI daemon serves its OpenAPI spec at `http://127.0.0.1:8000/openapi.json` before using those tools.

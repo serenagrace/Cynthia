@@ -1,6 +1,6 @@
 # Twitch daemon
 
-**Source:** `cynthia/daemons/twitch/` — `TwitchDaemon`, API and chat helpers.
+**Source:** cynthia-twitch's `cynthia_twitch/` — `TwitchDaemon`, API and chat helpers.
 
 ## Responsibility and update policy
 
@@ -32,5 +32,5 @@ through the bot's Discord adapter. Pending notifications are not persisted.
 Keep API polling rate-limited and apply only stable values. If changing the
 persisted format, preserve compatibility with the last-applied state file.
 Test title confirmation, persistence, and homepage live publication in
-`tests/test_twitchinfo.py` and `tests/test_homepage.py`. See the
+cynthia-twitch's `tests/test_twitchinfo.py` and `tests/test_homepage_twitch.py`. See the
 [Twitch/streaming guide](../../streaming.md) for operator behavior.

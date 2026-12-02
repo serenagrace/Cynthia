@@ -1,6 +1,6 @@
 # Audio capture daemon
 
-**Source:** `cynthia/daemons/audio.py` — `AudioDaemon`, `DropoutRepair`.
+**Source:** CyCapture's `cycapture/audio.py` — `AudioDaemon`, `DropoutRepair`.
 
 ## Responsibility
 
@@ -28,5 +28,5 @@ written as whole stereo frames to the shared ring.
 Keep ALSA/FFmpeg process ownership in the worker loop. Audio buffers are
 consumed by `OBSFeedDaemon`, `WebRTCDaemon`, and `CYStream`; preserve capture
 timestamps and whole-frame alignment when changing reads or buffering. Test
-dropout repair and subprocess retry behavior in `tests/test_streaming.py` and
-`tests/test_frames.py`.
+dropout repair and subprocess retry behavior in CyCapture's
+`tests/test_capture_ipc.py` and `tests/test_frames.py`.

@@ -602,10 +602,11 @@ def test_guardian_rejects_oversized_reply():
     asyncio.run(run())
 
 
-def test_main_does_not_duplicate_guardian_reboot(monkeypatch):
+def test_main_does_not_duplicate_guardian_reboot(monkeypatch, tmp_path):
     import cynthia.__main__ as main
     from cynthia.exceptions import ExitCynthia
 
+    monkeypatch.chdir(tmp_path)
     for supervised in (False, True):
         bot = SimpleNamespace(
             kill_reason=(ExitCynthia, ExitCynthia("Reboot"), None),
@@ -830,5 +831,37 @@ def test_guardian_sigterm_schedules_one_cleanup(monkeypatch, enabled, test_mode)
         else:
             remove.assert_not_called()
             restore.assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_shutdown_skips_optional_obs_when_not_installed(monkeypatch):
+    async def run():
+        from cynthia.bot.applications import control
+
+        monkeypatch.setattr(control, "announce", AsyncMock(return_value=False))
+        client = SimpleNamespace(
+            dman=SimpleNamespace(loaded_daemons={}, request=AsyncMock())
+        )
+        await control.end_stream(client)
+        client.dman.request.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_shutdown_does_not_skip_unavailable_installed_obs(monkeypatch):
+    async def run():
+        from cynthia.bot.applications import control
+
+        monkeypatch.setattr(control, "announce", AsyncMock(return_value=False))
+        client = SimpleNamespace(
+            dman=SimpleNamespace(
+                loaded_daemons={"OBSDaemon": object()},
+                running_daemons={},
+                request=AsyncMock(side_effect=DaemonUnavailable("offline")),
+            )
+        )
+        with pytest.raises(DaemonUnavailable):
+            await control.end_stream(client)
 
     asyncio.run(run())

@@ -13,7 +13,6 @@ from multiprocessing import Manager
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy
 from discord import app_commands
 
 from cynthia.utils.drive import Drive
@@ -22,7 +21,7 @@ from cynthia.utils.namespace import Namespace
 from cynthia.utils.streamcfg import init_settings, shows_no_signal
 
 from .daemon import Daemon
-from .frames import AudioRing, FrameRing
+from .service import ServiceDaemon
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
@@ -37,6 +36,41 @@ FREEZE_RECOVER_CHANGES = 5
 FREEZE_ESCALATE_ATTEMPTS = 3
 # Frames older than this are a stall, not a freeze
 FREEZE_FRESH_SECONDS = 5
+
+
+def _core_modules(directory):
+    """Discover core daemons without importing optional legacy media packages."""
+    excluded = {
+        "dman",
+        "daemon",
+        "frames",
+        "service",
+        "audio",
+        "cynx",
+        "cv",
+        "cystream",
+        "obs",
+        "obsfeed",
+        "nxbt",
+        "twitch",
+        "uvc",
+        "webrtc",
+    }
+    prefix = "cynthia.daemons."
+    modules = []
+    for info in pkgutil.iter_modules([str(directory)], prefix=prefix):
+        name = info.name.removeprefix(prefix)
+        if name in excluded:
+            continue
+        modules.append(name)
+        if info.ispkg:
+            modules.extend(
+                nested.name.removeprefix(prefix)
+                for nested in pkgutil.walk_packages(
+                    [str(directory / name)], prefix=info.name + "."
+                )
+            )
+    return sorted(modules)
 
 
 def describe_seconds(seconds):
@@ -107,7 +141,7 @@ class FB0:
     @staticmethod
     def nbytes():
         """Return the byte size of one RGB frame buffer."""
-        return FB0.WIDTH * FB0.HEIGHT * FB0.CHANNELS * numpy.dtype(numpy.uint8).itemsize
+        return FB0.WIDTH * FB0.HEIGHT * FB0.CHANNELS
 
     @staticmethod
     def shape():
@@ -124,7 +158,14 @@ class DMan:
     """Manage daemon discovery, shared frame buffers, and process lifecycle."""
 
     RELOADABLE = ("CYStream", "UVCDaemon")
-    RESTARTABLE = ("UVCDaemon", "CVDaemon", "OBSDaemon", "TwitchDaemon", "LLMDaemon")
+    RESTARTABLE = (
+        "UVCDaemon",
+        "CVDaemon",
+        "OBSDaemon",
+        "TwitchDaemon",
+        "LLMDaemon",
+        "WebHostDaemon",
+    )
     STALL_TIMEOUT = 30
     RESTART_BACKOFF = 10
     RECOVERY_LIMIT = 3
@@ -139,10 +180,6 @@ class DMan:
         self.__loaded_daemons = Namespace()
         self.__running_daemons = Namespace()
         self.__previously_loaded_modules = list()
-        self.ring = FrameRing(FB0.shape())
-        # The card's own NV12, kept so encoders skip the BGR round trip
-        self.native_ring = FrameRing(FB0.native_shape())
-        self.audio_ring = AudioRing()
         self.pending_state = {}
         self._last_restart = {}
         self._needs_restart = set()
@@ -171,7 +208,13 @@ class DMan:
         self._pending_configuration = {}
         self.uns.controller_backend = "none"
         init_settings(self.uns, self.context.config)
-        self.load_daemons()
+        try:
+            self.load_daemons()
+            self.ring, self.native_ring, self.audio_ring = self._create_frame_rings()
+        except BaseException:
+            self.manager.shutdown()
+            self._runtime.cleanup()
+            raise
         for name, cls in self.loaded_daemons.items():
             if getattr(cls, "IPC_SERVICE", False):
                 self.endpoints[name] = str(Path(self._runtime.name) / f"{name}.sock")
@@ -184,14 +227,7 @@ class DMan:
         self.clear_daemons()
 
         self.__directory = Path(__file__).parent
-        self.__modules = sorted(
-            info.name.removeprefix("cynthia.daemons.")
-            for info in pkgutil.walk_packages(
-                [str(self.__directory)], prefix="cynthia.daemons."
-            )
-            if info.name.removeprefix("cynthia.daemons.")
-            not in {"dman", "daemon", "frames", "service"}
-        )
+        self.__modules = _core_modules(self.__directory)
         logger.debug(
             f"Loading {len(self.modules)} daemon modules from {self.daemon_directory}:"
         )
@@ -243,8 +279,98 @@ class DMan:
                 logger.debug(f"  `{module}`")
             else:
                 logger.error(f"No daemon found in module: `{module}`")
+        llm = self.__loaded_daemons.pop("LLMDaemon", None)
+        plugins = getattr(getattr(self, "context", None), "plugins", None)
+        self.plugin_daemons = {}
+        if plugins is not None:
+            for name, plugin in list(plugins.active.items()):
+                if name not in plugins.active:
+                    continue
+                added = []
+                replaced = {}
+                try:
+                    for export in plugin.web:
+                        module, symbol = export.split(":")
+                        if not callable(
+                            getattr(importlib.import_module(module), symbol)
+                        ):
+                            raise ValueError(f"Not a web router factory: {export}")
+                    for export in plugin.daemons:
+                        module, symbol = export.split(":")
+                        daemon = getattr(importlib.import_module(module), symbol)
+                        if (
+                            not isinstance(daemon, type)
+                            or not issubclass(daemon, Daemon)
+                            or daemon in {Daemon, ServiceDaemon}
+                        ):
+                            raise ValueError(f"Not a concrete daemon: {export}")
+                        if daemon.__name__ in self.__loaded_daemons:
+                            existing = self.__loaded_daemons[daemon.__name__]
+                            if (
+                                daemon.__name__ not in plugin.replaces
+                                or not existing.__module__.startswith(
+                                    "cynthia.daemons."
+                                )
+                            ):
+                                raise ValueError(
+                                    f"Duplicate daemon name: {daemon.__name__}"
+                                )
+                            replaced[daemon.__name__] = existing
+                        self.__loaded_daemons[daemon.__name__] = daemon
+                        added.append(daemon.__name__)
+                    self._dependency_order()
+                    self.plugin_daemons[name] = added
+                except Exception:
+                    for daemon_name in added:
+                        self.__loaded_daemons.pop(daemon_name, None)
+                    for daemon_name, daemon in replaced.items():
+                        self.__loaded_daemons[daemon_name] = daemon
+                    logger.exception("Could not load exports for plugin %s.", name)
+                    plugins.block(
+                        name, "Plugin exports failed validation; check the logs."
+                    )
+                    errors.append(f"Plugin {name}: export loading failed.")
+            if any(plugin.web for plugin in plugins.active.values()):
+                from cynthia.web_service import WebHostDaemon
+
+                self.__loaded_daemons["WebHostDaemon"] = WebHostDaemon
+        if llm is not None:
+            if all(name in self.__loaded_daemons for name in llm.REQUIRES):
+                self.__loaded_daemons["LLMDaemon"] = llm
+            else:
+                logger.info(
+                    "LLM daemon is disabled without its required Twitch service."
+                )
         self._dependency_order()
         return len(self.loaded_daemons), errors
+
+    def _create_frame_rings(self):
+        """Create capture rings only when an active plugin provides them."""
+        plugins = getattr(self.context, "plugins", None)
+        if plugins is not None:
+            providers = [
+                (name, plugin.frame_provider)
+                for name, plugin in plugins.active.items()
+                if plugin.frame_provider
+            ]
+            if len(providers) > 1:
+                for name, _ in providers:
+                    plugins.block(name, "Multiple plugins provide capture frame rings.")
+                self.load_daemons()
+            elif providers:
+                name, export = providers[0]
+                try:
+                    module, symbol = export.split(":")
+                    factory = getattr(importlib.import_module(module), symbol)
+                    ring, native_ring, audio_ring = factory()
+                    return ring, native_ring, audio_ring
+                except Exception:
+                    logger.exception(
+                        "Could not create frame rings for plugin %s.", name
+                    )
+                    plugins.block(name, "Frame ring provider failed; check the logs.")
+                    self.load_daemons()
+        return None, None, None
 
     def _dependency_order(self, names=None):
         ordered, visiting, visited = [], set(), set()
@@ -309,8 +435,30 @@ class DMan:
                 wait_ready(name)
                 for name in self._dependency_order()
                 if name in self.endpoints
+                and name not in getattr(self, "_intentional_stops", set())
             )
         )
+        plugins = getattr(self.context, "plugins", None)
+        if plugins is not None and "WebHostDaemon" in self.endpoints:
+            try:
+                status = await self.request("WebHostDaemon", "status", timeout=5)
+                for name, error in status["errors"].items():
+                    if name in plugins.active:
+                        plugins.block(name, f"Web route registration failed: {error}")
+                active = [name for name in status["plugins"] if name in plugins.active]
+                if active != status["plugins"]:
+                    await self.request(
+                        "WebHostDaemon",
+                        "set_plugins",
+                        timeout=20,
+                        names=list(plugins.active),
+                    )
+            except Exception:
+                logger.exception("Could not verify plugin web routes.")
+                for name, plugin in list(plugins.active.items()):
+                    if name in plugins.active and plugin.web:
+                        plugins.block(name, "Shared web host is unavailable.")
+                await self.stop_daemons(daemons=["WebHostDaemon"])
         await self.configure(self.context.config.dict())
 
     async def _notify_event(self, source, text, alert=False):
@@ -455,12 +603,21 @@ class DMan:
                 if pending is None or pending[1] <= revision:
                     self._pending_configuration[name] = (settings, revision)
 
-        await asyncio.gather(*(apply(name) for name in self.endpoints if name != "Bot"))
+        await asyncio.gather(
+            *(
+                apply(name)
+                for name in self.endpoints
+                if name != "Bot"
+                and name not in getattr(self, "_intentional_stops", set())
+            )
+        )
         return failures
 
     async def retry_configuration(self):
         """Resync startup or failed snapshots after a peer becomes available."""
         for name, (settings, revision) in list(self._pending_configuration.items()):
+            if name in getattr(self, "_intentional_stops", set()):
+                continue
             try:
                 await self.request(
                     name, "configure", settings=settings, revision=revision, timeout=10
@@ -620,9 +777,12 @@ class DMan:
             if getattr(self, "_event_server", None) is not None:
                 await self._event_server.close()
                 self._event_server = None
-            self.ring.close(unlink=True)
-            self.native_ring.close(unlink=True)
-            self.audio_ring.close()
+            if self.ring is not None:
+                self.ring.close(unlink=True)
+            if self.native_ring is not None:
+                self.native_ring.close(unlink=True)
+            if self.audio_ring is not None:
+                self.audio_ring.close()
             # Without this the shared-state manager process outlives the bot
             self.manager.shutdown()
             if hasattr(self, "_runtime"):
@@ -661,7 +821,12 @@ class DMan:
         now = time.time() if now is None else now
         stalled = []
         uvc = self.__running_daemons.get("UVCDaemon", None)
-        if uvc is not None and uvc.process.is_alive() and uvc.ns.run:
+        if (
+            uvc is not None
+            and self.ring is not None
+            and uvc.process.is_alive()
+            and uvc.ns.run
+        ):
             last = getattr(uvc, "started_at", now)
             last = max(last, self.ring.last_time_ns / 1e9)
             if now - last > self.STALL_TIMEOUT:
@@ -1020,7 +1185,7 @@ class DMan:
         """
         now = time.time() if now is None else now
         uvc = self.__running_daemons.get("UVCDaemon", None)
-        if uvc is None or not uvc.process.is_alive():
+        if uvc is None or self.ring is None or not uvc.process.is_alive():
             return None
         timeout = float(
             self.context.config.get("capture_freeze_seconds", DEFAULT_FREEZE_SECONDS)

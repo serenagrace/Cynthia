@@ -127,6 +127,7 @@ class ServiceDaemon(Daemon):
             *self._rings,
             type(self).__name__,
         )
+        self.context.namespace = ns
         asyncio.run(self._main())
 
     async def _main(self):

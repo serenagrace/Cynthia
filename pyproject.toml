@@ -3,7 +3,7 @@ requires = ["setuptools >= 84.2.1"]
 build-backend = "setuptools.build_meta"
 [project]
 name="cynthia"
-version="1.10.2"
+version="2.0.0"
 description="Discord bot with wired and Bluetooth Nintendo Switch automation, capture, and streaming"
 readme="README.md"
 license="GPL-3.0-or-later"
@@ -15,22 +15,18 @@ classifiers=[
 ]
 requires-python=">=3.11,<3.12"
 dependencies = [
-    "discord-py[voice]",
-    "nxbt @ git+https://github.com/serenagrace/nxbt@cynthia-patches",
+    "discord-py",
     "python-dotenv==1.2.4",
     "pyyaml==6.0.2",
     "pyotp",
+    "packaging>=24",
     "rapidfuzz",
-    "yt-dlp",
     "requests-async",
     "uvicorn",
-    "scikit-image",
-    "paddleocr==3.7.0",
+    "wsproto>=1",
     "fastapi",
-    "obsws-python>=1.8.1",
-    "xxhash==4.0.2",
     "numpy<2.0.0",
-    "opencv-python-headless<5.1",
+    "aiohttp",
     "better-profanity==0.7.0",
     "piper-tts==1.8.0"
 ]
@@ -40,8 +36,14 @@ dependencies = [
 # The GPU wheel is hosted on Paddle's own index; see README for the extra index URL.
 cpu = ["paddlepaddle==3.2.2"]
 gpu = ["paddlepaddle-gpu==3.2.2"]
-dev = ["black", "isort", "pytest", "build"]
-cyclient = ["pypresence", "requests"]
+dev = [
+    "black",
+    "isort",
+    "pytest",
+    "build",
+    "httpx",
+    "obsws-python>=1.8.1",
+]
 
 [project.urls]
 Homepage="https://github.com/serenagrace/cynthia"
@@ -55,20 +57,6 @@ cynthia="cynthia.__main__:main"
 include-package-data = false
 
 [tool.setuptools.package-data]
-"cynthia.daemons" = [
-    "scenes/bdsp_route_202.png",
-    "scenes/bdsp_run.png",
-    "scenes/bdsp_tbox.png",
-    "scenes/elgato_no_signal.png",
-    "scenes/quick_settings_sleep.png",
-    "scenes/roamer.png",
-    "scenes/switch_boot_screen.png",
-    "scenes/switch_change_grip_order.png",
-    "scenes/switch_change_grip_order_afk.png",
-    "scenes/switch_home_screen.png",
-    "scenes/switch_home_screen_afk.png",
-]
-
 "cynthia.site" = [
     "html/*.html",
     "static/*",

@@ -5,6 +5,25 @@ import discord
 GITHUB_URL = "https://github.com/serenagrace/cynthia"
 
 
+def plugin_version_lines(client):
+    """Describe configured plugins without presenting failed plugins as loaded."""
+    manager = getattr(client, "plugins", None)
+    if manager is None:
+        return []
+    active = manager.active
+    disabled = manager.disabled
+    names = sorted(set(manager.configured) | set(active) | set(disabled))
+    lines = []
+    for name in names:
+        if name in active:
+            lines.append(f"{name}: {active[name].version}")
+        elif name in disabled and disabled[name].version:
+            lines.append(f"{name}: {disabled[name].version} (disabled)")
+        else:
+            lines.append(f"{name}: not loaded")
+    return lines
+
+
 def build_about_embed(client, errors=None):
     """Return the shared about embed with startup metadata and load results."""
     errors = errors or []
@@ -31,6 +50,11 @@ def build_about_embed(client, errors=None):
             name="Loaded Cogs:",
             value=f"{client.loaded_cog_count} from {'⚠️' if client.loaded_cog_count != len(client.discovered_cogs) else ''}({client.loaded_cog_count}/{len(client.discovered_cogs)}) modules",
         )
+    plugins = "\n".join(plugin_version_lines(client))
+    if plugins:
+        if len(plugins) > 1024:
+            plugins = plugins[:990] + "\n... see /plugin_versions"
+        embed.add_field(name="Plugins:", value=plugins, inline=False)
     if errors:
         embed.add_field(
             name="Errors:",
