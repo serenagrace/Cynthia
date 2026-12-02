@@ -62,19 +62,26 @@ for explicit OBS, WebRTC, Ollama, voice, and standalone desktop-client setup.
 
 ## Plugins
 
-Cynthia 2.0.3 adds GitHub shorthand so `plugins.toml` can list repositories
-without URLs or names:
+The development plugin manager accepts one GitHub repository per line in
+`plugins.toml`, without headers or redundant names:
 
-```toml
-plugins = ["serenagrace/cycapture", "serenagrace/cystream"]
+```text
+"serenagrace/cystream"
+"serenagrace/cynthia-twitch"
 ```
 
-Merge entries into the same array and explicitly list every required plugin.
-Names default to the lowercase repository name. Existing `[[plugins]]` entries
-with explicit names and full GitHub URLs remain supported, including on older
-hosts without shorthand support. Use an explicit name when it differs from the
-repository name. See [Plugins](docs/plugins.md) for per-plugin refs, mixed
-entries, trust, and installation.
+Required repositories declared in plugin manifests are installed automatically
+in dependency order; file order does not matter. Existing TOML arrays and
+`[[plugins]]` entries remain supported. Cynthia 2.0.3 supports TOML shorthand,
+but needs dependencies listed explicitly.
+
+Owner-only `/plugin` commands add, list, inspect, enable, disable, check and stage
+plugins. Release checks run every 15 minutes; the same release is announced once
+per session. Only compatible stable release tags are offered, never untagged
+branch changes. Installation progress appears in the console, and startup reports
+new installations and loaded versions. Core releases have a separate staging
+button. Staged installs/upgrades take effect on restart, not in the live bot.
+See [Plugins](docs/plugins.md) for commands, trust, pins and cleanup.
 
 ## Documentation
 

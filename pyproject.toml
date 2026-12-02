@@ -3,7 +3,7 @@ requires = ["setuptools >= 84.2.1"]
 build-backend = "setuptools.build_meta"
 [project]
 name="cynthia"
-version="2.0.3"
+version="2.0.4"
 description="Plugin-extensible Discord bot and daemon host"
 readme="README.md"
 license="GPL-3.0-or-later"

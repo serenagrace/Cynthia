@@ -13,9 +13,9 @@ def manager():
     dman._last_restart = {}
     dman._recovery_attempts = {}
     dman._healthy_since = {}
-    dman._guardian_incidents = {}
-    dman._guardian_snapshot = ()
-    dman._guardian_health = {}
+    dman._rowan_incidents = {}
+    dman._rowan_snapshot = ()
+    dman._rowan_health = {}
     dman._contained = set()
     dman._intentional_stops = set()
     dman._shutting_down = False
@@ -49,19 +49,19 @@ def test_repeated_failures_exhaust_once_and_remain_contained(monkeypatch):
     async def run():
         for clock.now in (0, 10, 20):
             await dman._monitor_daemons_once()
-            assert dman.guardian_failures == []
+            assert dman.rowan_failures == []
         clock.now = 30
         await dman._monitor_daemons_once()
         assert dman.restart_daemon.await_count == 3
-        incident = dman.guardian_failures
+        incident = dman.rowan_failures
         assert incident[0]["daemon"] == "Worker"
         assert incident[0]["exhausted"] is True
         assert json.loads(json.dumps(incident)) == incident
         incident[0]["incident_id"] = "mutated copy"
-        original = dman.guardian_failures[0]["incident_id"]
+        original = dman.rowan_failures[0]["incident_id"]
         for clock.now in (40, 100, 4000):
             await dman._monitor_daemons_once()
-            assert dman.guardian_failures[0]["incident_id"] == original
+            assert dman.rowan_failures[0]["incident_id"] == original
         assert dman.restart_daemon.await_count == 3
         daemon.process.terminate.assert_called_once()
 
@@ -100,9 +100,9 @@ def test_health_resets_retry_history_and_explicit_reset_clears_incident(monkeypa
         dman._recovery_attempts["Worker"] = [301, 302, 303]
         clock.now = 304
         await dman._exhaust_daemon("Worker", "daemon failure")
-        assert dman.guardian_failures
+        assert dman.rowan_failures
         dman.reset_daemon_failure("Worker")
-        assert not dman.guardian_failures
+        assert not dman.rowan_failures
         assert "Worker" not in dman._contained
 
     asyncio.run(run())
@@ -117,17 +117,17 @@ def test_exhausted_incident_clears_only_after_sustained_observed_recovery(monkey
 
     async def run():
         await dman._exhaust_daemon("Worker", "daemon failure")
-        original = dman.guardian_failures[0]["incident_id"]
+        original = dman.rowan_failures[0]["incident_id"]
         dman.running_daemons["Worker"] = worker()
         dman._contained.discard("Worker")
         clock.now = 30
         await dman._monitor_daemons_once()
         clock.now = 329
         await dman._monitor_daemons_once()
-        assert dman.guardian_failures[0]["incident_id"] == original
+        assert dman.rowan_failures[0]["incident_id"] == original
         clock.now = 330
         await dman._monitor_daemons_once()
-        assert not dman.guardian_failures
+        assert not dman.rowan_failures
         assert "Worker" not in dman._recovery_attempts
 
     asyncio.run(run())
@@ -141,8 +141,8 @@ def test_non_allowlisted_failure_incident_survives_failed_containment():
 
     async def run():
         await dman._monitor_daemons_once()
-        assert dman.guardian_failures[0]["daemon"] == "PassiveWorker"
-        assert dman.guardian_failures[0]["exhausted"]
+        assert dman.rowan_failures[0]["daemon"] == "PassiveWorker"
+        assert dman.rowan_failures[0]["exhausted"]
         await dman._monitor_daemons_once()
         dman._contain_daemon.assert_awaited_once_with("PassiveWorker")
         dman.restart_daemon.assert_not_awaited()
@@ -158,10 +158,10 @@ def test_non_allowlisted_repeated_failure_keeps_same_incident():
 
     async def run():
         await dman._monitor_daemons_once()
-        incident = dman.guardian_failures
+        incident = dman.rowan_failures
         dman._contained.discard("PassiveWorker")
         await dman._monitor_daemons_once()
-        assert dman.guardian_failures == incident
+        assert dman.rowan_failures == incident
         assert dman._contain_daemon.await_count == 2
         dman.restart_daemon.assert_not_awaited()
 
@@ -177,7 +177,7 @@ def test_non_allowlisted_failure_clears_after_observed_recovery(monkeypatch):
 
     async def run():
         await dman._monitor_daemons_once()
-        assert dman.guardian_failures
+        assert dman.rowan_failures
         dman.stalled_daemons.return_value = []
         dman.running_daemons["PassiveWorker"] = worker()
         dman._contained.discard("PassiveWorker")
@@ -185,10 +185,10 @@ def test_non_allowlisted_failure_clears_after_observed_recovery(monkeypatch):
         await dman._monitor_daemons_once()
         clock.now = 300
         await dman._monitor_daemons_once()
-        assert dman.guardian_failures
+        assert dman.rowan_failures
         clock.now = 301
         await dman._monitor_daemons_once()
-        assert not dman.guardian_failures
+        assert not dman.rowan_failures
 
     asyncio.run(run())
 
@@ -205,7 +205,7 @@ def test_non_allowlisted_missing_dependency_does_not_create_incident():
 
     async def run():
         await dman._monitor_daemons_once()
-        assert not dman.guardian_failures
+        assert not dman.rowan_failures
         assert "Dependent" in dman._contained
         dman.restart_daemon.assert_not_awaited()
 
@@ -219,7 +219,7 @@ def test_non_allowlisted_intentional_stop_does_not_create_incident():
     del dman.reap_exited_daemons
     dman.request = AsyncMock()
     asyncio.run(dman._monitor_daemons_once())
-    assert not dman.guardian_failures
+    assert not dman.rowan_failures
     dman.request.assert_not_awaited()
 
 
@@ -240,7 +240,7 @@ def test_shutdown_during_non_allowlisted_containment_does_not_raise_incident():
         dman._intentional_stops.add("Dependent")
         release.set()
         await task
-        assert not dman.guardian_failures
+        assert not dman.rowan_failures
 
     asyncio.run(run())
 
@@ -290,7 +290,7 @@ def test_failed_recreation_remains_bounded(monkeypatch):
         for clock.now in (0, 10, 20, 30, 40):
             await dman._monitor_daemons_once()
         assert dman.run_daemons.call_count == 3
-        assert len(dman.guardian_failures) == 1
+        assert len(dman.rowan_failures) == 1
 
     asyncio.run(run())
 
@@ -309,7 +309,7 @@ def test_missing_dependency_is_contained_without_reboot_incident(monkeypatch):
         for clock.now in (0, 10, 20, 30):
             await dman._monitor_daemons_once()
         assert dman.run_daemons.call_count == 1
-        assert dman.guardian_failures == []
+        assert dman.rowan_failures == []
         assert "Worker" in dman._contained
 
     asyncio.run(run())
@@ -327,7 +327,7 @@ def test_missing_daemon_dependency_does_not_get_automatically_started():
     dman.run_daemons = Mock()
     asyncio.run(dman._monitor_daemons_once())
     dman.run_daemons.assert_not_called()
-    assert not dman.guardian_failures
+    assert not dman.rowan_failures
     assert "Dependent" in dman._contained
 
 
@@ -347,7 +347,7 @@ def test_intentional_shutdown_and_monitor_errors_are_not_failures():
             pass
         else:
             assert False, "monitor error did not propagate"
-        assert dman.guardian_failures == []
+        assert dman.rowan_failures == []
 
     asyncio.run(run())
 

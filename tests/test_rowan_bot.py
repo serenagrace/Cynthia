@@ -12,13 +12,13 @@ from discord.ext import commands
 
 from cynthia.bot.applications import control
 from cynthia.bot.bot import Bot
-from cynthia.utils import guardian as guardian_module
-from cynthia.utils.guardian import Guardian, GuardianBusyError, GuardianError, heartbeat
+from cynthia.utils import rowan as rowan_module
 from cynthia.utils.ipc import DaemonTimeout, DaemonUnavailable
+from cynthia.utils.rowan import Rowan, RowanBusyError, RowanError, heartbeat
 
 
-def interaction(guardian=None):
-    client = SimpleNamespace(guardian=guardian, guardian_reboot_supervised=False)
+def interaction(rowan=None):
+    client = SimpleNamespace(rowan=rowan, rowan_reboot_supervised=False)
     client.__aexit__ = AsyncMock()
     return SimpleNamespace(
         client=client,
@@ -31,12 +31,12 @@ def interaction(guardian=None):
     "action,force", [("restart", False), ("reboot", False), ("reboot", True)]
 )
 @pytest.mark.parametrize("ack", [True, False])
-def test_lifecycle_guardian_acknowledgement(monkeypatch, action, force, ack):
+def test_lifecycle_rowan_acknowledgement(monkeypatch, action, force, ack):
     async def run():
         events = []
         guard = SimpleNamespace(intent=AsyncMock())
         if not ack:
-            guard.intent.side_effect = GuardianError("lost reply")
+            guard.intent.side_effect = RowanError("lost reply")
         ctx = interaction(guard)
 
         async def close(*args):
@@ -51,8 +51,8 @@ def test_lifecycle_guardian_acknowledgement(monkeypatch, action, force, ack):
             await control.reboot.callback(ctx, graceful=not force)
         guard.intent.assert_awaited_once_with(action, force=force)
         assert events == (["close"] if ack and not force else [])
-        assert getattr(ctx.client, "guardian_checkpoint_allowed", False) is ack
-        assert ctx.client.guardian_reboot_supervised == (ack and action == "reboot")
+        assert getattr(ctx.client, "rowan_checkpoint_allowed", False) is ack
+        assert ctx.client.rowan_reboot_supervised == (ack and action == "reboot")
         control.asyncio.create_subprocess_exec.assert_not_awaited()
         if not ack:
             assert "outcome is unknown" in ctx.followup.send.await_args.args[0]
@@ -61,12 +61,12 @@ def test_lifecycle_guardian_acknowledgement(monkeypatch, action, force, ack):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("with_guardian", [False, True])
-def test_reboot_defaults_to_graceful_cleanup(monkeypatch, with_guardian):
+@pytest.mark.parametrize("with_rowan", [False, True])
+def test_reboot_defaults_to_graceful_cleanup(monkeypatch, with_rowan):
     assert next(p for p in control.reboot.parameters if p.name == "graceful").default
 
     async def run():
-        guard = SimpleNamespace(intent=AsyncMock()) if with_guardian else None
+        guard = SimpleNamespace(intent=AsyncMock()) if with_rowan else None
         ctx = interaction(guard)
         monkeypatch.setattr(control, "prepare_restart", AsyncMock())
         spawn = AsyncMock()
@@ -83,14 +83,14 @@ def test_reboot_defaults_to_graceful_cleanup(monkeypatch, with_guardian):
 
 
 @pytest.mark.parametrize("ack", [True, False])
-def test_shutdown_always_stops_stream_after_guardian_attempt(monkeypatch, ack):
+def test_shutdown_always_stops_stream_after_rowan_attempt(monkeypatch, ack):
     async def run():
         events = []
 
         async def intent(*args, **kwargs):
             events.append("intent")
             if not ack:
-                raise GuardianError("lost reply")
+                raise RowanError("lost reply")
 
         ctx = interaction(SimpleNamespace(intent=intent))
         ctx.client.__aexit__.side_effect = lambda *args: events.append("close")
@@ -126,21 +126,21 @@ def test_acknowledged_shutdown_continues_after_obs_ipc_failure(monkeypatch, erro
         ctx.client.__aexit__.assert_awaited_once()
         message = ctx.followup.send.await_args.args[0]
         assert "not confirmed" in message
-        assert "guardian" in message and "fallback" in message
+        assert "Rowan" in message and "fallback" in message
         assert "continuing bot cleanup" in message
 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("guardian_enabled", [False, True])
-def test_unconfirmed_shutdown_preserves_obs_failure(monkeypatch, guardian_enabled):
+@pytest.mark.parametrize("rowan_enabled", [False, True])
+def test_unconfirmed_shutdown_preserves_obs_failure(monkeypatch, rowan_enabled):
     async def run():
-        guardian = (
-            SimpleNamespace(intent=AsyncMock(side_effect=GuardianError("unknown")))
-            if guardian_enabled
+        rowan = (
+            SimpleNamespace(intent=AsyncMock(side_effect=RowanError("unknown")))
+            if rowan_enabled
             else None
         )
-        ctx = interaction(guardian)
+        ctx = interaction(rowan)
         hooks = AsyncMock(side_effect=DaemonUnavailable("offline"))
         monkeypatch.setattr(control, "run_plugin_hooks", hooks)
         with pytest.raises(DaemonUnavailable):
@@ -154,7 +154,7 @@ def test_unconfirmed_shutdown_preserves_obs_failure(monkeypatch, guardian_enable
 @pytest.mark.parametrize("action", ["shutdown", "restart", "reboot"])
 def test_busy_intent_refuses_without_local_action(monkeypatch, action):
     async def run():
-        guard = SimpleNamespace(intent=AsyncMock(side_effect=GuardianBusyError()))
+        guard = SimpleNamespace(intent=AsyncMock(side_effect=RowanBusyError()))
         ctx = interaction(guard)
         monkeypatch.setattr(control, "prepare_shutdown", AsyncMock())
         monkeypatch.setattr(control, "prepare_restart", AsyncMock())
@@ -167,21 +167,21 @@ def test_busy_intent_refuses_without_local_action(monkeypatch, action):
         message = ctx.followup.send.await_args.args[0]
         assert "without committing" in message
         assert "may retry" in message
-        assert not ctx.client.guardian_reboot_supervised
+        assert not ctx.client.rowan_reboot_supervised
 
     asyncio.run(run())
 
 
 def test_heartbeat_uses_published_health_snapshot():
     dman = SimpleNamespace(
-        guardian_health={
+        rowan_health={
             "frame_age_seconds": 3.2,
             "capture_frozen": True,
             "capture_no_signal": True,
             "type": "intent",
             "daemon_failures": "not trusted",
         },
-        guardian_failures=[
+        rowan_failures=[
             {"incident_id": "1", "daemon": "CV", "reason": "dead", "exhausted": True},
         ],
     )
@@ -190,18 +190,18 @@ def test_heartbeat_uses_published_health_snapshot():
     assert msg["frame_age_seconds"] == 3.2
     assert msg["capture_frozen"] is True
     assert msg["capture_no_signal"] is True
-    assert msg["daemon_failures"] == dman.guardian_failures
+    assert msg["daemon_failures"] == dman.rowan_failures
     unknown = heartbeat(SimpleNamespace())
     assert "frame_age_seconds" not in unknown
     assert "capture_frozen" not in unknown
     assert "capture_no_signal" not in unknown
-    dman.guardian_health = {"capture_no_signal": False}
+    dman.rowan_health = {"capture_no_signal": False}
     assert heartbeat(dman)["capture_no_signal"] is False
 
 
 def test_heartbeat_does_not_read_capture_hardware_or_proxy():
     class Manager:
-        guardian_health = {"capture_no_signal": False}
+        rowan_health = {"capture_no_signal": False}
 
         @property
         def ring(self):
@@ -212,7 +212,7 @@ def test_heartbeat_does_not_read_capture_hardware_or_proxy():
             raise AssertionError("capture must come from the snapshot")
 
         @property
-        def guardian_capture_no_signal(self):
+        def rowan_capture_no_signal(self):
             raise AssertionError("capture must come from the snapshot")
 
     assert heartbeat(Manager()) == {"type": "heartbeat", "capture_no_signal": False}
@@ -220,7 +220,7 @@ def test_heartbeat_does_not_read_capture_hardware_or_proxy():
 
 def test_unix_protocol_and_uncertain_intent_is_not_retried(monkeypatch):
     async def run():
-        path = f".guardian-test-{os.getpid()}.sock"
+        path = f".rowan-test-{os.getpid()}.sock"
         received = []
 
         async def handle(reader, writer):
@@ -231,7 +231,7 @@ def test_unix_protocol_and_uncertain_intent_is_not_retried(monkeypatch):
 
         server = await asyncio.start_unix_server(handle, path)
         try:
-            guard = Guardian(path)
+            guard = Rowan(path)
             await guard.request(
                 {"type": "heartbeat", "frame_age_seconds": None, "capture_frozen": None}
             )
@@ -244,25 +244,25 @@ def test_unix_protocol_and_uncertain_intent_is_not_retried(monkeypatch):
                 },
                 {"type": "intent", "action": "reboot", "force": True},
             ]
-            with pytest.raises(GuardianError):
+            with pytest.raises(RowanError):
                 await guard.intent("reboot", force=True)
         finally:
             server.close()
             await server.wait_closed()
             os.unlink(path)
 
-        guard = Guardian(path)
-        with pytest.raises(GuardianError):
+        guard = Rowan(path)
+        with pytest.raises(RowanError):
             await guard.intent("restart")
-        with pytest.raises(GuardianError, match="already attempted"):
+        with pytest.raises(RowanError, match="already attempted"):
             await guard.intent("restart")
 
     asyncio.run(run())
 
 
-def test_busy_intent_can_be_retried_on_same_guardian():
+def test_busy_intent_can_be_retried_on_same_rowan():
     async def run():
-        path = f".guardian-test-{os.getpid()}.sock"
+        path = f".rowan-test-{os.getpid()}.sock"
         received = []
 
         async def handle(reader, writer):
@@ -277,15 +277,15 @@ def test_busy_intent_can_be_retried_on_same_guardian():
 
         server = await asyncio.start_unix_server(handle, path)
         try:
-            guard = Guardian(path)
-            with pytest.raises(GuardianBusyError):
+            guard = Rowan(path)
+            with pytest.raises(RowanBusyError):
                 await guard.intent("restart")
             await guard.intent("restart")
             assert received == [
                 {"type": "intent", "action": "restart", "force": False},
                 {"type": "intent", "action": "restart", "force": False},
             ]
-            with pytest.raises(GuardianError, match="already attempted"):
+            with pytest.raises(RowanError, match="already attempted"):
                 await guard.intent("restart")
         finally:
             server.close()
@@ -295,9 +295,9 @@ def test_busy_intent_can_be_retried_on_same_guardian():
     asyncio.run(run())
 
 
-def test_invalid_or_timed_out_guardian_reply(monkeypatch):
+def test_invalid_or_timed_out_rowan_reply(monkeypatch):
     async def run():
-        path = f".guardian-test-{os.getpid()}.sock"
+        path = f".rowan-test-{os.getpid()}.sock"
         handlers = []
 
         async def handle(reader, writer):
@@ -310,18 +310,18 @@ def test_invalid_or_timed_out_guardian_reply(monkeypatch):
                 await asyncio.sleep(0.2)
             writer.close()
 
-        monkeypatch.setattr(guardian_module, "REQUEST_SECONDS", 0.05)
+        monkeypatch.setattr(rowan_module, "REQUEST_SECONDS", 0.05)
         server = await asyncio.start_unix_server(handle, path)
         try:
-            negative = Guardian(path)
-            with pytest.raises(GuardianError):
+            negative = Rowan(path)
+            with pytest.raises(RowanError):
                 await negative.intent("restart")
-            with pytest.raises(GuardianError, match="already attempted"):
+            with pytest.raises(RowanError, match="already attempted"):
                 await negative.intent("restart")
-            timeout = Guardian(path)
-            with pytest.raises(GuardianError):
+            timeout = Rowan(path)
+            with pytest.raises(RowanError):
                 await timeout.intent("reboot")
-            with pytest.raises(GuardianError, match="already attempted"):
+            with pytest.raises(RowanError, match="already attempted"):
                 await timeout.intent("reboot")
         finally:
             server.close()
@@ -342,16 +342,16 @@ def test_publisher_runs_on_event_loop_and_recovers_after_failure(monkeypatch):
             assert asyncio.get_running_loop() is loop
             messages.append(message)
             if len(messages) == 1:
-                raise GuardianError("offline")
+                raise RowanError("offline")
             complete.set()
 
         async def tick(_):
             await original_sleep(0)
 
         original_sleep = asyncio.sleep
-        monkeypatch.setattr(guardian_module.asyncio, "sleep", tick)
+        monkeypatch.setattr(rowan_module.asyncio, "sleep", tick)
         task = asyncio.create_task(
-            guardian_module.publish_heartbeats(
+            rowan_module.publish_heartbeats(
                 SimpleNamespace(request=send), SimpleNamespace()
             )
         )
@@ -383,7 +383,7 @@ def test_heartbeat_outage_alert_and_recovery_are_nonblocking(monkeypatch):
             nonlocal now
             now += 1
             if failing:
-                raise GuardianError("offline")
+                raise RowanError("offline")
             return {"ok": True}
 
         async def send(text):
@@ -394,9 +394,9 @@ def test_heartbeat_outage_alert_and_recovery_are_nonblocking(monkeypatch):
             else:
                 recovered.set()
 
-        monkeypatch.setattr(guardian_module.asyncio, "sleep", tick)
+        monkeypatch.setattr(rowan_module.asyncio, "sleep", tick)
         task = asyncio.create_task(
-            guardian_module.publish_heartbeats(
+            rowan_module.publish_heartbeats(
                 SimpleNamespace(request=request),
                 SimpleNamespace(),
                 send,
@@ -438,14 +438,14 @@ def test_short_heartbeat_outage_does_not_alert(monkeypatch):
             nonlocal now
             now += 1
             if now <= 5:
-                raise GuardianError("offline")
+                raise RowanError("offline")
             if now >= 12:
                 done.set()
             return {"ok": True}
 
-        monkeypatch.setattr(guardian_module.asyncio, "sleep", tick)
+        monkeypatch.setattr(rowan_module.asyncio, "sleep", tick)
         task = asyncio.create_task(
-            guardian_module.publish_heartbeats(
+            rowan_module.publish_heartbeats(
                 SimpleNamespace(request=request),
                 SimpleNamespace(),
                 send,
@@ -477,7 +477,7 @@ def test_heartbeat_alert_delivery_failure_is_retried_without_false_recovery(
         async def request(message):
             nonlocal now
             now += 1
-            raise GuardianError("offline")
+            raise RowanError("offline")
 
         async def send(text):
             attempts.append((now, text))
@@ -485,9 +485,9 @@ def test_heartbeat_alert_delivery_failure_is_retried_without_false_recovery(
                 raise RuntimeError("Discord unavailable")
             delivered.set()
 
-        monkeypatch.setattr(guardian_module.asyncio, "sleep", tick)
+        monkeypatch.setattr(rowan_module.asyncio, "sleep", tick)
         task = asyncio.create_task(
-            guardian_module.publish_heartbeats(
+            rowan_module.publish_heartbeats(
                 SimpleNamespace(request=request),
                 SimpleNamespace(),
                 send,
@@ -526,7 +526,7 @@ def test_notice_delivery_retries_without_blocking_heartbeats(monkeypatch):
                 return {"ok": True, "notices": [notice, notice, {}, None]}
             acknowledgments.append(message)
             if len(acknowledgments) == 1:
-                raise GuardianError("lost ack")
+                raise RowanError("lost ack")
             finished.set()
             return {"ok": True}
 
@@ -537,9 +537,9 @@ def test_notice_delivery_retries_without_blocking_heartbeats(monkeypatch):
                 await release.wait()
                 raise RuntimeError("Discord unavailable")
 
-        monkeypatch.setattr(guardian_module.asyncio, "sleep", tick)
+        monkeypatch.setattr(rowan_module.asyncio, "sleep", tick)
         task = asyncio.create_task(
-            guardian_module.publish_heartbeats(
+            rowan_module.publish_heartbeats(
                 SimpleNamespace(request=request), SimpleNamespace(), send
             )
         )
@@ -578,7 +578,7 @@ def test_cancelled_notice_is_not_acknowledged(monkeypatch):
             await asyncio.Event().wait()
 
         task = asyncio.create_task(
-            guardian_module.publish_heartbeats(
+            rowan_module.publish_heartbeats(
                 SimpleNamespace(request=request), SimpleNamespace(), send
             )
         )
@@ -590,13 +590,13 @@ def test_cancelled_notice_is_not_acknowledged(monkeypatch):
     asyncio.run(run())
 
 
-def test_guardian_rejects_oversized_reply():
+def test_rowan_rejects_oversized_reply():
     async def run():
-        path = f".guardian-test-{os.getpid()}.sock"
+        path = f".rowan-test-{os.getpid()}.sock"
 
         async def handle(reader, writer):
             await reader.readline()
-            writer.write(b" " * (guardian_module.MAX_MESSAGE + 1) + b"\n")
+            writer.write(b" " * (rowan_module.MAX_MESSAGE + 1) + b"\n")
             try:
                 await writer.drain()
             except ConnectionError:
@@ -605,8 +605,8 @@ def test_guardian_rejects_oversized_reply():
 
         server = await asyncio.start_unix_server(handle, path)
         try:
-            with pytest.raises(GuardianError):
-                await Guardian(path).intent("restart")
+            with pytest.raises(RowanError):
+                await Rowan(path).intent("restart")
         finally:
             server.close()
             await server.wait_closed()
@@ -615,7 +615,7 @@ def test_guardian_rejects_oversized_reply():
     asyncio.run(run())
 
 
-def test_main_does_not_duplicate_guardian_reboot(monkeypatch, tmp_path):
+def test_main_does_not_duplicate_rowan_reboot(monkeypatch, tmp_path):
     import cynthia.__main__ as main
     from cynthia.exceptions import ExitCynthia
 
@@ -623,7 +623,7 @@ def test_main_does_not_duplicate_guardian_reboot(monkeypatch, tmp_path):
     for supervised in (False, True):
         bot = SimpleNamespace(
             kill_reason=(ExitCynthia, ExitCynthia("Reboot"), None),
-            guardian_reboot_supervised=supervised,
+            rowan_reboot_supervised=supervised,
             config=SimpleNamespace(dict=lambda: {}),
             perms=SimpleNamespace(dict=lambda: {}),
             run=Mock(),
@@ -653,7 +653,7 @@ def test_main_starts_after_plugin_installation_failure(monkeypatch, tmp_path):
     (tmp_path / "plugins.toml").write_text("plugins = []\n")
     bot = SimpleNamespace(
         kill_reason=(ExitCynthia, ExitCynthia("Reboot"), None),
-        guardian_reboot_supervised=True,
+        rowan_reboot_supervised=True,
         config=SimpleNamespace(dict=lambda: {}),
         perms=SimpleNamespace(dict=lambda: {}),
         run=Mock(),
@@ -706,11 +706,11 @@ def test_heartbeat_continues_during_cleanup_and_is_cancelled_after():
             assert not stopped.is_set()
 
         bot.onexit = {"dman": cleanup}
-        bot._guardian_task = asyncio.create_task(publisher())
+        bot._rowan_task = asyncio.create_task(publisher())
         await running.wait()
         await bot.close()
         assert stopped.is_set()
-        assert bot._guardian_task is None
+        assert bot._rowan_task is None
 
     asyncio.run(run())
 
@@ -724,15 +724,15 @@ def test_heartbeat_continues_during_cleanup_and_is_cancelled_after():
         (True, False, False, False),
     ],
 )
-def test_guardian_checkpoint_precedes_daemon_cleanup(
+def test_rowan_checkpoint_precedes_daemon_cleanup(
     enabled, test_mode, allowed, expected
 ):
     async def run():
         bot = Bot.__new__(Bot)
         commands.Bot.__init__(bot, command_prefix="!", intents=discord.Intents.none())
-        bot.guardian = object() if enabled else None
+        bot.rowan = object() if enabled else None
         bot.test_mode = test_mode
-        bot.guardian_checkpoint_allowed = allowed
+        bot.rowan_checkpoint_allowed = allowed
         bot._dman_monitor_task = None
         bot.messenger = SimpleNamespace(msg_owner=AsyncMock())
         bot.config = SimpleNamespace(dict=lambda: {"setting": ["new"]})
@@ -761,9 +761,9 @@ def test_timed_out_checkpoint_reports_and_continues_cleanup(monkeypatch):
     async def run():
         bot = Bot.__new__(Bot)
         commands.Bot.__init__(bot, command_prefix="!", intents=discord.Intents.none())
-        bot.guardian = object()
+        bot.rowan = object()
         bot.test_mode = False
-        bot.guardian_checkpoint_allowed = True
+        bot.rowan_checkpoint_allowed = True
         bot._dman_monitor_task = None
         bot.messenger = SimpleNamespace(msg_owner=AsyncMock())
         bot.config = SimpleNamespace(dict=lambda: {})
@@ -799,8 +799,8 @@ def test_timed_out_checkpoint_reports_and_continues_cleanup(monkeypatch):
     asyncio.run(run())
 
 
-def test_test_mode_never_uses_guardian(monkeypatch):
-    monkeypatch.setenv("CYNTHIA_GUARDIAN_SOCKET", "/ignored")
+def test_test_mode_never_uses_rowan(monkeypatch):
+    monkeypatch.setenv("CYNTHIA_ROWAN_SOCKET", "/ignored")
     context = SimpleNamespace(
         config=SimpleNamespace(owner=1),
         env={},
@@ -811,11 +811,11 @@ def test_test_mode_never_uses_guardian(monkeypatch):
         permsloader=None,
     )
     bot = Bot(context, test_mode=True, test_guild_id=123)
-    assert bot.guardian is None
+    assert bot.rowan is None
 
 
 @pytest.mark.parametrize("action", ["restart", "reboot"])
-def test_absent_guardian_preserves_graceful_actions(monkeypatch, action):
+def test_absent_rowan_preserves_graceful_actions(monkeypatch, action):
     async def run():
         ctx = interaction()
         monkeypatch.setattr(control, "prepare_restart", AsyncMock())
@@ -826,7 +826,7 @@ def test_absent_guardian_preserves_graceful_actions(monkeypatch, action):
         ctx.response.send_message.assert_awaited_once()
         ctx.response.defer.assert_not_awaited()
         ctx.client.__aexit__.assert_awaited_once()
-        assert not ctx.client.guardian_reboot_supervised
+        assert not ctx.client.rowan_reboot_supervised
 
     asyncio.run(run())
 
@@ -834,14 +834,14 @@ def test_absent_guardian_preserves_graceful_actions(monkeypatch, action):
 @pytest.mark.parametrize(
     "enabled,test_mode", [(True, False), (False, False), (True, True)]
 )
-def test_guardian_sigterm_schedules_one_cleanup(monkeypatch, enabled, test_mode):
+def test_rowan_sigterm_schedules_one_cleanup(monkeypatch, enabled, test_mode):
     async def run():
         bot = Bot.__new__(Bot)
         commands.Bot.__init__(bot, command_prefix="!", intents=discord.Intents.none())
-        bot.guardian = SimpleNamespace(intent=AsyncMock()) if enabled else None
+        bot.rowan = SimpleNamespace(intent=AsyncMock()) if enabled else None
         bot.test_mode = test_mode
-        bot._guardian_signal_previous = None
-        bot._guardian_signal_task = None
+        bot._rowan_signal_previous = None
+        bot._rowan_signal_task = None
         bot._dman_monitor_task = None
         bot.kill_reason = None
         bot.messenger = SimpleNamespace(msg_owner=AsyncMock())
@@ -864,17 +864,17 @@ def test_guardian_sigterm_schedules_one_cleanup(monkeypatch, enabled, test_mode)
         monkeypatch.setattr(signal, "signal", restore)
         await bot.__aenter__()
         if enabled and not test_mode:
-            add.assert_called_once_with(signal.SIGTERM, bot._guardian_sigterm)
-            bot._guardian_sigterm()
-            bot._guardian_sigterm()
+            add.assert_called_once_with(signal.SIGTERM, bot._rowan_sigterm)
+            bot._rowan_sigterm()
+            bot._rowan_sigterm()
             await asyncio.wait_for(entered.wait(), 1)
             close = asyncio.create_task(bot.close())
             release.set()
             await close
-            await bot._guardian_signal_task
+            await bot._rowan_signal_task
             assert cleanups == ["cleanup"]
             assert bot.kill_reason is None
-            bot.guardian.intent.assert_not_awaited()
+            bot.rowan.intent.assert_not_awaited()
         else:
             add.assert_not_called()
             release.set()

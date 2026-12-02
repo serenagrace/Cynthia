@@ -69,9 +69,9 @@ class DMan:
         self._needs_restart = set()
         self._recovery_attempts = {}
         self._healthy_since = {}
-        self._guardian_incidents = {}
-        self._guardian_snapshot = ()
-        self._guardian_health = {}
+        self._rowan_incidents = {}
+        self._rowan_snapshot = ()
+        self._rowan_health = {}
         self._contained = set()
         self._intentional_stops = set()
         self._shutting_down = False
@@ -574,7 +574,7 @@ class DMan:
         stopping_all = daemons is None
         if stopping_all:
             self._shutting_down = True
-            self._guardian_health = {}
+            self._rowan_health = {}
             daemons = list(self.__running_daemons.keys())
             # Stop service dependents before their dependencies.
             if hasattr(self, "_DMan__loaded_daemons"):
@@ -591,7 +591,7 @@ class DMan:
         self._intentional_stops.update(daemons)
         if hasattr(self, "_needs_restart"):
             self._needs_restart.difference_update(daemons)
-        self._guardian_health = {}
+        self._rowan_health = {}
         if len(daemons) > 1:
             services = list(daemons)
             remaining = set(services)
@@ -821,14 +821,14 @@ class DMan:
         return True
 
     @property
-    def guardian_failures(self):
+    def rowan_failures(self):
         """Return a proxy-free snapshot; reading it never waits on daemon IPC."""
-        return [dict(item) for item in getattr(self, "_guardian_snapshot", ())]
+        return [dict(item) for item in getattr(self, "_rowan_snapshot", ())]
 
     @property
-    def guardian_health(self):
+    def rowan_health(self):
         """Return the last proxy-free health snapshot contributed by plugins."""
-        return dict(getattr(self, "_guardian_health", {}))
+        return dict(getattr(self, "_rowan_health", {}))
 
     def _update_health(self, failures):
         snapshot = {}
@@ -843,20 +843,20 @@ class DMan:
                 snapshot.update(values)
             except Exception:
                 logger.exception("Could not update daemon %s health.", name)
-        self._guardian_health = snapshot
+        self._rowan_health = snapshot
 
     def reset_daemon_failure(self, name):
         """Explicitly clear an incident and its retry history, without starting it."""
         self._recovery_attempts.pop(name, None)
         self._healthy_since.pop(name, None)
-        self._guardian_incidents.pop(name, None)
+        self._rowan_incidents.pop(name, None)
         self._contained.discard(name)
         self._needs_restart.discard(name)
-        self._publish_guardian_failures()
+        self._publish_rowan_failures()
 
-    def _publish_guardian_failures(self):
-        self._guardian_snapshot = tuple(
-            dict(item) for item in self._guardian_incidents.values()
+    def _publish_rowan_failures(self):
+        self._rowan_snapshot = tuple(
+            dict(item) for item in self._rowan_incidents.values()
         )
 
     async def _contain_daemon(self, name):
@@ -906,15 +906,15 @@ class DMan:
             logger.exception("Failed to contain daemon %s.", name)
         if self._shutting_down or name in self._intentional_stops:
             return
-        if name not in self._guardian_incidents:
-            self._guardian_incidents[name] = {
+        if name not in self._rowan_incidents:
+            self._rowan_incidents[name] = {
                 "incident_id": uuid.uuid4().hex,
                 "daemon": name,
                 "reason": reason,
                 "exhausted": True,
             }
             self._recovery_attempts.setdefault(name, [])
-            self._publish_guardian_failures()
+            self._publish_rowan_failures()
 
     def _unavailable_dependencies(self, name):
         loaded = getattr(self, "_DMan__loaded_daemons", {})
@@ -955,7 +955,7 @@ class DMan:
             or name in self._intentional_stops
         ):
             return False
-        if name in self._guardian_incidents:
+        if name in self._rowan_incidents:
             await self._exhaust_daemon(name, "daemon failure")
             return False
         missing = self._unavailable_dependencies(name)
@@ -1075,14 +1075,14 @@ class DMan:
         Exhausted daemons stay contained until recovery or an explicit reset.
         Non-allowlisted failures are contained and reported without restarting;
         missing dependencies are left stopped without a reboot incident.
-        The independent guardian decides whether and when to reboot.
+        The independent Rowan decides whether and when to reboot.
         """
         while True:
             try:
                 if not self._shutting_down:
                     await self._monitor_daemons_once()
             except Exception:
-                self._guardian_health = {}
+                self._rowan_health = {}
                 logger.exception("Daemon monitor error.")
             await asyncio.sleep(1)
 

@@ -1,4 +1,4 @@
-"""Bounded event-loop IPC with the optional independent guardian."""
+"""Bounded event-loop IPC with the optional independent Rowan."""
 
 import asyncio
 import json
@@ -11,15 +11,15 @@ REQUEST_SECONDS = 2
 HEARTBEAT_ALERT_SECONDS = 10
 
 
-class GuardianError(Exception):
-    """A guardian request was not acknowledged; its outcome may be unknown."""
+class RowanError(Exception):
+    """A Rowan request was not acknowledged; its outcome may be unknown."""
 
 
-class GuardianBusyError(GuardianError):
-    """Guardian explicitly refused the request without committing it."""
+class RowanBusyError(RowanError):
+    """Rowan explicitly refused the request without committing it."""
 
 
-class Guardian:
+class Rowan:
     """Send bounded requests without replaying uncertain lifecycle intents."""
 
     def __init__(self, path):
@@ -37,24 +37,24 @@ class Guardian:
                 )
                 payload = json.dumps(message, allow_nan=False).encode() + b"\n"
                 if len(payload) > MAX_MESSAGE:
-                    raise ValueError("Guardian request too large")
+                    raise ValueError("Rowan request too large")
                 writer.write(payload)
                 await writer.drain()
                 reply = await reader.readline()
                 if len(reply) > MAX_MESSAGE or not reply.endswith(b"\n"):
-                    raise ValueError("Invalid guardian reply")
+                    raise ValueError("Invalid Rowan reply")
                 result = json.loads(reply)
                 if (
                     isinstance(result, dict)
                     and result.get("ok") is False
                     and result.get("error") == "busy"
                 ):
-                    raise GuardianBusyError("Guardian is busy")
+                    raise RowanBusyError("Rowan is busy")
                 if not isinstance(result, dict) or result.get("ok") is not True:
-                    raise ValueError("Guardian did not acknowledge request")
+                    raise ValueError("Rowan did not acknowledge request")
                 return result
         except (OSError, TimeoutError, ValueError, UnicodeError) as exc:
-            raise GuardianError("Guardian request was not acknowledged") from exc
+            raise RowanError("Rowan request was not acknowledged") from exc
         finally:
             if writer is not None:
                 writer.close()
@@ -63,12 +63,12 @@ class Guardian:
         """Commit at most one lifecycle intent, except an explicit busy refusal."""
         async with self._intent_lock:
             if self._intent_attempted:
-                raise GuardianError("A lifecycle request was already attempted")
-            # A lost reply can mean the guardian already committed the intent.
+                raise RowanError("A lifecycle request was already attempted")
+            # A lost reply can mean Rowan already committed the intent.
             self._intent_attempted = True
             try:
                 await self.request({"type": "intent", "action": action, "force": force})
-            except GuardianBusyError:
+            except RowanBusyError:
                 self._intent_attempted = False
                 raise
 
@@ -76,14 +76,14 @@ class Guardian:
 def heartbeat(dman):
     """Send plugin-contributed health alongside generic daemon incidents."""
     data = {"type": "heartbeat"}
-    health = getattr(dman, "guardian_health", None)
+    health = getattr(dman, "rowan_health", None)
     if type(health) is dict:
         data.update(
             (key, value)
             for key, value in health.items()
             if isinstance(key, str) and key not in {"type", "daemon_failures"}
         )
-    failures = getattr(dman, "guardian_failures", None)
+    failures = getattr(dman, "rowan_failures", None)
     if type(failures) is list:
         data["daemon_failures"] = [
             {
@@ -101,9 +101,7 @@ def heartbeat(dman):
     return data
 
 
-async def publish_heartbeats(
-    guardian, dman, deliver_notice=None, *, clock=time.monotonic
-):
+async def publish_heartbeats(rowan, dman, deliver_notice=None, *, clock=time.monotonic):
     """Publish health and acknowledge incident notices only after delivery."""
     delivered = set()
     acknowledged = set()
@@ -116,16 +114,16 @@ async def publish_heartbeats(
     async def report_status(recovered):
         nonlocal outage_alerted, next_status_attempt
         message = (
-            "Guardian heartbeats are acknowledged again."
+            "Rowan heartbeats are acknowledged again."
             if recovered
-            else "Guardian heartbeats have not been acknowledged for 10 seconds; "
+            else "Rowan heartbeats have not been acknowledged for 10 seconds; "
             "independent supervision is not confirmed."
         )
         try:
             async with asyncio.timeout(10):
                 await deliver_notice(message)
         except Exception:
-            logger.warning("Could not deliver guardian status alert.", exc_info=True)
+            logger.warning("Could not deliver Rowan status alert.", exc_info=True)
             next_status_attempt = clock() + HEARTBEAT_ALERT_SECONDS
         else:
             outage_alerted = not recovered
@@ -138,13 +136,13 @@ async def publish_heartbeats(
                     async with asyncio.timeout(10):
                         await deliver_notice(text)
                 except Exception:
-                    logger.warning("Could not deliver guardian notice.", exc_info=True)
+                    logger.warning("Could not deliver Rowan notice.", exc_info=True)
                     return
                 delivered.add(notice_id)
             try:
-                await guardian.request({"type": "ack_notice", "id": notice_id})
-            except GuardianError:
-                logger.warning("Guardian notice acknowledgment failed.")
+                await rowan.request({"type": "ack_notice", "id": notice_id})
+            except RowanError:
+                logger.warning("Rowan notice acknowledgment failed.")
             else:
                 acknowledged.add(notice_id)
         finally:
@@ -153,9 +151,9 @@ async def publish_heartbeats(
     try:
         while True:
             try:
-                reply = await guardian.request(heartbeat(dman))
-            except GuardianError:
-                logger.warning("Guardian heartbeat was not acknowledged.")
+                reply = await rowan.request(heartbeat(dman))
+            except RowanError:
+                logger.warning("Rowan heartbeat was not acknowledged.")
                 if failed_since is None:
                     failed_since = clock()
             else:

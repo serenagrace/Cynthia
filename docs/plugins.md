@@ -3,9 +3,10 @@
 Cynthia can install trusted external Python plugins and load their applications,
 daemons, Discord cogs, and web routes. Capture, streaming, OBS, Twitch, CV,
 API, Discord member screening, music, and the LLM are supplied by optional plugins.
-Official plugin 1.0.1 releases require Cynthia 2.0.1 or newer compatible 2.x
-releases and compatible plugin dependencies of at least 1.0.1. Do not mix this
-extraction with older core or plugin releases.
+Most extracted plugins require Cynthia 2.0.1 or newer compatible 2.x releases
+and compatible plugin dependencies of at least 1.0.1. The Rowan-enabled OBS
+release requires Cynthia 2.0.4 or newer compatible core. Check each release's
+declared minimum; do not mix incompatible host/plugin generations.
 
 ## Upgrading to Cynthia 2.0.1
 
@@ -43,30 +44,35 @@ by root Cynthia still execute with root permissions.
 
 Copy `examples/plugins.example.toml` to `plugins.toml` in Cynthia's working directory:
 
-```toml
-plugins = ["your-account/example"]
+```text
+"your-account/example"
 ```
 
-Shorthand requires Cynthia 2.0.3 or later; earlier hosts need the explicitly
+The development host accepts quoted or unquoted repositories, comments and blank
+lines. TOML arrays and tables remain supported. TOML shorthand requires Cynthia
+2.0.3 or later; earlier hosts need the explicitly
 named full-URL entries shown below. GitHub HTTPS URLs are implied. Each plugin's
 name defaults to the lowercase repository name without `.git`. To enable CyMod:
 
-```toml
-plugins = ["serenagrace/cymod"]
+```text
+"serenagrace/cymod"
 ```
 
 Removing the entry disables its commands and member screening.
 
-To also enable CyDJ's music commands, add it to the same array:
+To also enable CyDJ's music commands, add another line:
 
-```toml
-plugins = ["serenagrace/cymod", "serenagrace/cydj"]
+```text
+"serenagrace/cymod"
+"serenagrace/cydj"
 ```
 
 CyDJ requires system FFmpeg and Opus for Discord voice. Its existing
 `music_pins.json` data remains on the drive.
 
-For controller and media features, explicitly list each required plugin:
+For controller and media features, dependencies are resolved automatically when
+their repositories are declared in the plugin manifest. File order does not
+matter. Older hosts still require every dependency to be configured explicitly.
 
 | Plugin | Repository | Required plugins | Provides |
 | --- | --- | --- | --- |
@@ -81,8 +87,8 @@ For controller and media features, explicitly list each required plugin:
 
 For example:
 
-```toml
-plugins = ["serenagrace/cycapture", "serenagrace/cystream"]
+```text
+"serenagrace/cystream"
 ```
 
 CyCV needs one separately installed Paddle runtime; see
@@ -97,21 +103,22 @@ Existing explicitly named entries and full HTTPS GitHub URLs remain supported:
 [[plugins]]
 name = "example"
 repository = "https://github.com/your-account/cynthia-example.git"
-ref = "main"
+ref = "v1.0.0"
 ```
 
 In table entries, `repository` also accepts `owner/repository` and `name` is
 optional. If the manifest name differs from the repository name, set `name`
-explicitly; names must still match the manifest. `ref` can select a branch,
-tag, or full commit. Without it, the remote's default branch is tracked. A
-pinned commit does not receive rolling update offers.
+explicitly; names must still match the manifest. `ref` selects a release tag or
+full commit, not a branch. Without it, the highest stable version tag is selected.
+Prereleases and development versions are ignored unless explicitly pinned.
+A pinned commit or tag does not receive rolling update offers.
 
 To mix shorthand with per-plugin options, use inline tables in the same array:
 
 ```toml
 plugins = [
     "serenagrace/cymod",
-    { repository = "your-account/cynthia-example", name = "example", ref = "main" },
+    { repository = "your-account/cynthia-example", name = "example", ref = "v1.0.0" },
 ]
 ```
 
@@ -119,6 +126,9 @@ Do not combine a `plugins = [...]` array and `[[plugins]]` sections in the same
 file. Only GitHub repositories over HTTPS are supported; omit credentials.
 Switching between equivalent URLs with or without `.git` preserves existing
 plugin installations.
+The specific `serenagrace/cynthia-plugin` template repository is rejected, including
+URL/case/`.git` variants and dependency declarations. A real plugin created in a
+different repository from that template is allowed.
 
 Start Cynthia normally using the virtual environment:
 
@@ -128,8 +138,11 @@ env/bin/cynthia --config config.yaml --perms perms.yaml
 
 Before creating bot services, Cynthia clones configured repositories into
 `.cynthia-plugins/`, reads their metadata, orders dependencies, and installs
-new plugins with the current interpreter's pip. Missing dependencies are never
-automatically added to `plugins.toml`: explicitly list every required plugin.
+new plugins with the current interpreter's pip. Required repositories are read
+recursively from static manifests without importing plugin code. They are not
+added to `plugins.toml`; only requested root plugins need to be listed.
+Repository ownership is never guessed. Legacy bare dependency names require an
+explicit configured entry or a manifest `dependency_repositories` mapping.
 Missing plugins, dependency cycles, incompatible Python/API versions, and
 installation failures block the affected plugins and their dependents. Other
 plugins and bundled features can still start. Errors are reported to the owner.
@@ -155,7 +168,7 @@ values win over legacy aliases. Unknown settings and permissions remain saved
 when a plugin is removed. Environment declarations contain names only, never
 secrets; keep values in `.env` or the process environment.
 
-Use `/about` to see plugin versions, or `/plugin_versions` for the complete
+Use `/about` to see plugin versions, or owner-only `/plugin list` for the complete
 list. Plugins that failed to load are identified rather than shown as active.
 CyClient has moved from Cynthia to CyAPI; see the
 [CyAPI README](https://github.com/serenagrace/cyapi#discord-rich-presence-client)
@@ -176,13 +189,16 @@ system.
 
 ## Update approval
 
-Startup fetches repository heads without changing installed plugin code.
-Available fast-forward updates appear in an owner DM with **Stage** buttons and
+Startup checks stable versioned release tags without changing installed plugin
+code. Untagged `master` changes are ignored. Only releases compatible with the
+running Cynthia/Python/plugin API are offered; incompatible candidates do not
+generate automatic update notices. Available fast-forward updates appear in an
+owner DM with **Stage** buttons and
 one **Stage all** button. Buttons are owner-only and expire after 15 minutes.
 Each approval fetches again and stages only the exact offered commit; Stage all
 reports individual failures without undoing successful approvals. Changed offers
-require a new startup check; non-fast-forward histories and tracked local
-modifications are refused. Use owner-only `/plugin_unstage <name>` to cancel a
+require `/plugin updates` to refresh; non-fast-forward histories and tracked local
+modifications are refused. Use owner-only `/plugin unstage <plugin>` to cancel a
 staged update, including one whose installation failed. If installation was
 attempted, Cynthia attempts to reinstall the previous commit on the next
 startup; repair any broken environment if that fails.
@@ -194,6 +210,40 @@ loading services. This provides fast-forward pull semantics without changing
 files beneath running plugin code. Normal later starts reuse that installed
 commit, even if a newer upstream commit exists. An offline update check leaves
 an installed plugin usable.
+
+Checks repeat every 15 minutes after Discord is ready. An automatic notification
+for the same plugin/commit is sent only once per bot session; startup in a new
+session may announce it again. Manual `/plugin updates` always shows fresh
+controls. Newly installed plugins are announced at startup, and the ready log
+lists loaded plugins and their versions. Lists/info link to repositories and
+commits and show release-publication age when GitHub metadata is available.
+
+All commands below belong to the owner-only `/plugin` group:
+
+| Command | Effect |
+| --- | --- |
+| `add <repository>` | Validate an accessible GitHub URL/shorthand, stable release and static compatibility, then append it to the plugin file; never install live. |
+| `list` / `info <plugin>` | Show versions, repository/commit links, release age and activation/staging status. |
+| `updates` | Refresh plugin and core release offers, including newly configured installs; show manual compatibility warnings. |
+| `update <plugin>` | Stage that exact offered release for next startup. |
+| `enable <plugin>` / `disable <plugin>` | Persist activation intent; apply on restart. Disabling a required plugin blocks its dependents. |
+| `unstage <plugin>` | Cancel a staged plugin change. |
+| `clean` | Queue managed repository-cache deletion for process exit and force a fresh reinstall at next startup. |
+
+Cleaning preserves the installed commit and any explicitly staged upgrade.
+It does not delete installed packages, configuration, `.env`, application data,
+or deployed files (edited or otherwise). Disabled plugins stay disabled. Normal
+startup can finish an interrupted queued cleanup before reinstalling.
+Static validation is not a security audit; plugins remain arbitrary trusted code.
+
+Cynthia core releases are checked separately and have a separate owner-only
+**Stage core** button; staging all plugins never implicitly upgrades core.
+A staged core release is installed as the environment owner before plugin
+preparation on the next launch, followed by a fresh interpreter. A failed
+application stops startup rather than running mixed old/new core imports;
+repair the environment before retrying. No core upgrade is installed live.
+As with plugin installs, shared-package constraints may require preparing a
+separate compatible environment.
 
 The Cynthia 2.0.1 / plugin 1.0.1 transition is a coordinated breaking upgrade, not a
 rolling plugin update. Prepare and validate the entire compatible set in an
@@ -240,9 +290,26 @@ files = ["bin/example.sh", "deploy/example.service"]
 include = ["cynthia_example*"]
 ```
 
-Metadata must be static. `requires` contains plugin names, not repository URLs
-or pip requirements. Versioned plugin-to-plugin requirements are not supported
-in API 1. Put Python package requirements in `[project].dependencies`.
+Metadata must be static. New hosts accept repository URLs/shorthands in `requires`:
+
+```toml
+requires = ["your-account/cynthia-capture"]
+```
+
+For compatibility with older hosts, keep bare names and declare repositories
+separately instead:
+
+```toml
+requires = ["capture"]
+dependency_repositories = { capture = "your-account/cynthia-capture" }
+```
+
+The configured/required name must match the dependency's manifest. An explicitly
+configured matching repository may pin its tag/commit. Conflicting repositories
+for the same name are rejected, not chosen according to file order.
+Versioned Python requirements belong in `[project].dependencies`; declare the
+minimum compatible `cynthia` version there too. Plugins using the Rowan interface
+require Cynthia 2.0.4 or newer compatible core.
 Plugin project names must not collide with Cynthia, another configured plugin,
 or an already installed unrelated distribution.
 
@@ -357,7 +424,7 @@ process restarts and host reboots, including non-graceful reboot.
 `on_shutdown` runs during `/shutdown`, not on every cleanup or
 signal exit. Hooks run sequentially with a 15-second timeout each. Ready and
 restart failures are logged and suppressed; shutdown failures propagate so the
-guardian can report an unconfirmed stop. Optional announcements should handle
+Rowan can report an unconfirmed stop. Optional announcements should handle
 their own errors. Keep background work in daemons and check optional services
 before requesting them.
 
@@ -409,7 +476,7 @@ A manager policy may implement synchronous `initialize()`,
 `configure(settings, failures)`, `stalled(now)`, `healthy()`, and
 `health(failed_names)` callbacks, and async `monitor()`, `before_stop()`, and
 `contain()` callbacks. Health returns a proxy-free mapping for the independent
-guardian; keys must not conflict with another provider or protocol fields.
+Rowan supervisor; keys must not conflict with another provider or protocol fields.
 Initialization failures disable the owning plugin and its dependents.
 Async monitor calls have a 30-second limit, pre-stop calls 15 seconds, and
 containment calls use the policy's `CONTAIN_SECONDS` (default 15).

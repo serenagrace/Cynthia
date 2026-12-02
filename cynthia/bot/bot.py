@@ -13,15 +13,15 @@ import discord
 from discord.ext import commands
 
 from cynthia.daemons import DMan
-from cynthia.plugins import collect_plugin_state, run_plugin_hooks
+from cynthia.plugins import PluginError, collect_plugin_state, run_plugin_hooks
 from cynthia.utils import Namespace
 from cynthia.utils.about import build_about_embed
 from cynthia.utils.db import Database
 from cynthia.utils.drive import Drive
-from cynthia.utils.guardian import Guardian, publish_heartbeats
 from cynthia.utils.logger import Logger
 from cynthia.utils.onmessage import OnMessage, load_onmessage, save_onmessage
 from cynthia.utils.plugin_events import NoticeHandlers
+from cynthia.utils.rowan import Rowan, publish_heartbeats
 
 from .applications import CommandTree
 from .messenger import Messenger
@@ -43,16 +43,18 @@ class Bot(commands.Bot):
             raise ValueError("Test mode requires an explicit test guild ID.")
         self.started_at_ms = int(time.time() * 1000)
         self.test_mode = test_mode
-        socket_path = os.environ.get("CYNTHIA_GUARDIAN_SOCKET")
-        self.guardian = Guardian(socket_path) if socket_path and not test_mode else None
-        self.guardian_reboot_supervised = False
-        self.guardian_checkpoint_allowed = False
+        socket_path = os.environ.get("CYNTHIA_ROWAN_SOCKET")
+        self.rowan = Rowan(socket_path) if socket_path and not test_mode else None
+        self.rowan_reboot_supervised = False
+        self.rowan_checkpoint_allowed = False
         self._context = context
         self.plugins = getattr(context, "plugins", None)
         self._plugins_reported = False
-        self._guardian_task = None
-        self._guardian_signal_task = None
-        self._guardian_signal_previous = None
+        self._plugin_offers_reported = set()
+        self._plugin_poll_task = None
+        self._rowan_task = None
+        self._rowan_signal_task = None
+        self._rowan_signal_previous = None
         self._cleanup_task = None
         self.command_guild_id = test_guild_id
         self.config = context.config
@@ -340,11 +342,9 @@ class Bot(commands.Bot):
 
     async def setup_hook(self):
         """Load permissions, cogs and commands, then start the daemon monitor."""
-        if getattr(self, "guardian", None) is not None:
-            self._guardian_task = asyncio.create_task(
-                publish_heartbeats(
-                    self.guardian, self.dman, self.deliver_guardian_notice
-                )
+        if getattr(self, "rowan", None) is not None:
+            self._rowan_task = asyncio.create_task(
+                publish_heartbeats(self.rowan, self.dman, self.deliver_rowan_notice)
             )
         await super().setup_hook()
         guilds = [] if self.test_mode else await self.get_all_guilds()
@@ -360,7 +360,7 @@ class Bot(commands.Bot):
             self._state_task = asyncio.create_task(self.publish_bot_state())
             self.start_daemon_monitor()
 
-    async def deliver_guardian_notice(self, text):
+    async def deliver_rowan_notice(self, text):
         await self.wait_until_ready()
         await self.messenger.msg_owner(text, alert=True)
 
@@ -456,9 +456,39 @@ class Bot(commands.Bot):
         await run_plugin_hooks(self, "on_ready")
         if getattr(self, "plugins", None) is not None and not self._plugins_reported:
             self._plugins_reported = True
+            check_core = getattr(self.plugins, "check_core", None)
+            if check_core is not None:
+                try:
+                    await asyncio.to_thread(check_core)
+                except PluginError:
+                    _logger.exception("Could not check for Cynthia core updates.")
+            _logger.notice(
+                "Loaded plugins (%d): %s.",
+                len(self.plugins.active),
+                ", ".join(
+                    f"{name} {plugin.version or 'unknown'}"
+                    for name, plugin in sorted(self.plugins.active.items())
+                )
+                or "none",
+            )
             from cynthia.views.plugins import report_plugins
 
             await report_plugins(self)
+        if getattr(self, "plugins", None) is not None:
+            self.start_plugin_polling()
+
+    def start_plugin_polling(self):
+        """Own one delayed release-check loop for this bot session."""
+        if (
+            self.plugins is None
+            or self.test_mode
+            or self._cleanup_task is not None
+            or self._plugin_poll_task is not None
+        ):
+            return
+        from cynthia.views.plugins import poll_plugins
+
+        self._plugin_poll_task = asyncio.create_task(poll_plugins(self))
 
     async def on_message(self, message):
         """Run registered message handlers and respond to permitted messages."""
@@ -502,9 +532,9 @@ class Bot(commands.Bot):
     async def _close_once(self):
         """Run registered cleanup tasks before closing the Discord client."""
         if (
-            getattr(self, "guardian", None) is not None
+            getattr(self, "rowan", None) is not None
             and not self.test_mode
-            and getattr(self, "guardian_checkpoint_allowed", False)
+            and getattr(self, "rowan_checkpoint_allowed", False)
         ):
             await self._checkpoint_before_cleanup()
         tasks = [
@@ -513,6 +543,7 @@ class Bot(commands.Bot):
                 getattr(self, "_daemon_events_task", None),
                 getattr(self, "_config_task", None),
                 getattr(self, "_state_task", None),
+                getattr(self, "_plugin_poll_task", None),
             )
             if task is not None
         ]
@@ -521,6 +552,7 @@ class Bot(commands.Bot):
         await asyncio.gather(*tasks, return_exceptions=True)
         self._daemon_events_task = None
         self._config_task = self._state_task = None
+        self._plugin_poll_task = None
         # Stop the monitor first so it cannot restart daemons that exit on purpose
         if self._dman_monitor_task is not None:
             self._dman_monitor_task.cancel()
@@ -584,11 +616,11 @@ class Bot(commands.Bot):
         try:
             await super().close()
         finally:
-            task = getattr(self, "_guardian_task", None)
+            task = getattr(self, "_rowan_task", None)
             if task is not None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-                self._guardian_task = None
+                self._rowan_task = None
 
     async def _checkpoint_before_cleanup(self):
         try:
@@ -618,25 +650,25 @@ class Bot(commands.Bot):
         """Raise an exception type, matching the client's callback interface."""
         raise ExceptionType()
 
-    def _guardian_sigterm(self):
+    def _rowan_sigterm(self):
         """Schedule one normal close without recording an owner command."""
-        self.guardian_checkpoint_allowed = True
-        if self._guardian_signal_task is None:
+        self.rowan_checkpoint_allowed = True
+        if self._rowan_signal_task is None:
 
             async def close_for_signal():
                 try:
                     await self.close()
                 except Exception:
-                    _logger.exception("Guardian-requested cleanup failed.")
+                    _logger.exception("Rowan-requested cleanup failed.")
 
-            self._guardian_signal_task = asyncio.create_task(close_for_signal())
+            self._rowan_signal_task = asyncio.create_task(close_for_signal())
 
     async def __aenter__(self):
         result = await super().__aenter__()
-        if self.guardian is not None and not self.test_mode:
+        if self.rowan is not None and not self.test_mode:
             loop = asyncio.get_running_loop()
-            self._guardian_signal_previous = signal.getsignal(signal.SIGTERM)
-            loop.add_signal_handler(signal.SIGTERM, self._guardian_sigterm)
+            self._rowan_signal_previous = signal.getsignal(signal.SIGTERM)
+            loop.add_signal_handler(signal.SIGTERM, self._rowan_sigterm)
         return result
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
@@ -651,11 +683,11 @@ class Bot(commands.Bot):
         try:
             await super().__aexit__(exc_type, exc_val, exc_tb)
         finally:
-            previous = getattr(self, "_guardian_signal_previous", None)
+            previous = getattr(self, "_rowan_signal_previous", None)
             if previous is not None:
                 asyncio.get_running_loop().remove_signal_handler(signal.SIGTERM)
                 signal.signal(signal.SIGTERM, previous)
-                self._guardian_signal_previous = None
+                self._rowan_signal_previous = None
 
 
 class _DisabledDMan:

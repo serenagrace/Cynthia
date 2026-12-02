@@ -9,13 +9,13 @@ from discord import app_commands
 from cynthia.exceptions import ExitCynthia
 from cynthia.plugins import run_plugin_hooks
 from cynthia.utils.auth import is_owner
-from cynthia.utils.guardian import GuardianBusyError, GuardianError
 from cynthia.utils.onmessage import OnMessage
+from cynthia.utils.rowan import RowanBusyError, RowanError
 
 logger = logging.getLogger(__name__)
 
 
-GUARDIAN_BUSY = object()
+ROWAN_BUSY = object()
 
 
 async def request(client, peer, operation, timeout=30, **kwargs):
@@ -32,27 +32,25 @@ async def prepare_shutdown(client):
     await run_plugin_hooks(client, "on_shutdown", propagate=True)
 
 
-async def guardian_intent(interaction, action, force=False):
+async def rowan_intent(interaction, action, force=False):
     """Return None if disabled, True if acknowledged, False if uncertain, or busy."""
-    guardian = getattr(interaction.client, "guardian", None)
-    if guardian is None:
+    rowan = getattr(interaction.client, "rowan", None)
+    if rowan is None:
         return None
     await interaction.response.defer(thinking=True, ephemeral=True)
     try:
-        await guardian.intent(action, force=force)
-    except GuardianBusyError:
+        await rowan.intent(action, force=force)
+    except RowanBusyError:
         message = (
-            f"Guardian is busy and refused {action} without committing it. "
+            f"Rowan is busy and refused {action} without committing it. "
             "No local action was initiated; you may retry."
         )
-        acknowledged = GUARDIAN_BUSY
-    except GuardianError:
-        logger.warning(
-            "Guardian %s intent was not acknowledged.", action, exc_info=True
-        )
+        acknowledged = ROWAN_BUSY
+    except RowanError:
+        logger.warning("Rowan %s intent was not acknowledged.", action, exc_info=True)
         message = (
-            f"Guardian did not acknowledge {action}; its outcome is unknown. "
-            "Do not retry until the guardian's state has been checked."
+            f"Rowan did not acknowledge {action}; its outcome is unknown. "
+            "Do not retry until Rowan's state has been checked."
             + (
                 " Shutdown hooks will still be attempted; independent safety is not confirmed."
                 if action == "shutdown"
@@ -61,10 +59,10 @@ async def guardian_intent(interaction, action, force=False):
         )
         acknowledged = False
     else:
-        interaction.client.guardian_checkpoint_allowed = True
+        interaction.client.rowan_checkpoint_allowed = True
         if action == "reboot":
-            interaction.client.guardian_reboot_supervised = True
-        message = f"Guardian acknowledged {action}; " + (
+            interaction.client.rowan_reboot_supervised = True
+        message = f"Rowan acknowledged {action}; " + (
             "preparing shutdown." if action == "shutdown" else "proceeding."
         )
         acknowledged = True
@@ -72,7 +70,7 @@ async def guardian_intent(interaction, action, force=False):
         async with asyncio.timeout(2):
             await interaction.followup.send(message)
     except Exception:
-        logger.warning("Could not report guardian intent result.", exc_info=True)
+        logger.warning("Could not report Rowan intent result.", exc_info=True)
     return acknowledged
 
 
@@ -81,8 +79,8 @@ async def guardian_intent(interaction, action, force=False):
 @app_commands.dm_only()
 async def shutdown(interaction: discord.Interaction):
     """Run shutdown hooks, then shut down the bot cleanly."""
-    status = await guardian_intent(interaction, "shutdown")
-    if status is GUARDIAN_BUSY:
+    status = await rowan_intent(interaction, "shutdown")
+    if status is ROWAN_BUSY:
         return
     if status is None:
         await interaction.response.send_message("Shutting down...")
@@ -92,13 +90,13 @@ async def shutdown(interaction: discord.Interaction):
         if status is not True:
             raise
         logger.warning(
-            "Shutdown hooks failed; guardian fallback remains active.",
+            "Shutdown hooks failed; Rowan fallback remains active.",
             exc_info=True,
         )
         try:
             async with asyncio.timeout(2):
                 await interaction.followup.send(
-                    "Shutdown was not confirmed. The guardian will attempt "
+                    "Shutdown was not confirmed. Rowan will attempt "
                     "its independent fallback; continuing bot cleanup."
                 )
         except Exception:
@@ -114,8 +112,8 @@ async def shutdown(interaction: discord.Interaction):
 @app_commands.dm_only()
 async def restart(interaction: discord.Interaction):
     """Shut down the bot and request a process restart."""
-    status = await guardian_intent(interaction, "restart")
-    if status is False or status is GUARDIAN_BUSY:
+    status = await rowan_intent(interaction, "restart")
+    if status is False or status is ROWAN_BUSY:
         return
     if status is None:
         await interaction.response.send_message("Restarting...")
@@ -134,8 +132,8 @@ async def restart(interaction: discord.Interaction):
 )
 async def reboot(interaction: discord.Interaction, graceful: bool = True):
     """Request a normal host reboot, optionally waiting for bot cleanup."""
-    status = await guardian_intent(interaction, "reboot", force=not graceful)
-    if status is False or status is GUARDIAN_BUSY:
+    status = await rowan_intent(interaction, "reboot", force=not graceful)
+    if status is False or status is ROWAN_BUSY:
         return
     if graceful:
         if status is None:

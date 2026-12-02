@@ -1,8 +1,8 @@
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
-from cynthia.bot.applications.status import about, plugin_versions
+from cynthia.bot.applications.status import about, plugin_list
 from cynthia.plugins import Plugin
 from cynthia.utils.about import GITHUB_URL, build_about_embed
 
@@ -70,16 +70,16 @@ def test_about_displays_loaded_disabled_and_unavailable_plugins():
     )
 
 
-def test_plugin_versions_command_paginates_and_handles_empty_list():
+def test_plugin_list_command_paginates_and_handles_empty_list():
     client = make_client()
     interaction = SimpleNamespace(
         client=client,
-        response=SimpleNamespace(send_message=AsyncMock()),
+        response=SimpleNamespace(defer=AsyncMock()),
         followup=SimpleNamespace(send=AsyncMock()),
     )
-    asyncio.run(plugin_versions.callback(interaction))
+    asyncio.run(plugin_list.callback(interaction))
     assert (
-        interaction.response.send_message.await_args.kwargs["embed"].description
+        interaction.followup.send.await_args.kwargs["embed"].description
         == "No plugins configured."
     )
 
@@ -87,17 +87,24 @@ def test_plugin_versions_command_paginates_and_handles_empty_list():
         f"plugin-{i:04d}": Plugin(f"plugin-{i:04d}", "", version="1.0.0")
         for i in range(300)
     }
-    client.plugins = SimpleNamespace(configured=active, active=active, disabled={})
-    asyncio.run(plugin_versions.callback(interaction))
-    first = interaction.response.send_message.await_args.kwargs["embed"].description
-    rest = [
+    client.plugins = SimpleNamespace(
+        configured=active,
+        active=active,
+        disabled={},
+        updates={},
+        is_enabled=Mock(return_value=True),
+    )
+    interaction.followup.send.reset_mock()
+    asyncio.run(plugin_list.callback(interaction))
+    pages = [
         call.kwargs["embed"].description
         for call in interaction.followup.send.await_args_list
     ]
-    assert all(len(page) <= 4000 for page in [first, *rest])
-    assert "".join([first, *rest]) == "\n".join(
-        f"{name}: 1.0.0" for name in sorted(active)
-    )
+    assert len(pages) > 1
+    assert all(len(page) <= 4000 for page in pages)
+    text = "".join(pages)
+    assert all(f"**{name}**" in text for name in active)
+    assert text.count("Active version: 1.0.0") == len(active)
     field = next(f for f in build_about_embed(client).fields if f.name == "Plugins:")
     assert len(field.value) <= 1024
-    assert field.value.endswith("... see /plugin_versions")
+    assert field.value.endswith("... see /plugin list")
