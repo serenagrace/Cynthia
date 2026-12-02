@@ -60,6 +60,22 @@ users additionally choose a CPU or GPU OCR runtime.
 See [optional packages and services](docs/getting-started.md#optional-python-packages)
 for explicit OBS, WebRTC, Ollama, voice, and standalone desktop-client setup.
 
+## Plugins
+
+Cynthia 2.0.3 adds GitHub shorthand so `plugins.toml` can list repositories
+without URLs or names:
+
+```toml
+plugins = ["serenagrace/cycapture", "serenagrace/cystream"]
+```
+
+Merge entries into the same array and explicitly list every required plugin.
+Names default to the lowercase repository name. Existing `[[plugins]]` entries
+with explicit names and full GitHub URLs remain supported, including on older
+hosts without shorthand support. Use an explicit name when it differs from the
+repository name. See [Plugins](docs/plugins.md) for per-plugin refs, mixed
+entries, trust, and installation.
+
 ## Documentation
 
 Start with [installation and getting started](docs/getting-started.md), then

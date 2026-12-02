@@ -44,28 +44,23 @@ by root Cynthia still execute with root permissions.
 Copy `examples/plugins.example.toml` to `plugins.toml` in Cynthia's working directory:
 
 ```toml
-[[plugins]]
-name = "example"
-repository = "https://github.com/your-account/cynthia-example"
-ref = "main"
+plugins = ["your-account/example"]
 ```
 
-To enable CyMod, add:
+Shorthand requires Cynthia 2.0.3 or later; earlier hosts need the explicitly
+named full-URL entries shown below. GitHub HTTPS URLs are implied. Each plugin's
+name defaults to the lowercase repository name without `.git`. To enable CyMod:
 
 ```toml
-[[plugins]]
-name = "cymod"
-repository = "https://github.com/serenagrace/cymod.git"
+plugins = ["serenagrace/cymod"]
 ```
 
 Removing the entry disables its commands and member screening.
 
-To enable CyDJ's music commands, add:
+To also enable CyDJ's music commands, add it to the same array:
 
 ```toml
-[[plugins]]
-name = "cydj"
-repository = "https://github.com/serenagrace/cydj.git"
+plugins = ["serenagrace/cymod", "serenagrace/cydj"]
 ```
 
 CyDJ requires system FFmpeg and Opus for Discord voice. Its existing
@@ -84,16 +79,10 @@ For controller and media features, explicitly list each required plugin:
 | CyAPI | `https://github.com/serenagrace/cyapi.git` | None | Status APIs; enables CyCV's SSIM API and pane when CyCV is active |
 | CyLLM | `https://github.com/serenagrace/cyllm.git` | cynthia-twitch | Ollama chat, filtering, memory, and voice |
 
-Use the lowercase repository name as each entry's `name`. For example:
+For example:
 
 ```toml
-[[plugins]]
-name = "cycapture"
-repository = "https://github.com/serenagrace/cycapture.git"
-
-[[plugins]]
-name = "cystream"
-repository = "https://github.com/serenagrace/cystream.git"
+plugins = ["serenagrace/cycapture", "serenagrace/cystream"]
 ```
 
 CyCV needs one separately installed Paddle runtime; see
@@ -102,10 +91,34 @@ capture hardware only if their respective plugins are enabled.
 CyLLM retains the existing LLM configuration and drive-backed data, including
 its safety filter. Without CyLLM, the model and its `/llm` commands do not run.
 
-`name` must match the plugin manifest. Only HTTPS `github.com/owner/repository`
-URLs are accepted; omit credentials. `ref` can select a branch, tag, or full
-commit. Without it, the remote's default branch is tracked. A pinned commit
-does not receive rolling update offers.
+Existing explicitly named entries and full HTTPS GitHub URLs remain supported:
+
+```toml
+[[plugins]]
+name = "example"
+repository = "https://github.com/your-account/cynthia-example.git"
+ref = "main"
+```
+
+In table entries, `repository` also accepts `owner/repository` and `name` is
+optional. If the manifest name differs from the repository name, set `name`
+explicitly; names must still match the manifest. `ref` can select a branch,
+tag, or full commit. Without it, the remote's default branch is tracked. A
+pinned commit does not receive rolling update offers.
+
+To mix shorthand with per-plugin options, use inline tables in the same array:
+
+```toml
+plugins = [
+    "serenagrace/cymod",
+    { repository = "your-account/cynthia-example", name = "example", ref = "main" },
+]
+```
+
+Do not combine a `plugins = [...]` array and `[[plugins]]` sections in the same
+file. Only GitHub repositories over HTTPS are supported; omit credentials.
+Switching between equivalent URLs with or without `.git` preserves existing
+plugin installations.
 
 Start Cynthia normally using the virtual environment:
 

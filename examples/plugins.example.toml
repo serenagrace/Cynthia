@@ -1,7 +1,11 @@
 # Copy to plugins.toml. Listing a repository authorizes execution of its code.
 # List every required plugin explicitly; see docs/plugins.md.
-plugins = []
+plugins = [
+    # "your-account/example",
+    # { repository = "your-account/cynthia-example", name = "example", ref = "main" },
+]
 
+# Alternatively, replace the array above with explicitly named entries:
 # [[plugins]]
 # name = "example"
 # repository = "https://github.com/your-account/cynthia-example"

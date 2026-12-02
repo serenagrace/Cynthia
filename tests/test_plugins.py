@@ -176,6 +176,98 @@ def test_missing_config_is_noop(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "entry, name, ref",
+    [
+        ('"example/sample"', "sample", None),
+        ('"https://github.com/example/sample.git"', "sample", None),
+        ('{repository = "example/sample.git", ref = "v1"}', "sample", "v1"),
+        ('{name = "custom", repository = "example/sample"}', "custom", None),
+        (
+            '{name = "custom", repository = "https://github.com/example/sample.git"}',
+            "custom",
+            None,
+        ),
+    ],
+)
+def test_repository_shorthand_and_explicit_names(tmp_path, entry, name, ref):
+    config = tmp_path / "plugins.toml"
+    config.write_text(f"plugins = [{entry}]\n")
+    manager = PluginManager(config)
+    manager._read_config()
+    assert manager.configured == {
+        name: Plugin(name, "https://github.com/example/sample", ref)
+    }
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        '"example/../sample"',
+        '"https://evil.invalid/example/sample"',
+        '"https://user:secret@github.com/example/sample"',
+        '"example/.."',
+        '"../sample"',
+        '"example/sample?ref=main"',
+        '"example/sample#main"',
+        '"/example/sample"',
+        '""',
+        "42",
+        "{}",
+        "{repository = false}",
+        '{name = "../escape", repository = "example/sample"}',
+        '{repository = "example/sample", ref = "--upload-pack=bad"}',
+        '"example/sample", {name = "sample", repository = "example/other"}',
+    ],
+)
+def test_invalid_shorthand_is_rejected(tmp_path, entry):
+    config = tmp_path / "plugins.toml"
+    config.write_text(f"plugins = [{entry}]\n")
+    manager = PluginManager(config)
+    with pytest.raises(PluginError):
+        manager._read_config()
+
+
+def test_mixed_shorthand_installs_dependencies_before_dependents(repositories):
+    repositories.create("sample")
+    repositories.create("other", requires=("sample",))
+    manager = repositories.manager([])
+    manager.filename.write_text(
+        'plugins = ["example/other", '
+        '{name = "sample", repository = "https://github.com/example/sample.git", ref = "main"}]\n'
+    )
+    manager.prepare()
+    assert not manager.errors
+    assert set(manager.active) == {"sample", "other"}
+    assert repositories.installs == ["sample", "other"]
+
+
+def test_shorthand_preserves_cached_git_suffix_installation(repositories):
+    repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert "sample" in manager.active
+    state_file = manager.root / "state.json"
+    state = json.loads(state_file.read_text())
+    state["sample"]["repository"] += ".git"
+    state_file.write_text(json.dumps(state))
+
+    manager = repositories.manager([("sample", None)])
+    manager.filename.write_text('plugins = ["example/sample"]\n')
+    run = manager._run
+
+    def legacy_origin(*args, **kwargs):
+        if args[-3:] == ("remote", "get-url", "origin"):
+            return "https://github.com/example/sample.git"
+        return run(*args, **kwargs)
+
+    manager._run = legacy_origin
+    manager.prepare()
+    assert not manager.errors
+    assert "sample" in manager.active
+    assert repositories.installs == ["sample"]
+
+
+@pytest.mark.parametrize(
     "event", ["cli", "state", "on_ready", "on_restart", "on_shutdown"]
 )
 def test_lifecycle_hook_manifest_and_owner_snapshot(tmp_path, event):

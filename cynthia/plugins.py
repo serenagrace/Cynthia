@@ -40,6 +40,15 @@ class PluginError(RuntimeError):
     """A plugin cannot be safely installed or activated."""
 
 
+def _repository_url(value):
+    match = REPOSITORY.fullmatch(value) if isinstance(value, str) else None
+    if not match or any(part in {".", ".."} for part in match.groups()):
+        raise PluginError(
+            "Use a GitHub owner/repository or HTTPS github.com owner/repository URL."
+        )
+    return f"https://github.com/{match[1]}/{match[2]}"
+
+
 @dataclass(frozen=True)
 class Plugin:
     """Validated plugin configuration and explicitly exported Python objects."""
@@ -698,9 +707,17 @@ class PluginManager:
             data = tomllib.loads(self.filename.read_text())
             entries = data.get("plugins", [])
             if not isinstance(entries, list):
-                raise PluginError("plugins must be an array of tables.")
+                raise PluginError("plugins must be an array of repositories or tables.")
             for entry in entries:
-                name, url = entry["name"], entry["repository"]
+                if isinstance(entry, str):
+                    entry = {"repository": entry}
+                if not isinstance(entry, dict):
+                    raise PluginError("Each plugin must be a repository or table.")
+                url = entry["repository"]
+                if isinstance(url, str) and not url.startswith("https://"):
+                    url = f"https://github.com/{url}"
+                url = _repository_url(url)
+                name = entry.get("name", url.rsplit("/", 1)[1].lower())
                 ref = entry.get("ref")
                 if (
                     not isinstance(name, str)
@@ -708,11 +725,6 @@ class PluginManager:
                     or name == "lock"
                 ):
                     raise PluginError("Invalid plugin name.")
-                match = REPOSITORY.fullmatch(url) if isinstance(url, str) else None
-                if not match or any(part in {".", ".."} for part in match.groups()):
-                    raise PluginError(
-                        "Only HTTPS github.com owner/repository URLs are supported."
-                    )
                 if ref is not None and (
                     not isinstance(ref, str)
                     or not ref
@@ -814,7 +826,7 @@ class PluginManager:
                         str(source),
                     )
                 if (
-                    self._git(source, "remote", "get-url", "origin")
+                    _repository_url(self._git(source, "remote", "get-url", "origin"))
                     != plugin.repository
                 ):
                     raise PluginError(
@@ -825,7 +837,10 @@ class PluginManager:
                         "Plugin has local modifications; refusing to overwrite them."
                     )
                 receipt = self._state.get(name, {})
-                if receipt and receipt.get("repository") != plugin.repository:
+                if (
+                    receipt
+                    and _repository_url(receipt.get("repository")) != plugin.repository
+                ):
                     raise PluginError(
                         "Installed plugin repository changed; review its cached state."
                     )
