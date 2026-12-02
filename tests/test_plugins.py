@@ -345,6 +345,75 @@ def test_template_dependency_is_rejected_without_fetching_it(repositories):
     assert not repositories.installs
 
 
+@pytest.mark.parametrize("annotated", [False, True])
+def test_release_poll_fetches_only_missing_advertised_objects(repositories, annotated):
+    remote = repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    original = manager._state["sample"]["commit"]
+    calls = []
+    run = manager._run
+
+    def record(*args, **kwargs):
+        calls.append(args)
+        return run(*args, **kwargs)
+
+    manager._run = record
+    manager.poll()
+    assert not manager.errors
+    assert not any("fetch" in args for args in calls)
+
+    candidate = commit(remote, manifest() + "# New release\n", release=False)
+    tag_args = ("-a", "v1.1.0", "-m", "fixture") if annotated else ("v1.1.0",)
+    git(
+        remote,
+        "-c",
+        "user.name=Plugin Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "tag",
+        *tag_args,
+    )
+    manager.poll()
+    manager.poll()
+    assert not manager.errors
+    assert manager.updates == {"sample": candidate}
+    assert sum("fetch" in args for args in calls) == 1
+    assert sum("ls-remote" in args for args in calls) == 3
+    assert git(manager.root / "sample", "rev-parse", "HEAD") == original
+    assert repositories.installs == ["sample"]
+
+    replacement = commit(remote, manifest() + "# Replaced tag\n", release=False)
+    git(remote, "tag", "-f", "v1.1.0", replacement)
+    manager.poll()
+    assert not manager.errors
+    assert manager.updates == {"sample": replacement}
+    assert sum("fetch" in args for args in calls) == 2
+
+
+def test_commit_pin_fetches_once_when_missing(repositories):
+    remote = repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    candidate = commit(remote, manifest() + "# Pinned revision\n", release=False)
+    manager.filename.write_text(manager.filename.read_text() + f'ref = "{candidate}"\n')
+    calls = []
+    run = manager._run
+
+    def record(*args, **kwargs):
+        calls.append(args)
+        return run(*args, **kwargs)
+
+    manager._run = record
+    manager.poll()
+    manager.poll()
+    assert not manager.errors
+    assert manager.updates == {"sample": candidate}
+    assert sum("fetch" in args for args in calls) == 1
+    assert not any("ls-remote" in args for args in calls)
+    assert repositories.installs == ["sample"]
+
+
 def test_release_poll_ignores_branch_commits_and_prereleases(repositories):
     remote = repositories.create("sample")
     manager = repositories.manager([("sample", None)])

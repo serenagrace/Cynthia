@@ -195,8 +195,8 @@ running Cynthia/Python/plugin API are offered; incompatible candidates do not
 generate automatic update notices. Available fast-forward updates appear in an
 owner DM with **Stage** buttons and
 one **Stage all** button. Buttons are owner-only and expire after 15 minutes.
-Each approval fetches again and stages only the exact offered commit; Stage all
-reports individual failures without undoing successful approvals. Changed offers
+Each approval rechecks the remote release and stages only the exact offered
+commit; Stage all reports individual failures without undoing successful approvals. Changed offers
 require `/plugin updates` to refresh; non-fast-forward histories and tracked local
 modifications are refused. Use owner-only `/plugin unstage <plugin>` to cancel a
 staged update, including one whose installation failed. If installation was
@@ -211,8 +211,10 @@ files beneath running plugin code. Normal later starts reuse that installed
 commit, even if a newer upstream commit exists. An offline update check leaves
 an installed plugin usable.
 
-Checks repeat every 15 minutes after Discord is ready. An automatic notification
-for the same plugin/commit is sent only once per bot session; startup in a new
+Checks repeat every 15 minutes after Discord is ready. Plugin checks query remote
+release tags and fetch Git objects only when the selected release is not already
+cached; compatibility validation still runs on cached candidates. An automatic
+notification for the same plugin/commit is sent only once per bot session; startup in a new
 session may announce it again. Manual `/plugin updates` always shows fresh
 controls. Newly installed plugins are announced at startup, and the ready log
 lists loaded plugins and their versions. Lists/info link to repositories and
