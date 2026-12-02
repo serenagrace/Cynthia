@@ -12,7 +12,13 @@ import discord
 import pytest
 from discord import app_commands
 
-from cynthia.plugins import Plugin, PluginError, PluginManager, read_manifest
+from cynthia.plugins import (
+    Plugin,
+    PluginError,
+    PluginManager,
+    read_manifest,
+    run_plugin_hooks,
+)
 
 
 def manifest(
@@ -113,6 +119,7 @@ def repositories(tmp_path, monkeypatch):
 
         result._run = local
         result._install = install
+        result._check_environment = Mock()
         return result
 
     return SimpleNamespace(
@@ -128,6 +135,170 @@ def test_missing_config_is_noop(tmp_path):
     manager.prepare()
     assert not manager.active and not manager.errors
     assert not manager.root.exists()
+
+
+@pytest.mark.parametrize(
+    "event", ["cli", "state", "on_ready", "on_restart", "on_shutdown"]
+)
+def test_lifecycle_hook_manifest_and_owner_snapshot(tmp_path, event):
+    (tmp_path / "pyproject.toml").write_text(
+        manifest() + f'\n{event} = ["sample.lifecycle:notify"]\n'
+    )
+    plugin = read_manifest(
+        tmp_path, Plugin("sample", "https://github.com/example/sample")
+    )
+    manager = PluginManager(tmp_path / "plugins.toml")
+    manager.active["sample"] = plugin
+    manager._restore(manager._snapshot())
+    assert getattr(manager.active["sample"], event) == ("sample.lifecycle:notify",)
+    (tmp_path / "pyproject.toml").write_text(
+        manifest() + f'\n{event} = ["sample.lifecycle"]\n'
+    )
+    with pytest.raises(PluginError, match=f"Invalid {event} export"):
+        read_manifest(tmp_path, Plugin("sample", "https://github.com/example/sample"))
+
+
+@pytest.mark.parametrize("event", ["on_ready", "on_restart", "on_shutdown"])
+@pytest.mark.parametrize("failure", [RuntimeError("failed"), TimeoutError()])
+def test_lifecycle_hooks_contain_failures_and_skip_disabled_plugins(
+    monkeypatch, event, failure
+):
+    module = ModuleType("sample_lifecycle")
+    module.failed = AsyncMock(side_effect=failure)
+    module.next = AsyncMock()
+    module.disabled = AsyncMock()
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    first = Plugin(
+        "first", "", **{event: ("sample_lifecycle:failed", "sample_lifecycle:next")}
+    )
+    disabled = Plugin("disabled", "", **{event: ("sample_lifecycle:disabled",)})
+    client = SimpleNamespace(
+        plugins=SimpleNamespace(
+            active={"first": first}, disabled={"disabled": disabled}
+        )
+    )
+    asyncio.run(run_plugin_hooks(client, event))
+    module.failed.assert_awaited_once_with(client)
+    module.next.assert_awaited_once_with(client)
+    module.disabled.assert_not_awaited()
+
+
+def test_missing_plugins_make_restart_notifications_a_quiet_noop(caplog):
+    from cynthia.bot.applications.control import prepare_restart
+
+    client = SimpleNamespace(dman=SimpleNamespace(request=AsyncMock()))
+    asyncio.run(prepare_restart(client))
+    client.dman.request.assert_not_awaited()
+    assert not caplog.records
+
+
+def test_shutdown_hooks_reverse_dependency_order_and_propagate(monkeypatch):
+    module = ModuleType("test_shutdown_lifecycle")
+    calls = []
+
+    async def hook(client):
+        calls.append("dependent")
+
+    async def fail(client):
+        calls.append("dependency")
+        raise RuntimeError("stop failed")
+
+    module.hook, module.fail = hook, fail
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    dependency = Plugin("dependency", "", on_shutdown=("test_shutdown_lifecycle:fail",))
+    dependent = Plugin("dependent", "", on_shutdown=("test_shutdown_lifecycle:hook",))
+    client = SimpleNamespace(
+        plugins=SimpleNamespace(
+            active={"dependency": dependency, "dependent": dependent}
+        )
+    )
+    with pytest.raises(RuntimeError, match="stop failed"):
+        asyncio.run(run_plugin_hooks(client, "on_shutdown", propagate=True))
+    assert calls == ["dependent", "dependency"]
+    asyncio.run(run_plugin_hooks(SimpleNamespace(), "on_shutdown", propagate=True))
+
+
+def test_timed_out_lifecycle_hook_does_not_block_later_hooks(monkeypatch):
+    module = ModuleType("sample_lifecycle")
+    cancelled = []
+
+    async def hang(client):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(True)
+
+    module.hang = hang
+    module.next = AsyncMock()
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    timeout = asyncio.timeout
+    monkeypatch.setattr(
+        "cynthia.plugins.asyncio.timeout", lambda seconds: timeout(0.01)
+    )
+    plugin = Plugin(
+        "sample", "", on_restart=("sample_lifecycle:hang", "sample_lifecycle:next")
+    )
+    client = SimpleNamespace(plugins=SimpleNamespace(active={"sample": plugin}))
+    asyncio.run(run_plugin_hooks(client, "on_restart"))
+    assert cancelled == [True]
+    module.next.assert_awaited_once_with(client)
+
+
+def test_ready_dispatches_plugin_hooks_after_discord_presence(monkeypatch):
+    import cynthia.bot.bot as bot_module
+
+    events = []
+
+    async def presence(**kwargs):
+        events.append("presence")
+
+    async def hooks(client, event):
+        events.append(event)
+
+    monkeypatch.setattr(bot_module, "load_onmessage", AsyncMock())
+    monkeypatch.setattr(bot_module, "run_plugin_hooks", hooks)
+    client = SimpleNamespace(change_presence=presence)
+    asyncio.run(bot_module.Bot.on_ready(client))
+    assert events == ["presence", "on_ready"]
+
+
+def test_root_prepare_delegates_to_non_root_owner(tmp_path, monkeypatch):
+    config = tmp_path / "plugins.toml"
+    config.write_text("plugins = []\n")
+    manager = PluginManager(config)
+    real_run = subprocess.run
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append(kwargs.copy())
+        kwargs.pop("user")
+        kwargs.pop("group")
+        kwargs.pop("extra_groups")
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setenv("TEST_PLUGIN_SECRET", "must-not-be-inherited")
+    monkeypatch.setattr("cynthia.plugins.os.geteuid", lambda: 0)
+    monkeypatch.setattr("cynthia.plugins.subprocess.run", run)
+    manager.prepare()
+    assert not manager.errors
+    assert manager.configured == {}
+    assert calls[0]["user"] != 0 and calls[0]["group"] != 0
+    assert 0 not in calls[0]["extra_groups"]
+    assert "TEST_PLUGIN_SECRET" not in calls[0]["env"]
+
+
+def test_root_helper_failure_does_not_abort_prepare(tmp_path, monkeypatch):
+    config = tmp_path / "plugins.toml"
+    config.write_text("plugins = []\n")
+    manager = PluginManager(config)
+    monkeypatch.setattr("cynthia.plugins.os.geteuid", lambda: 0)
+    monkeypatch.setattr(
+        "cynthia.plugins.subprocess.run",
+        Mock(return_value=SimpleNamespace(returncode=1, stdout="", stderr="failure")),
+    )
+    manager.prepare()
+    assert "Plugin helper failed" in manager.errors["plugins"]
+    assert not manager.active
 
 
 def test_plugin_files_follow_install_update_and_removal(repositories, tmp_path):
@@ -313,6 +484,37 @@ def test_dependency_order_and_missing_plugin(repositories):
     assert {"broken", "blocked"} <= manager.errors.keys()
 
 
+def test_dependency_check_runs_after_all_plugin_installations(repositories):
+    repositories.create("first")
+    repositories.create("second")
+    manager = repositories.manager([("first", None), ("second", None)])
+
+    def check():
+        assert repositories.installs == ["first", "second"]
+
+    manager._check_environment.side_effect = check
+    manager.prepare()
+    assert set(manager.active) == {"first", "second"}
+    manager._check_environment.assert_called_once()
+    assert all(not receipt.get("needs_check") for receipt in manager._state.values())
+
+
+def test_failed_dependency_check_is_retryable_without_reinstall(repositories):
+    repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager._check_environment.side_effect = PluginError("pip failed")
+    manager.prepare()
+    assert "dependency check failed" in manager.errors["sample"]
+    assert not manager.active
+    assert manager._state["sample"]["needs_check"]
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert "sample" in manager.active
+    assert repositories.installs == ["sample"]
+    manager._check_environment.assert_called_once()
+    assert not manager._state["sample"].get("needs_check")
+
+
 def test_dependency_cycles_fail_without_installation(repositories):
     repositories.create("first", requires=["second"])
     repositories.create("second", requires=["first"])
@@ -346,6 +548,114 @@ def test_update_is_staged_then_installed_only_on_restart(repositories):
     assert manager._state["sample"]["commit"] == updated
     assert "pending" not in manager._state["sample"]
     assert repo.installs == ["sample", "sample"]
+
+
+def test_unstage_cancels_update_without_changing_installed_code(repositories):
+    remote = repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    initial = manager._state["sample"]["commit"]
+    updated = commit(remote, manifest() + "\n# updated\n")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    manager.stage_update("sample", updated)
+    manager.unstage_update("sample")
+    assert "pending" not in manager._state["sample"]
+    assert manager.updates["sample"] == updated
+    assert git(manager.root / "sample", "rev-parse", "HEAD") == initial
+    assert repositories.installs == ["sample"]
+    with pytest.raises(PluginError, match="No staged update"):
+        manager.unstage_update("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert manager._state["sample"]["commit"] == initial
+    assert repositories.installs == ["sample"]
+
+
+def test_unstage_refuses_changed_receipt(repositories):
+    remote = repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    updated = commit(remote, manifest() + "\n# updated\n")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    manager.stage_update("sample", updated)
+    state_file = manager.root / "state.json"
+    state = json.loads(state_file.read_text())
+    state["sample"]["pending"] = "b" * 40
+    state_file.write_text(json.dumps(state))
+    with pytest.raises(PluginError, match="state changed"):
+        manager.unstage_update("sample")
+    assert json.loads(state_file.read_text())["sample"]["pending"] == "b" * 40
+
+
+def test_unstage_recovers_from_failed_update_installation(repositories):
+    remote = repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    initial = manager._state["sample"]["commit"]
+    updated = commit(remote, manifest() + "\n# updated\n")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    manager.stage_update("sample", updated)
+    manager = repositories.manager([("sample", None)])
+    manager._install = Mock(side_effect=PluginError("installation failed"))
+    manager.prepare()
+    assert manager.errors["sample"] == "installation failed"
+    manager.unstage_update("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert "sample" in manager.active
+    assert manager._state["sample"]["commit"] == initial
+
+
+def test_unstage_update_after_failed_dependency_check_reinstalls_previous_commit(
+    repositories,
+):
+    remote = repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    initial = manager._state["sample"]["commit"]
+    updated = commit(remote, manifest() + "\n# updated\n")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    manager.stage_update("sample", updated)
+
+    manager = repositories.manager([("sample", None)])
+    manager._check_environment.side_effect = PluginError("pip failed")
+    manager.prepare()
+    assert "dependency check failed" in manager.errors["sample"]
+    assert manager._state["sample"]["pending"] == updated
+    manager.unstage_update("sample")
+
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert "sample" in manager.active
+    assert manager._state["sample"]["commit"] == initial
+    assert "pending" not in manager._state["sample"]
+    assert repositories.installs == ["sample", "sample", "sample"]
+    assert git(manager.root / "sample", "rev-parse", "HEAD") == initial
+
+
+def test_update_after_failed_dependency_check_can_be_retried(repositories):
+    remote = repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    updated = commit(remote, manifest() + "\n# updated\n")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    manager.stage_update("sample", updated)
+
+    manager = repositories.manager([("sample", None)])
+    manager._check_environment.side_effect = PluginError("pip failed")
+    manager.prepare()
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    assert "sample" in manager.active
+    assert manager._state["sample"]["commit"] == updated
+    assert "pending" not in manager._state["sample"]
+    assert "previous_commit" not in manager._state["sample"]
+    assert repositories.installs == ["sample", "sample"]
 
 
 def test_pinned_commit_stays_pinned(repositories):
@@ -509,6 +819,7 @@ def test_install_constrains_shared_packages_and_checks_environment(
 
     manager._run = run
     manager._install(plugin, tmp_path)
+    manager._check_environment()
     assert len(calls) == 3
     assert "--dry-run" in calls[0]
     assert "--constraint" in calls[1]
@@ -635,6 +946,7 @@ def test_plugin_replaces_only_declared_bundled_daemons(monkeypatch, tmp_path):
     )
     manager = dman_module.DMan.__new__(dman_module.DMan)
     manager.context = SimpleNamespace(plugins=plugins)
+    manager._policies = {}
 
     count, errors = manager.load_daemons()
     assert count == 1 and not errors
@@ -677,58 +989,214 @@ def test_failed_plugin_restores_replaced_bundled_daemon(monkeypatch, tmp_path):
     assert "capture" in plugins.disabled
 
 
-def test_plugin_frame_provider_owns_parent_rings(monkeypatch, tmp_path):
+def test_resource_provider_manifest_validated_without_import(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        manifest() + '\nresource_provider = "sample.resources:provide"\n'
+    )
+    plugin = read_manifest(tmp_path, Plugin("sample", ""))
+    assert plugin.resource_provider == "sample.resources:provide"
+    manager = PluginManager(tmp_path / "plugins.toml")
+    manager.active["sample"] = plugin
+    manager._restore(manager._snapshot())
+    assert manager.active["sample"].resource_provider == plugin.resource_provider
+    (tmp_path / "pyproject.toml").write_text(
+        manifest() + '\nresource_provider = "cynthia.forbidden:provide"\n'
+    )
+    with pytest.raises(PluginError, match="Invalid resource provider"):
+        read_manifest(tmp_path, Plugin("sample", ""))
+
+
+def test_multiple_resource_providers_own_independent_bundles(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
     from cynthia.daemons.dman import DMan
 
-    expected = (object(), object(), object())
-    module = ModuleType("test_frame_provider")
-    module.create = lambda: expected
+    expected = {"alpha": object(), "beta": object()}
+    closed = []
+    module = ModuleType("test_resource_provider")
+
+    @contextmanager
+    def provide(key):
+        try:
+            yield {key: expected[key]}
+        finally:
+            closed.append(key)
+
+    module.first = lambda: provide("alpha")
+    module.second = lambda: provide("beta")
     monkeypatch.setitem(sys.modules, module.__name__, module)
     plugins = PluginManager(tmp_path / "plugins.toml")
-    plugins.active["capture"] = Plugin(
-        "capture", "", frame_provider=f"{module.__name__}:create"
+    plugins.active["first"] = Plugin(
+        "first", "", resource_provider=f"{module.__name__}:first"
+    )
+    plugins.active["second"] = Plugin(
+        "second", "", resource_provider=f"{module.__name__}:second"
     )
     manager = DMan.__new__(DMan)
     manager.context = SimpleNamespace(plugins=plugins)
-    assert manager._create_frame_rings() == expected
+    manager.resources, manager._resource_owners = {}, {}
+    manager._create_resources()
+    assert manager.resources == expected
+    manager._close_resources()
+    manager._close_resources()
+    assert manager.resources == {} and closed == ["beta", "alpha"]
 
 
-def test_failed_frame_provider_disables_plugin_without_allocating_rings(
-    monkeypatch, tmp_path
-):
+def test_failed_resource_provider_disables_dependents(monkeypatch, tmp_path):
     from cynthia.daemons import dman as dman_module
 
-    module = ModuleType("test_failed_frame_provider")
+    module = ModuleType("test_failed_resource_provider")
     module.create = Mock(side_effect=RuntimeError("cannot allocate"))
     monkeypatch.setitem(sys.modules, module.__name__, module)
     plugins = PluginManager(tmp_path / "plugins.toml")
-    plugins.active["capture"] = Plugin(
-        "capture", "", frame_provider=f"{module.__name__}:create"
+    plugins.active["provider"] = Plugin(
+        "provider", "", resource_provider=f"{module.__name__}:create"
     )
+    plugins.active["dependent"] = Plugin("dependent", "", requires=("provider",))
     manager = dman_module.DMan.__new__(dman_module.DMan)
     manager.context = SimpleNamespace(plugins=plugins)
+    manager.resources, manager._resource_owners = {}, {}
     manager.load_daemons = Mock()
 
-    assert manager._create_frame_rings() == (None, None, None)
-    assert "capture" in plugins.disabled
+    manager._create_resources()
+    assert manager.resources == {}
+    assert set(plugins.disabled) == {"provider", "dependent"}
     manager.load_daemons.assert_called_once()
 
 
-def test_competing_frame_providers_are_disabled(monkeypatch, tmp_path):
+def test_invalid_resource_bundle_is_closed(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
+    from cynthia.daemons.dman import DMan
+
+    closed = []
+    module = ModuleType("test_invalid_resource_provider")
+
+    @contextmanager
+    def provide():
+        try:
+            yield {"": object()}
+        finally:
+            closed.append(True)
+
+    module.provide = provide
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    plugins = PluginManager(tmp_path / "plugins.toml")
+    plugins.active["provider"] = Plugin(
+        "provider", "", resource_provider=f"{module.__name__}:provide"
+    )
+    manager = DMan.__new__(DMan)
+    manager.context = SimpleNamespace(plugins=plugins)
+    manager.resources, manager._resource_owners = {}, {}
+    manager.load_daemons = Mock()
+    manager._create_resources()
+    assert manager.resources == {} and closed == [True]
+    assert "provider" in plugins.disabled
+
+
+def test_duplicate_resource_closes_only_rejected_provider(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
     from cynthia.daemons import dman as dman_module
 
+    closed = []
+    module = ModuleType("test_duplicate_resource_provider")
+
+    @contextmanager
+    def provide(owner):
+        try:
+            yield {"shared": owner}
+        finally:
+            closed.append(owner)
+
+    module.first = lambda: provide("first")
+    module.second = lambda: provide("second")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
     plugins = PluginManager(tmp_path / "plugins.toml")
     plugins.active = {
-        "first": Plugin("first", "", frame_provider="first:create"),
-        "second": Plugin("second", "", frame_provider="second:create"),
+        "first": Plugin("first", "", resource_provider=f"{module.__name__}:first"),
+        "second": Plugin("second", "", resource_provider=f"{module.__name__}:second"),
     }
     manager = dman_module.DMan.__new__(dman_module.DMan)
     manager.context = SimpleNamespace(plugins=plugins)
+    manager.resources, manager._resource_owners = {}, {}
     manager.load_daemons = Mock()
 
-    assert manager._create_frame_rings() == (None, None, None)
-    assert set(plugins.disabled) == {"first", "second"}
+    manager._create_resources()
+    assert manager.resources == {"shared": "first"}
+    assert set(plugins.disabled) == {"second"}
+    assert closed == ["second"]
     manager.load_daemons.assert_called_once()
+    manager._close_resources()
+    assert closed == ["second", "first"]
+
+
+def test_resource_cleanup_continues_after_provider_failure(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
+    from cynthia.daemons.dman import DMan
+
+    closed = []
+    module = ModuleType("test_cleanup_resource_provider")
+
+    @contextmanager
+    def provide(owner):
+        try:
+            yield {owner: object()}
+        finally:
+            closed.append(owner)
+            if owner == "second":
+                raise RuntimeError("cleanup failed")
+
+    module.first = lambda: provide("first")
+    module.second = lambda: provide("second")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    plugins = PluginManager(tmp_path / "plugins.toml")
+    plugins.active = {
+        "first": Plugin("first", "", resource_provider=f"{module.__name__}:first"),
+        "second": Plugin("second", "", resource_provider=f"{module.__name__}:second"),
+    }
+    manager = DMan.__new__(DMan)
+    manager.context = SimpleNamespace(plugins=plugins)
+    manager.resources, manager._resource_owners = {}, {}
+    manager._create_resources()
+    manager._close_resources()
+    assert manager.resources == {} and closed == ["second", "first"]
+
+
+def test_resource_bundle_is_closed_when_provider_becomes_inactive(
+    monkeypatch, tmp_path
+):
+    from contextlib import contextmanager
+
+    from cynthia.daemons.dman import DMan
+
+    closed = []
+    module = ModuleType("test_pruned_resource_provider")
+
+    @contextmanager
+    def provide():
+        try:
+            yield {"thing": object()}
+        finally:
+            closed.append(True)
+
+    module.provide = provide
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    plugins = PluginManager(tmp_path / "plugins.toml")
+    plugins.active["dependent"] = Plugin(
+        "dependent",
+        "",
+        requires=("base",),
+        resource_provider=f"{module.__name__}:provide",
+    )
+    manager = DMan.__new__(DMan)
+    manager.context = SimpleNamespace(plugins=plugins)
+    manager.resources, manager._resource_owners = {}, {}
+    manager._create_resources()
+    plugins.block("base", "failed")
+    manager._prune_resources()
+    assert manager.resources == {} and closed == [True]
 
 
 def test_invalid_daemon_blocks_plugin_and_dependents(monkeypatch, tmp_path):
@@ -784,6 +1252,7 @@ def test_plugin_daemon_requires_declared_twitch_worker(
     plugins.active["llm"] = Plugin("llm", "", daemons=("test_optional_llm:LLMDaemon",))
     manager = dman_module.DMan.__new__(dman_module.DMan)
     manager.context = SimpleNamespace(plugins=plugins)
+    manager._policies = {}
     _, errors = manager.load_daemons()
     assert bool(errors) is not with_twitch
     assert ("LLMDaemon" in manager.loaded_daemons) is with_twitch
@@ -980,5 +1449,100 @@ def test_plugin_update_button_checks_owner_and_only_stages():
         assert button.disabled
         assert "Restart Cynthia" in interaction.followup.send.await_args.args[0]
         view.stop()
+
+    asyncio.run(run())
+
+
+def test_stage_all_is_owner_only_and_reports_partial_failure():
+    from cynthia.views.plugins import PluginUpdates
+
+    async def run():
+        offers = [("first", "a" * 40), ("second", "b" * 40)]
+        manager = SimpleNamespace(updates=dict(offers))
+
+        def stage(name, commit):
+            if name == "second":
+                raise PluginError("remote changed")
+            manager.updates.pop(name)
+
+        manager.stage_update = Mock(side_effect=stage)
+        view = PluginUpdates(manager, 42, offers, all_offers=offers)
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=1),
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+            message=None,
+        )
+        button = view.children[-1]
+        await button.callback(interaction)
+        manager.stage_update.assert_not_called()
+        interaction.user.id = 42
+        await button.callback(interaction)
+        assert manager.stage_update.call_count == 2
+        assert view.buttons["first"].disabled
+        assert not view.buttons["second"].disabled
+        assert not button.disabled
+        message = interaction.followup.send.await_args.args[0]
+        assert "Staged: first" in message and "second: remote changed" in message
+        assert manager.updates == {"second": "b" * 40}
+        view.stop()
+
+    asyncio.run(run())
+
+
+def test_stage_all_covers_multiple_update_pages():
+    from cynthia.views.plugins import report_plugins
+
+    async def run():
+        offers = {f"plugin-{i}": f"{i:040x}" for i in range(25)}
+        manager = SimpleNamespace(
+            errors={},
+            updates=dict(offers),
+            active={name: Plugin(name, "") for name in offers},
+        )
+        manager.stage_update = Mock(
+            side_effect=lambda name, commit: manager.updates.pop(name)
+        )
+        owner = SimpleNamespace(send=AsyncMock(side_effect=[None, None]))
+        bot = SimpleNamespace(
+            plugins=manager, owner="42", fetch_user=AsyncMock(return_value=owner)
+        )
+        await report_plugins(bot)
+        first = owner.send.await_args_list[0].kwargs["view"]
+        second = owner.send.await_args_list[1].kwargs["view"]
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=42),
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+            message=None,
+        )
+        await first.children[-1].callback(interaction)
+        assert manager.stage_update.call_count == 25
+        assert not manager.updates
+        assert all(button.disabled for button in second.children)
+        first.stop()
+        second.stop()
+
+    asyncio.run(run())
+
+
+def test_plugin_unstage_command_requires_owner_and_reports_result():
+    from cynthia.bot.applications.status import plugin_unstage
+
+    async def run():
+        manager = SimpleNamespace(unstage_update=Mock())
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=7),
+            client=SimpleNamespace(owner="42", plugins=manager),
+            response=SimpleNamespace(defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        with pytest.raises(app_commands.CheckFailure):
+            await plugin_unstage.checks[0](interaction)
+        interaction.user.id = 42
+        assert await plugin_unstage.checks[0](interaction)
+        await plugin_unstage.callback(interaction, "sample")
+        manager.unstage_update.assert_called_once_with("sample")
+        assert "unstaged" in interaction.followup.send.await_args.args[0]
 
     asyncio.run(run())

@@ -14,11 +14,14 @@ logger = logging.getLogger(__name__)
 class PluginUpdates(discord.ui.View):
     """Offer bounded, nonpersistent buttons that never install code in-process."""
 
-    def __init__(self, manager, owner, offers):
+    def __init__(self, manager, owner, offers, *, all_offers=(), busy=None, views=None):
         super().__init__(timeout=900)
         self.manager = manager
         self.owner = str(owner)
-        self.busy = set()
+        self.busy = busy if busy is not None else set()
+        self.views = views if views is not None else [self]
+        self.message = None
+        self.buttons = {}
         for name, commit in offers:
             button = discord.ui.Button(label=f"Stage {name}"[:80])
 
@@ -26,6 +29,17 @@ class PluginUpdates(discord.ui.View):
                 await self.stage(interaction, name, commit, button)
 
             button.callback = clicked
+            self.add_item(button)
+            self.buttons[name] = button
+        if all_offers:
+            button = discord.ui.Button(
+                label="Stage all", style=discord.ButtonStyle.primary
+            )
+
+            async def clicked_all(interaction):
+                await self.stage_all(interaction, all_offers, button)
+
+            button.callback = clicked_all
             self.add_item(button)
 
     async def interaction_check(self, interaction):
@@ -71,6 +85,62 @@ class PluginUpdates(discord.ui.View):
         finally:
             self.busy.discard(name)
 
+    async def stage_all(self, interaction, offers, button):
+        """Stage each still-current offer independently and report partial failures."""
+        if not await self.interaction_check(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        current = [
+            (name, commit)
+            for name, commit in offers
+            if self.manager.updates.get(name) == commit
+        ]
+        available = [
+            (name, commit) for name, commit in current if name not in self.busy
+        ]
+        skipped = [name for name, _ in current if name in self.busy]
+        self.busy.update(name for name, _ in available)
+        staged, failed = [], []
+        try:
+            for name, commit in available:
+                try:
+                    await asyncio.to_thread(self.manager.stage_update, name, commit)
+                except PluginError as error:
+                    failed.append(f"{name}: {error}")
+                except Exception:
+                    logger.exception("Could not stage plugin %s.", name)
+                    failed.append(f"{name}: unexpected error; check the bot logs")
+                else:
+                    staged.append(name)
+                    for view in self.views:
+                        if name in view.buttons:
+                            view.buttons[name].disabled = True
+        finally:
+            self.busy.difference_update(name for name, _ in available)
+        remaining = any(
+            self.manager.updates.get(name) == commit for name, commit in offers
+        )
+        button.disabled = not remaining
+        parts = []
+        if staged:
+            parts.append("Staged: " + ", ".join(staged) + ". Restart to install.")
+        if failed:
+            parts.append("Failed: " + "; ".join(failed))
+        if skipped:
+            parts.append("Already staging: " + ", ".join(skipped))
+        await interaction.followup.send(
+            ("\n".join(parts) or "No updates remain to stage.")[:1900],
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        for view in self.views:
+            message = view.message or (interaction.message if view is self else None)
+            if message is not None:
+                try:
+                    await message.edit(view=view)
+                except discord.HTTPException:
+                    logger.warning("Could not refresh plugin update buttons.")
+
 
 async def report_plugins(bot):
     """DM plugin errors and update offers once after Discord becomes ready."""
@@ -94,18 +164,28 @@ async def report_plugins(bot):
             for name, commit in manager.updates.items()
             if name in manager.active
         ]
+        views, busy = [], set()
         for offset in range(0, len(offers), 20):
             batch = offers[offset : offset + 20]
             description = "\n".join(
                 f"**{name}**: `{commit[:12]}`" for name, commit in batch
             )
-            await owner.send(
+            view = PluginUpdates(
+                manager,
+                bot.owner,
+                batch,
+                all_offers=offers if offset == 0 else (),
+                busy=busy,
+                views=views,
+            )
+            views.append(view)
+            view.message = await owner.send(
                 embed=make_embed(
                     "Plugin updates available",
                     description
                     + "\n\nApproval stages the update only. Restart to install it.",
                 ),
-                view=PluginUpdates(manager, bot.owner, batch),
+                view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
     except Exception:

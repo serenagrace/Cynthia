@@ -5,7 +5,6 @@ import asyncio
 import discord
 from discord import app_commands
 
-from cynthia.daemons.dman import DMan
 from cynthia.utils.auth import is_owner
 from cynthia.utils.embeds import make_embed
 
@@ -121,32 +120,16 @@ async def _daemon_health(dman, name, cls, instance):
         if not isinstance(result, dict):
             result = {}
         states = []
-        for key, label in (
-            ("worker_running", "Worker"),
-            ("connected", "Connected"),
-            ("reconnecting", "Reconnecting"),
-            ("chat_connected", "Chat connected"),
-            ("authorized", "Authorized"),
-            ("enabled", "Enabled"),
-            ("live", "Live"),
-            ("streaming", "Streaming"),
-            ("recording", "Recording"),
-            ("listening", "Listening"),
-            ("playing", "Playing"),
-            ("paused", "Paused"),
-            ("serving", "Serving"),
-            ("feeding", "Feeding"),
-            ("capturing", "Capturing"),
-            ("restarting", "Recovering"),
-            ("configuration_pending", "Configuration pending"),
-        ):
-            value = result.get(key)
+        for key, value in result.items():
             if isinstance(value, bool):
+                label = key.replace("_", " ").capitalize()
                 states.append(f"{label}: {'Yes' if value else 'No'}")
         detail += "\nIPC: **Available**"
-        backend = result.get("backend")
-        if backend in ("none", "cynx", "nxbt"):
-            states.append(f"Backend: {backend}")
+        for key in getattr(cls, "STATUS_FIELDS", ()):
+            value = result.get(key)
+            if isinstance(value, str):
+                label = key.replace("_", " ").capitalize()
+                states.append(f"{label}: {value[:100]}")
         if states:
             detail += "\n" + " | ".join(states)[:600]
     except Exception:
@@ -192,22 +175,26 @@ async def daemon_status(interaction: discord.Interaction):
 
 @app_commands.command()
 @app_commands.describe(daemon="Daemon to reload")
-@app_commands.choices(
-    daemon=[app_commands.Choice(name=name, value=name) for name in DMan.RELOADABLE]
-)
 @app_commands.dm_only()
 @is_owner()
-async def reload_daemon(
-    interaction: discord.Interaction, daemon: app_commands.Choice[str]
-):
+async def reload_daemon(interaction: discord.Interaction, daemon: str):
     """Reload a selected daemon and report errors to the owner."""
     await interaction.response.defer(thinking=True, ephemeral=True)
     try:
-        await interaction.client.dman.reload_daemon(daemon.value)
+        await interaction.client.dman.reload_daemon(daemon)
     except Exception as e:
-        await interaction.followup.send(f"Failed to reload `{daemon.value}`: {e}")
+        await interaction.followup.send(f"Failed to reload `{daemon}`: {e}")
         return
-    await interaction.followup.send(f"Reloaded `{daemon.value}`.")
+    await interaction.followup.send(f"Reloaded `{daemon}`.")
+
+
+@reload_daemon.autocomplete("daemon")
+async def reload_daemon_choices(interaction: discord.Interaction, current: str):
+    return [
+        app_commands.Choice(name=name, value=name)
+        for name, cls in interaction.client.dman.loaded_daemons.items()
+        if getattr(cls, "RELOADABLE", False) and current.casefold() in name.casefold()
+    ][:25]
 
 
 __application__ = [daemon, reload_daemon]

@@ -7,66 +7,28 @@ from cynthia.utils.namespace import Namespace
 from cynthia.utils.snowflake import UserFlake
 from cynthia.utils.types import force_obj_is_list
 
-SECTIONS = (
-    "main",
-    "bot",
-    "obs",
-    "twitch",
-    "llm",
-    "obsfeed",
-    "cynx",
-    "uvc",
-    "cv",
-    "nxbt",
-    "cystream",
-    "webrtc",
-    "audio",
-)
-LEGACY_ALIASES = {
+CORE_SECTIONS = ("main", "bot")
+CORE_ALIASES = {
     "debug": "main.debug",
     "silent": "bot.silent",
     "owner": "bot.owner",
     "drive_path": "bot.drive_path",
     "status_services": "bot.status_services",
-    "encounter_reset": "nxbt.encounter_reset",
-    "failsafe_macros": "nxbt.failsafe_macros",
-    "capture_freeze_seconds": "uvc.freeze_seconds",
-    "obs_feed": "obsfeed.enabled",
-    "obs_feed_port": "obsfeed.port",
-    "obs_feed_bitrate": "obsfeed.bitrate",
-    "obs_feed_delay_ms": "obsfeed.delay_ms",
-    "obs_fps": "obsfeed.fps",
-    "obs_height": "obsfeed.height",
-    "web_fps": "cystream.fps",
-    "web_height": "cystream.height",
-    "stream_delay_ms": "cystream.delay_ms",
-    "webrtc": "webrtc.enabled",
-    "twitch_bitrate_kbps": "obs.bitrate_kbps",
-    "twitch_restart_hours": "obs.restart_hours",
-    "twitch_no_signal_stop_minutes": "obs.no_signal_stop_minutes",
-    "llm_voice": "llm.voice.enabled",
-    "tts_voice": "llm.voice.name",
-    "tts_speaker": "llm.voice.speaker",
-    "tts_speed": "llm.voice.speed",
-    "tts_loudness": "llm.voice.loudness",
-    "tts_stream_volume": "llm.voice.stream_volume",
 }
 
 
-def canonical_key(key):
-    """Translate a legacy spelling into a dotted configuration path."""
+def canonical_key(key, registry=None):
+    """Translate declared legacy spellings into dotted configuration paths."""
     if not isinstance(key, str):
         return key
-    if key in LEGACY_ALIASES:
-        return LEGACY_ALIASES[key]
-    if key.startswith("obs_feed_"):
-        return "obsfeed." + key[len("obs_feed_") :]
-    if key.startswith("tts_"):
-        return "llm.voice." + key[len("tts_") :]
-    for section in SECTIONS:
-        prefix = section + "_"
+    registry = registry or {}
+    aliases = {**CORE_ALIASES, **registry.get("aliases", {})}
+    if key in aliases:
+        return aliases[key]
+    prefixes = {"main_": "main.", "bot_": "bot.", **registry.get("prefixes", {})}
+    for prefix in sorted(prefixes, key=len, reverse=True):
         if key.startswith(prefix):
-            return section + "." + key[len(prefix) :]
+            return prefixes[prefix] + key[len(prefix) :]
     return key
 
 
@@ -92,7 +54,7 @@ def _put(mapping, path, value):
     mapping[parts[-1]] = deepcopy(value)
 
 
-def normalize_config(values):
+def normalize_config(values, registry=None):
     """Migrate aliases; explicit nested values override their flat equivalents."""
     if isinstance(values, Namespace):
         values = values.dict()
@@ -100,14 +62,16 @@ def normalize_config(values):
         raise ValueError("Configuration must be a YAML mapping.")
     legacy, explicit = {}, {}
     for key, value in values.items():
-        path = canonical_key(key)
-        # `webrtc` used to be a boolean, but is now a section.
-        if key == "webrtc" and isinstance(value, Mapping):
+        path = canonical_key(key, registry)
+        if key in (
+            *CORE_SECTIONS,
+            *((registry or {}).get("sections", ())),
+        ) and isinstance(value, Mapping):
             path = key
         target = legacy if path != key else explicit
         _put(target, path, value)
     result = merge_config(legacy, explicit)
-    for section in SECTIONS:
+    for section in (*CORE_SECTIONS, *((registry or {}).get("sections", ()))):
         if section in result and not isinstance(result[section], Mapping):
             raise ValueError(f"Configuration section `{section}` must be a mapping.")
     bot = result.get("bot")
@@ -124,9 +88,12 @@ class Config(Namespace):
     Change callbacks receive ``(canonical_path, new_value)``; deletions use None.
     """
 
-    def __init__(self, values=None):
+    def __init__(self, values=None, registry=None):
+        object.__setattr__(self, "_registry", deepcopy(registry or {}))
         object.__setattr__(
-            self, "_nspace_dict", normalize_config({} if values is None else values)
+            self,
+            "_nspace_dict",
+            normalize_config({} if values is None else values, self._registry),
         )
         object.__setattr__(self, "_change_callback", None)
 
@@ -141,6 +108,11 @@ class Config(Namespace):
         else:
             self.set(name, value)
 
+    @property
+    def registry(self):
+        """Return the serializable plugin configuration declarations."""
+        return deepcopy(self._registry)
+
     def set_change_callback(self, callback):
         """Register a synchronous callback; callers schedule async work themselves."""
         object.__setattr__(self, "_change_callback", callback)
@@ -150,7 +122,7 @@ class Config(Namespace):
             self._change_callback(key, deepcopy(value))
 
     def _path(self, key):
-        return canonical_key(key)
+        return canonical_key(key, self._registry)
 
     def __getitem__(self, key):
         return self._lookup(self._path(key))
@@ -180,12 +152,13 @@ class Config(Namespace):
         """Replace a selected value, resolving aliases and dotted paths."""
         path = (
             key
-            if key in SECTIONS and isinstance(value, Mapping)
-            else canonical_key(key)
+            if key in (*CORE_SECTIONS, *self._registry.get("sections", ()))
+            and isinstance(value, Mapping)
+            else canonical_key(key, self._registry)
         )
         updates = {}
         _put(updates, path, value)
-        normalized = normalize_config(updates)
+        normalized = normalize_config(updates, self._registry)
         replacement = normalized
         for part in path.split(".") if isinstance(path, str) else [path]:
             replacement = replacement[part]
@@ -199,7 +172,7 @@ class Config(Namespace):
 
     def update(self, values):
         """Recursively merge a patch, retaining keys the patch does not mention."""
-        normalized = normalize_config(values)
+        normalized = normalize_config(values, self._registry)
         self._nspace_dict = merge_config(self._nspace_dict, normalized)
         for key in normalized:
             self._notify(key, self._lookup(key))
@@ -211,7 +184,7 @@ class Config(Namespace):
         changed top-level sections/keys; removed keys are reported with None.
         """
         previous = self._nspace_dict
-        normalized = normalize_config(snapshot)
+        normalized = normalize_config(snapshot, self._registry)
         self._nspace_dict = normalized
         for key in dict.fromkeys((*previous, *normalized)):
             if (
@@ -257,7 +230,7 @@ class Config(Namespace):
         return deepcopy(self._nspace_dict)
 
     def copy(self):
-        return Config(self.dict())
+        return Config(self.dict(), registry=self._registry)
 
     def items(self):
         return self.dict().items()

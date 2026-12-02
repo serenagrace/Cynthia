@@ -3,8 +3,8 @@ requires = ["setuptools >= 84.2.1"]
 build-backend = "setuptools.build_meta"
 [project]
 name="cynthia"
-version="2.0.0"
-description="Discord bot with wired and Bluetooth Nintendo Switch automation, capture, and streaming"
+version="2.0.1"
+description="Plugin-extensible Discord bot and daemon host"
 readme="README.md"
 license="GPL-3.0-or-later"
 license-files=["LICENSE"]
@@ -20,27 +20,19 @@ dependencies = [
     "pyyaml==6.0.2",
     "pyotp",
     "packaging>=24",
-    "rapidfuzz",
-    "requests-async",
     "uvicorn",
     "wsproto>=1",
     "fastapi",
-    "numpy<2.0.0",
     "aiohttp",
 ]
 
 [project.optional-dependencies]
-# Pick exactly one paddle build: `pip install -e ".[cpu]"` or `-e ".[gpu]"`.
-# The GPU wheel is hosted on Paddle's own index; see README for the extra index URL.
-cpu = ["paddlepaddle==3.2.2"]
-gpu = ["paddlepaddle-gpu==3.2.2"]
 dev = [
     "black",
     "isort",
     "pytest",
     "build",
     "httpx",
-    "obsws-python>=1.8.1",
 ]
 
 [project.urls]
@@ -53,12 +45,6 @@ cynthia="cynthia.__main__:main"
 
 [tool.setuptools]
 include-package-data = false
-
-[tool.setuptools.package-data]
-"cynthia.site" = [
-    "html/*.html",
-    "static/*",
-]
 
 [tool.setuptools.packages.find]
 include = ["cynthia*"]

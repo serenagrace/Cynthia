@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from queue import Full
 
+from cynthia.utils.config import Config
 from cynthia.utils.ipc import Client, Server
 from cynthia.utils.namespace import Namespace
 
@@ -27,25 +28,22 @@ class ServiceContext:
         endpoints,
         namespaces,
         uns,
-        ring,
-        native_ring,
-        audio_ring,
+        resources,
         name,
+        config_registry=None,
     ):
         from cynthia.utils.config import Config
         from cynthia.utils.db import Database
         from cynthia.utils.drive import Drive
 
-        self.config = Config(settings)
+        self.config = Config(settings, registry=config_registry)
         self.env = Namespace(env)
         self.args = Namespace(args)
         self.drive = Drive(drive_path)
         self.database = Database(self.drive)
         self.uns = uns
         self.namespaces = namespaces
-        self.ring = ring
-        self.native_ring = native_ring
-        self.audio_ring = audio_ring
+        self.resources = dict(resources)
         self.name = name
         self._endpoints = dict(endpoints)
         self._clients = threading.local()
@@ -105,12 +103,17 @@ class ServiceDaemon(Daemon):
         super().__init__(dman)
         self.ns.heartbeat = time.time()
         self._settings = dman.context.config.dict()
+        self._config_registry = (
+            dman.context.config.registry
+            if issubclass(type(dman.context.config), Config)
+            else {}
+        )
         self._environment = dman.context.env.dict()
         self._arguments = dman.context.args.dict()
         self._drive_path = dman.context.drive_path
         self._endpoints = dict(dman.endpoints)
         self._namespaces = dman.namespaces
-        self._rings = (dman.ring, dman.native_ring, dman.audio_ring)
+        self._context_resources = dict(dman.resources)
         self.loop = self._loop
         self.start()
 
@@ -124,8 +127,9 @@ class ServiceDaemon(Daemon):
             self._endpoints,
             self._namespaces,
             uns,
-            *self._rings,
+            self._context_resources,
             type(self).__name__,
+            config_registry=self._config_registry,
         )
         self.context.namespace = ns
         asyncio.run(self._main())

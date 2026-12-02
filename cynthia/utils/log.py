@@ -40,25 +40,13 @@ OBJECT_RE = re.compile(r"`([^`\n]+)`")
 NOISY_LOGGERS = {
     # discord.py logs every gateway event and HTTP request at DEBUG
     "discord": logging.INFO,
-    "nxbt": logging.INFO,
     "httpcore": logging.INFO,
     "httpx": logging.INFO,
-    "pytesseract": logging.INFO,
-    "matplotlib": logging.WARNING,
     "asyncio": logging.WARNING,
     "PIL": logging.WARNING,
 }
-QUIET_OCR_LOGGERS = ("ppocr", "paddle", "paddlex", "paddleocr", "PIL")
-# Per-step and per-encounter chatter: file-only unless using `cynthia -v`.
 VERBOSE_ENV = "CYNTHIA_VERBOSE"
-VERBOSE_LOGGERS = (
-    "cynthia.daemons.nxbt.steps",
-    "cynthia.daemons.nxbt.encounters",
-    "cynthia.daemons.cv.encounters",
-    "cynx.nxbt.steps",
-    "cynx.nxbt.encounters",
-    "cycv.cv.encounters",
-)
+VERBOSE_LOGGERS = set()
 LOG_FILE = "cynthia.log"
 LOG_FILE_MAX_BYTES = 20 * 1024 * 1024
 LOG_FILE_BACKUPS = 10
@@ -112,27 +100,11 @@ class ColorFormatter(logging.Formatter):
         )
 
 
-class _MinLevel(logging.Filter):
-    """Drop records below WARNING."""
-
-    def filter(self, record):
-        """Accept warnings and errors while dropping routine model-load chatter."""
-        return record.levelno >= logging.WARNING
-
-
-def quiet_ocr():
-    """Silence PaddleOCR/OpenCV model-load chatter. Call before importing paddleocr."""
-    os.environ.setdefault("FLAGS_call_stack_level", "0")
-    os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
-    os.environ.setdefault("GLOG_minloglevel", "3")
-    os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
-    os.environ.setdefault("OPENCV_VIDEOIO_DEBUG", "0")
-    for name in QUIET_OCR_LOGGERS:
-        quiet = logging.getLogger(name)
-        quiet.setLevel(logging.ERROR)
-        # paddlex re-sets its level and uses its own handler; a filter always wins
-        if not any(isinstance(f, _MinLevel) for f in quiet.filters):
-            quiet.addFilter(_MinLevel())
+def register_verbose_loggers(*names):
+    """Keep registered debug loggers in the file but off the normal console."""
+    VERBOSE_LOGGERS.update(names)
+    for name in names:
+        logging.getLogger(name).setLevel(logging.DEBUG)
 
 
 class _HideVerbose(logging.Filter):
@@ -165,7 +137,6 @@ def setup_logging(level=logging.DEBUG):
         logging.getLogger(name).setLevel(lvl)
     for name in VERBOSE_LOGGERS:
         logging.getLogger(name).setLevel(logging.DEBUG)
-    quiet_ocr()
 
 
 class SharedLogFileHandler(logging.handlers.WatchedFileHandler):

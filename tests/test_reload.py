@@ -141,7 +141,7 @@ def test_shutdown_keeps_cleanup_running_after_notice_and_task_failures(monkeypat
 
 def test_daemon_reload_replaces_class_and_restarts_one_daemon(monkeypatch):
     class OldDaemon:
-        pass
+        RELOADABLE = True
 
     class NewDaemon:
         pass
@@ -188,7 +188,7 @@ def test_daemon_reload_rejects_unsupported_name_without_side_effects():
 
 def test_daemon_reload_import_failure_keeps_current_daemon_running(monkeypatch):
     class CurrentDaemon:
-        pass
+        RELOADABLE = True
 
     monkeypatch.setitem(sys.modules, CurrentDaemon.__module__, sys.modules[__name__])
     monkeypatch.setattr(

@@ -1,6 +1,7 @@
 """Command-line entry point for the Cynthia bot."""
 
 import argparse
+import importlib
 import os
 import subprocess
 import sys
@@ -17,38 +18,54 @@ from .utils.auth import verify_factory  # noqa: E402
 logger = get_logger(__name__)
 
 
+def configure_plugin_parser(parser, plugins):
+    """Let active plugins register their own synchronous command-line options."""
+    for plugin in list(plugins.active.values()):
+        if plugin.name not in plugins.active:
+            continue
+        try:
+            for entry in plugin.cli:
+                module, _, symbol = entry.partition(":")
+                getattr(importlib.import_module(module), symbol)(parser)
+        except Exception:
+            logger.exception(
+                "Could not register plugin %s command-line options.", plugin.name
+            )
+            plugins.block(plugin.name, "Command-line option registration failed.")
+
+
 def main():
     """Load configuration, start the bot, and handle its shutdown action."""
     parser = argparse.ArgumentParser()
-    # parser.add_argument("--uvcgui", action="store_true", help="Enable UVC GUI")
     parser.add_argument("--config", default="config.yaml", help="Override config file")
     parser.add_argument(
         "--perms", default="perms.yaml", help="Override permissions file"
     )
-    parser.add_argument("--hunt", type=str, default=None)
     parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
-        help="Also log every macro step",
+        help="Enable verbose logging",
     )
 
-    args = parser.parse_args()
+    args, _ = parser.parse_known_args()
     if args.verbose:
         os.environ[VERBOSE_ENV] = "1"
         setup_logging()
 
-    _context = Context(args)
+    from .plugins import PluginManager
+
+    plugins = PluginManager()
+    plugins.prepare()
+    configure_plugin_parser(parser, plugins)
+    args = parser.parse_args()
+    _context = Context(args, plugins=plugins)
     log_path = log_to_file(_context.drive_path)
     if log_path is None:
         logger.warning("No drive configured; logging to the console only.")
     else:
         logger.notice(f"Logging to `{log_path}`.")
     sys.excepthook = _log_uncaught
-    from .plugins import PluginManager
-
-    _context.plugins = PluginManager()
-    _context.plugins.prepare()
     bot = None
     try:
         bot = Bot(_context)

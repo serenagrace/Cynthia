@@ -1,10 +1,10 @@
 # Daemon manager
 
-**Source:** `cynthia/daemons/dman.py` — `DMan`, `FreezeWatch`, and `FB0`.
+**Source:** `cynthia/daemons/dman.py` — `DMan`.
 
 ## Discovery and lifecycle
 
-`DMan` creates `Drive`, BGR/native video rings, an audio ring, manager-backed
+`DMan` creates `Drive`, hosts plugin-provided shared resources, manager-backed
 shared snapshots and private socket endpoints before starting daemon processes. It scans
 files and packages under `cynthia/daemons/`; support modules are excluded.
 Each imported module contributes its own `Daemon` subclasses.
@@ -16,7 +16,7 @@ before their dependents initialize. See [control IPC](ipc.md).
 dependents ahead of dependencies and NXBT ahead of CyNX. It requests IPC
 shutdown with `ns.run` as a fallback, waits up to 30 seconds for workers to
 finish (10 seconds for async services), escalates bounded terminate/kill joins,
-reaps them, closes per-daemon managers, then unlinks frame/audio rings
+reaps them, closes per-daemon managers, then exits resource providers
 and shuts down the global manager. A worker should cooperate with this protocol
 instead of relying on forced termination.
 The bot gives its registered cleanup tasks a shared 300-second async budget.

@@ -38,7 +38,8 @@ the upstream branch before using it as a release check.
 
 ## Independent recovery guardian
 
-The guardian is an optional, separately supervised process. It watches the
+The cynthia-obs plugin provides the optional, separately supervised guardian.
+It watches the
 bot's event-loop heartbeat and capture progress, controls OBS directly, and
 holds lifecycle and stream-recovery intent in a private local state directory.
 It does not use Cynthia's manager or media-ring locks. Its systemd unit is
@@ -79,8 +80,10 @@ The Cynthia and cynthia-obs repositories include four **sample** units:
 `cynthia-guardian.service`, `cynthia-guardian-failed.service`,
 `cynthia-bot.service`, and cynthia-obs's `deploy/cynthia-obs.service`. Installing
 them is an operator action; updating a plugin does not replace an installed unit.
-Guardian scripts and sample units require repository checkouts; they are not
-included in the Python wheels.
+The guardian and failed-guardian units are owned by cynthia-obs; the bot unit
+is owned by Cynthia. Guardian code is included in the cynthia-obs Python
+package and runs independently of the bot. The plugin manager copies the
+sample units from the plugin checkout, not from its wheel.
 Plan a broadcast outage, back up the existing unit and configuration, and
 review the paths in each file. Set `User=` in the OBS unit to the account that
 owns the OBS profile and scene collection. The guardian and bot run as root;
@@ -108,10 +111,10 @@ An intentional stop of the guardian is not a failure: stop the broadcast
 and OBS first.
 
 Check `sudo systemctl status cynthia-guardian cynthia-bot cynthia-obs` and
-`sudo /srv/usr/cynthia/env/bin/python -m tools.guardianctl status` from the
-checkout. After an intentional `/shutdown`, use
-`sudo /srv/usr/cynthia/env/bin/python -m tools.guardianctl start` from the
-checkout to permit the bot to start again. The guardian state lives under
+`sudo /srv/usr/cynthia/env/bin/python -m cynthia_obs.guardian.ctl status`.
+After an intentional `/shutdown`, use
+`sudo /srv/usr/cynthia/env/bin/python -m cynthia_obs.guardian.ctl start`
+to permit the bot to start again. The guardian state lives under
 `/var/lib/cynthia-guardian/`, outside the drive; do not delete or edit it to
 bypass the reboot limit.
 
@@ -122,12 +125,25 @@ containment.
 
 To roll back, first stop the broadcast, then stop the guardian-managed bot,
 OBS, and guardian. Disable the two enabled guardian units and restore the
-previously backed-up tmux service or matching OBS unit and checkout. Start
+previously backed-up tmux service or matching OBS unit and checkout. For an
+older guardian restore its core checkout and both old unit files together;
+the old `tools.*` module paths are no longer present in the new core. Start
 only one supervision scheme. Retain the guardian state and configuration
 backups; do not reset them as part of rollback. Removing cynthia-obs from
 `plugins.toml` removes unchanged managed deployment files on the next startup,
 but does not disable or remove an installed systemd unit; stop and manage that
 unit separately before removing the plugin.
+
+For an existing guardian installation, plan a broadcast outage and stop OBS
+and both guardian-managed processes before changing versions. Install the new
+plugin package and verify its modules import in the service's Python, then
+review and install **both** plugin guardian units together before restarting.
+Never leave an old `tools.*` unit pointing at a new core checkout. The socket,
+state path, lock, and on-disk state schema remain compatible; retain the state
+and reboot cooldown. Plugin deployment copying does not overwrite locally
+modified files or installed systemd units: inspect conflicts and replace both
+units explicitly as an operator, then reload systemd. Test the failure unit
+and monitoring procedure in a controlled environment before relying on them.
 
 ## Legacy systemd and tmux example
 

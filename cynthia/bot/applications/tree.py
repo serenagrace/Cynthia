@@ -58,7 +58,7 @@ class CommandTree(discord.app_commands.CommandTree):
         self.__modules = [
             module.stem
             for module in Path(__file__).parent.glob("*.py")
-            if module.stem not in {"__init__", "tree", "nxbt", "stream", "twitch"}
+            if module.stem not in {"__init__", "tree"}
         ]
         logger.debug(
             f"Loading {len(self.modules)} application modules from {self.application_directory}:"

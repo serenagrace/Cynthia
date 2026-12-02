@@ -5,7 +5,6 @@ import importlib
 import re
 import socket
 from contextlib import contextmanager
-from importlib.resources import files
 
 import uvicorn
 from fastapi import APIRouter, FastAPI
@@ -20,16 +19,6 @@ _RESERVED = (
     "/redoc",
     "/__cynthia/{path:path}",
 )
-
-
-def render_overlay():
-    """Render the bundled overlay template for independently installed plugins."""
-    from cynthia.utils.version import display_version
-
-    directory = files("cynthia").joinpath("site", "html")
-    html = directory.joinpath("overlay.html").read_text(encoding="utf-8")
-    pad = directory.joinpath("pad.html").read_text(encoding="utf-8")
-    return html.replace("<!--VERSION-->", display_version()).replace("<!--PAD-->", pad)
 
 
 def _overlap(first, second):
@@ -60,6 +49,7 @@ class WebHost:
         self._registrations = {}
         self._routers = {}
         self._imports = {}
+        self.config_paths = set()
         self._servers = {}
         self._tasks = {}
         self._sockets = {}
@@ -111,6 +101,7 @@ class WebHost:
             self._servers[port] = _Server(config)
             self._registrations[port] = []
         self._servers[port].config.app.include_router(router)
+        self.config_paths.update(getattr(router, "cynthia_web_config_paths", ()))
         self._registrations[port].extend((owner, path) for path in paths)
         self._routers.setdefault(owner, []).append(router)
         self._imports.setdefault(port, []).extend(

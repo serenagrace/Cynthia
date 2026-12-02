@@ -82,36 +82,27 @@ def test_web_host_reports_unexpected_listener_exit():
     asyncio.run(run())
 
 
-def test_stream_access_log_survives_host_restart(tmp_path, monkeypatch):
-    module = ModuleType("test_stream_access_log_exports")
-    router = APIRouter()
-    router.add_api_route("/status", lambda: "ok")
-    module.create = lambda context: router
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-
+def test_web_restarts_only_for_declared_configuration_paths():
     async def run():
-        port = available_port()
         service = object.__new__(WebHostDaemon)
-        service.context = SimpleNamespace(
-            config=Config({"web": {"port": port}}), drive=Drive(tmp_path)
-        )
-        service.ns = SimpleNamespace()
-        service._web_plugins = (
-            ("cystream", ("test_stream_access_log_exports:create",), ()),
-        )
-        service._all_plugins = {"cystream"}
-        await service.initialize()
-        try:
-            async with httpx.AsyncClient() as client:
-                await client.get(f"http://127.0.0.1:{port}/status")
-                await service.restart()
-                await client.get(f"http://127.0.0.1:{port}/status")
-        finally:
-            await service.shutdown()
+        service.context = SimpleNamespace(config=Config({"example": {"value": 1}}))
+        service._applied_config = service.context.config.dict()
+        service.host = WebHost()
+        router = APIRouter()
+        router.add_api_route("/example", lambda: None)
+        router.cynthia_web_config_paths = ("example.value",)
+        service.host.register("example", router)
+        from unittest.mock import AsyncMock
+
+        service.restart = AsyncMock()
+        service.context.config.set("other", 2)
+        await service.configured()
+        service.restart.assert_not_awaited()
+        service.context.config.set("example.value", 3)
+        await service.configured()
+        service.restart.assert_awaited_once()
 
     asyncio.run(run())
-    with gzip.open(tmp_path / "uvicorn_access.log.gz", "rt") as log:
-        assert log.read().count('"GET /status HTTP/1.1" 200') == 2
 
 
 def test_web_daemon_serves_and_shuts_down_in_child_process(tmp_path, monkeypatch):
@@ -145,9 +136,7 @@ def test_web_daemon_serves_and_shuts_down_in_child_process(tmp_path, monkeypatch
         context=context,
         uns=manager.Namespace(),
         namespaces=manager.dict(),
-        ring=None,
-        native_ring=None,
-        audio_ring=None,
+        resources={},
         endpoints={"WebHostDaemon": str(tmp_path / "web.sock")},
     )
     daemon = WebHostDaemon(dman)
@@ -215,11 +204,6 @@ def test_manager_hosts_plugins_and_disables_colliding_dependents(tmp_path, monke
     module.other = factory("/other")
     monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(dman_module, "_core_modules", lambda *args, **kwargs: [])
-    monkeypatch.setattr(
-        dman_module.DMan,
-        "_create_frame_rings",
-        lambda self: (Mock(), Mock(), Mock()),
-    )
     plugins = PluginManager(tmp_path / "plugins.toml")
     plugins.active = {
         "first": Plugin("first", "", web=("test_managed_web_exports:first",)),
@@ -261,27 +245,3 @@ def test_manager_hosts_plugins_and_disables_colliding_dependents(tmp_path, monke
     asyncio.run(run())
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", port))
-
-
-def test_manager_does_not_discover_bundled_web_servers(monkeypatch, tmp_path):
-    from cynthia.daemons import dman as dman_module
-
-    monkeypatch.setattr(
-        dman_module.pkgutil,
-        "iter_modules",
-        lambda *args, **kwargs: [
-            SimpleNamespace(name="cynthia.daemons.cystream", ispkg=False),
-            SimpleNamespace(name="cynthia.daemons.webrtc", ispkg=False),
-            SimpleNamespace(name="cynthia.daemons.twitch", ispkg=True),
-        ],
-    )
-    monkeypatch.setattr(
-        dman_module.pkgutil,
-        "walk_packages",
-        lambda *args, **kwargs: pytest.fail("Excluded packages must not be imported."),
-    )
-    manager = object.__new__(dman_module.DMan)
-    manager.context = SimpleNamespace(plugins=PluginManager(tmp_path / "plugins.toml"))
-    count, errors = manager.load_daemons()
-    assert count == 0
-    assert not errors

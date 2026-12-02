@@ -15,7 +15,7 @@ The `Bot` is the integration root. It creates:
 
 - The Discord command tree, messenger, and cog loader.
 - A `Drive` abstraction and SQLite database for logging and message rules.
-- A `DMan` daemon manager that provides shared video/audio frame buffers and
+- A `DMan` daemon manager that hosts plugin-provided shared resources and
   starts discovered daemon processes.
 - Health monitoring and cleanup handlers.
 
@@ -64,9 +64,9 @@ Put a `Daemon` subclass in a module or package under `cynthia/daemons/`. The
 manager discovers nested modules and starts each discovered daemon
 during bot construction. A daemon should use the manager's namespace and
 respect its `run` flag, release shared resources, and honor stop/close
-lifecycle methods so `Bot.close()` can shut it down. Add configuration
-defaults through `cynthia/context/defaults.py` and document any public setting
-in the appropriate guide and example configuration.
+lifecycle methods so `Bot.close()` can shut it down. Plugins declare their
+configuration defaults and aliases in their manifests; document public
+settings in the owning plugin's guide and example configuration.
 
 For request-driven services, use `ServiceDaemon` from
 `cynthia/daemons/service.py`. Initialize clients in the child, expose an

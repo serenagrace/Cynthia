@@ -5,16 +5,11 @@ global:
   admins: []
   allowed_commands: []
   drive: []
-  nxbt: []
   owners: []
   privileged: []
 "g:[YOUR GUILD ID HERE]":
   admins: []
-  allowed_commands:
-    - switch
-    - queue_macro
+  allowed_commands: []
   drive: []
-  nxbt:
-    - "+u:[YOUR USERID HERE]"
   owners: []
   privileged: []

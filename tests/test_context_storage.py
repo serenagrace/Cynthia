@@ -182,8 +182,25 @@ def test_legacy_controller_message_rule_is_inert_without_plugin(monkeypatch):
         request=AsyncMock(),
     )
     asyncio.run(
-        OnMessage(action_type="nxbt").nxbt_action(
+        OnMessage(action_type="nxbt").registered_action(
             SimpleNamespace(dman=dman), SimpleNamespace(content="A")
         )
     )
     dman.request.assert_not_awaited()
+
+
+def test_registered_message_action_resolves_provider_at_call_time(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    handler = AsyncMock()
+    unit = OnMessage(action_type="example")
+    client = SimpleNamespace(logger=None)
+    message = SimpleNamespace()
+    asyncio.run(unit.call(client, message))
+    monkeypatch.setitem(OnMessage.action_handlers, "example", handler)
+    asyncio.run(unit.call(client, message))
+    handler.assert_awaited_once_with(client, message)
+    monkeypatch.delitem(OnMessage.action_handlers, "example")
+    asyncio.run(unit.call(client, message))
+    assert handler.await_count == 1
+    assert unit.action_type == "example"

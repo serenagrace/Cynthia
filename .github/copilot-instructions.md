@@ -2,23 +2,23 @@
 
 ## Setup and validation
 
-- The package requires **Python 3.11** (`requires-python=">=3.11,<3.12"` in `pyproject.toml`); `paddlepaddle==3.2.2` and `numpy<2` have no Python 3.14 wheels. CyClient ships with CyAPI; its standalone script is not tied to the bot's Python constraint. Install Cynthia with `python -m pip install -e ".[cpu]"` (or `".[gpu]"` with Paddle's CUDA index, see README); the `cynthia` console entry point resolves to `cynthia.__main__:main`.
+- The package requires **Python 3.11** (`requires-python=">=3.11,<3.12"` in `pyproject.toml`). Install core with `python -m pip install -e ".[dev]"` for development, or `python -m pip install -e .` to run it. Optional subsystem packages and runtimes belong to their plugin repositories; see `docs/plugins.md` and each plugin's README. The `cynthia` console entry point resolves to `cynthia.__main__:main`.
 - Run the bot with `cynthia --config config.yaml --perms perms.yaml`. It reads `DISCORD_BOT_TOKEN` (required) and `OTP_SECRET` (optional) from the repository-root `.env`. `config.yaml` must exist; nested values are recursively merged over `context.defaults.Defaults`.
 - Format Python with `bin/black.sh`; it runs Black over the repository using the `py311` target. There is a pytest suite in `tests/` (`python -m pytest`; `-m "not discord_live"` skips the live-bot checks). `cynthia/bot/applications/test.py` defines Discord test commands, not Python tests.
-- Copilot CLI's `.github/mcp.json` exposes only the read-only `/api/user_status` and `/api/viewers` endpoints. Start the bot so the local FastAPI daemon serves its OpenAPI spec at `http://127.0.0.1:8000/openapi.json` before using those tools.
 
 ## Architecture
 
-- `cynthia.__main__` builds a `Context`, starts `Bot`, then persists the in-memory config and permissions mappings when the process exits. `Context` owns the config, permission, environment, and app-metadata loaders.
-- Configuration has top-level `main` and `bot` sections and daemon-owned `obs`, `twitch`, `llm`, `obsfeed`, `cynx`, `uvc`, `cv`, `nxbt`, `cystream`, `webrtc`, and `audio` sections, without a `daemons` wrapper. `ConfigLoader` migrates flat aliases, preserving unknown values; explicit nested settings win. `Config` in `cynthia.utils.config` exposes Namespace-compatible legacy access and dotted canonical paths while persisting only nested keys. Secrets remain in the working-directory environment.
+- `cynthia.__main__` prepares trusted plugins, lets them register command-line options, builds a `Context`, starts `Bot`, then persists configuration and permissions on exit. `Context` owns the config, permission, environment, and app-metadata loaders.
+- Core owns only the `main` and `bot` configuration sections. Active plugins statically declare their defaults, compatibility aliases, environment names, and permission lists in their manifests. `ConfigLoader` preserves unknown values; explicit nested settings win. Pass the serializable configuration registry to child contexts and reconstructed `Config` objects. Secrets remain in the working-directory environment.
 - `Bot` is the Discord integration root. It creates the optional filesystem `Drive`, SQLite `Database`, logging, message responder, and `DMan` daemon manager. A missing or invalid `drive_path` disables drive/database-backed features rather than preventing startup.
 - Slash-command modules live in `cynthia/bot/applications/`. `CommandTree` discovers every direct `.py` file in that directory (except `__init__.py` and `tree.py`) and reloads them before syncing commands. The bot recursively discovers cog modules under `cynthia/bot/cogs/`.
-- `DMan` discovers `Daemon` subclasses in direct modules under `cynthia/daemons/`, creates shared-memory frame buffers, and starts every discovered daemon during bot construction. Daemons must honor their manager namespace's `run` flag so `Bot.close()` can shut them down.
-- OBS, Twitch, and local-model workers own subsystem background work in daemon processes. Discord applications/cogs act as adapters; use the daemon request/event interfaces rather than moving background loops or heavyweight clients back into the bot. Child service contexts expose canonical configuration snapshots with the same compatibility aliases as the parent.
+- `DMan` loads declared daemon exports, hosts plugin-owned shared resources, and owns generic process lifecycle and bounded recovery. Daemons declare their dependencies, restart/reload capabilities, health policies, and cleanup ordering. They must honor their manager namespace's `run` flag.
+- Subsystem workers own background work in plugin daemon processes. Discord applications/cogs act as adapters; use request/event interfaces instead of moving heavyweight clients or background loops into the bot. Plugin-owned ready, restart, and shutdown hooks use the generic lifecycle dispatcher.
 - The drive-backed SQLite database (`cynthia.db`) stores Discord logging and `OnMessage` rules. Those rules are loaded after Discord is ready and saved during cleanup.
 
 ## Extension conventions
 
+- Keep all subsystem behavior, configuration, assets, and integrations in owning plugin repositories. Core may provide generic host interfaces, but must not hardcode plugin names, implementation imports, media layouts, or subsystem policies.
 - Outside explicitly enabled autopilot mode, obtain the user's explicit approval before creating any cog or daemon, or adding substantially new functionality to the bot process. Keep subsystem work in daemon processes unless Discord integration requires otherwise.
 - Never store secrets or tokens on the drive. Keep secret files in the bot's working directory and gitignore them.
 - A command module must assign `__application__` to a command, an iterable of commands, or an application class. Application classes receive the bot client, may implement `async __ainit__`, and provide `apps()`.

@@ -1,9 +1,7 @@
 """Daemon-owned lifecycle for the opt-in shared plugin web host."""
 
 import asyncio
-import gzip
 import logging
-import zlib
 
 from cynthia.daemons.service import ServiceDaemon
 from cynthia.web import WebHost
@@ -11,24 +9,10 @@ from cynthia.web import WebHost
 logger = logging.getLogger(__name__)
 
 
-class GzipAccessHandler(logging.StreamHandler):
-    """Keep the compressed access log readable while the listener is running."""
-
-    def __init__(self, path):
-        super().__init__(gzip.open(path, "at", encoding="utf-8"))
-        self.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
-
-    def flush(self):
-        super().flush()
-        self.stream.buffer.flush(zlib_mode=zlib.Z_SYNC_FLUSH)
-
-    def close(self):
-        super().close()
-        self.stream.close()
-
-
 class WebHostDaemon(ServiceDaemon):
     """Run registered plugin routers together in a supervised process."""
+
+    AUTO_RESTART = True
 
     def __init__(self, dman):
         self._all_plugins = set(dman.context.plugins.active)
@@ -47,8 +31,6 @@ class WebHostDaemon(ServiceDaemon):
         self._restart_done.set()
         self._restarting = False
         self._restart_error = None
-        self._access_handler = None
-        self._access_state = None
         await self._start_host()
         self._applied_config = self.context.config.dict()
 
@@ -78,34 +60,6 @@ class WebHostDaemon(ServiceDaemon):
         self.ns.web_errors = errors
         self._registered = registered
         await self.host.start()
-        try:
-            self._configure_access_log()
-        except BaseException:
-            await self.host.close()
-            self._registered = []
-            self._configure_access_log()
-            raise
-
-    def _configure_access_log(self):
-        access = logging.getLogger("uvicorn.access")
-        if self._access_handler is not None:
-            access.removeHandler(self._access_handler)
-            self._access_handler.close()
-            self._access_handler = None
-        if self._access_state is not None:
-            access.setLevel(self._access_state[0])
-            access.propagate = self._access_state[1]
-            self._access_state = None
-        if "cystream" not in self._registered:
-            return
-        self._access_state = (access.level, access.propagate)
-        access.setLevel(logging.INFO)
-        access.propagate = False
-        drive = getattr(self.context, "drive", None)
-        path = drive.path("uvicorn_access.log.gz") if drive is not None else None
-        if path is not None:
-            self._access_handler = GzipAccessHandler(path)
-            access.addHandler(self._access_handler)
 
     async def run(self):
         while True:
@@ -124,7 +78,6 @@ class WebHostDaemon(ServiceDaemon):
     async def shutdown(self):
         await self.host.close()
         self._registered = []
-        self._configure_access_log()
 
     @property
     def operations(self):
@@ -179,14 +132,13 @@ class WebHostDaemon(ServiceDaemon):
         else:
             from cynthia.utils.config import Config
 
-            old_config, new_config = Config(old), Config(new)
+            registry = getattr(self.context.config, "registry", None)
+            old_config, new_config = Config(old, registry=registry), Config(
+                new, registry=registry
+            )
             if any(
                 old_config.get(key) != new_config.get(key)
-                for key in (
-                    "stream_delay_ms",
-                    "obs_feed_delay_ms",
-                    "obs_overlay_lag_ms",
-                )
+                for key in self.host.config_paths
             ):
                 await self.restart()
         self._applied_config = new

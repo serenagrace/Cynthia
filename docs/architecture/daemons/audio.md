@@ -5,7 +5,7 @@
 ## Responsibility
 
 `AudioDaemon` captures 48 kHz, 16-bit stereo PCM from the capture card's ALSA
-input and writes timestamped chunks to `DMan.audio_ring`. It is independent of
+input and writes timestamped chunks to `DMan.resources["cycapture.audio"]`. It is independent of
 the video frame reader; its consumers are the browser audio stream, OBS feed,
 and WebRTC feed.
 

@@ -5,9 +5,10 @@ import asyncio
 import discord
 from discord import app_commands
 
+from cynthia.plugins import PluginError
 from cynthia.utils.about import build_about_embed, plugin_version_lines
 from cynthia.utils.auth import is_owner, nonglobal_command
-from cynthia.utils.embeds import make_embed
+from cynthia.utils.embeds import error_embed, make_embed
 
 # Pinged when STATUS_HOSTS is not set in .env
 DEFAULT_HOSTS = ["discord.com", "github.com", "google.com"]
@@ -31,6 +32,27 @@ async def plugin_versions(interaction: discord.Interaction):
     )
     for page in pages[1:]:
         await interaction.followup.send(embed=make_embed("Plugin Versions", page))
+
+
+@app_commands.command()
+@is_owner()
+async def plugin_unstage(interaction: discord.Interaction, name: str):
+    """Cancel a staged plugin update."""
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await asyncio.to_thread(interaction.client.plugins.unstage_update, name)
+    except PluginError as error:
+        await interaction.followup.send(
+            embed=error_embed(error),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    else:
+        await interaction.followup.send(
+            f"Update for {name} unstaged.",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
 
 async def ping_status(host: str) -> list:
@@ -170,6 +192,7 @@ async def clear_status(interaction: discord.Interaction):
 __application__ = [
     about,
     plugin_versions,
+    plugin_unstage,
     status,
     loaded_modules,
     loaded_commands,

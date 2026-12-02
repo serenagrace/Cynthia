@@ -13,6 +13,7 @@ import discord
 from discord.ext import commands
 
 from cynthia.daemons import DMan
+from cynthia.plugins import collect_plugin_state, run_plugin_hooks
 from cynthia.utils import Namespace
 from cynthia.utils.about import build_about_embed
 from cynthia.utils.db import Database
@@ -348,45 +349,9 @@ class Bot(commands.Bot):
                             content.get("kind")
                         )
                         if handler is not None:
-                            await handler(content)
+                            await handler(content, alert=event.get("alert", False))
                             continue
-                        if content.get("kind") == "cv.shiny":
-                            from cynthia.utils.preview import preview_file
-
-                            if content.pop("preview_stale", False):
-                                try:
-                                    preview = await self.dman.request(
-                                        "CVDaemon", "preview", timeout=10
-                                    )
-                                except Exception:
-                                    content["preview_stale"] = True
-                                    raise
-                                content.pop("artifact", None)
-                                content.pop("png", None)
-                                content.update(preview)
-                            try:
-                                async with asyncio.timeout(10):
-                                    async with preview_file(
-                                        self.dman, content
-                                    ) as stream:
-                                        image = discord.File(
-                                            stream, filename="frame.png"
-                                        )
-                                        try:
-                                            await self.messenger.msg_owner(
-                                                content["text"],
-                                                embed=discord.Embed.from_dict(
-                                                    content["embed"]
-                                                ),
-                                                file=image,
-                                                alert=event.get("alert", False),
-                                            )
-                                        finally:
-                                            image.close()
-                            except Exception:
-                                if content.get("artifact"):
-                                    content["preview_stale"] = True
-                                raise
+                        if "kind" in content:
                             continue
                         content = discord.Embed.from_dict(content)
                     async with asyncio.timeout(10):
@@ -403,11 +368,13 @@ class Bot(commands.Bot):
 
     async def publish_bot_state(self):
         while True:
-            self.dman.uns.bot_state = {
-                "started_at_ms": self.started_at_ms,
-                "status": self.vars.status.text,
-                "hunt": self.args.get("hunt", None),
-            }
+            self.dman.uns.bot_state = collect_plugin_state(
+                self,
+                {
+                    "started_at_ms": self.started_at_ms,
+                    "status": self.vars.status.text,
+                },
+            )
             await asyncio.sleep(3)
 
     def start_daemon_monitor(self):
@@ -425,6 +392,7 @@ class Bot(commands.Bot):
         await load_onmessage(self)
         _logger.notice("Ready.")
         await self.change_presence(status=discord.Status.online)
+        await run_plugin_hooks(self, "on_ready")
         if getattr(self, "plugins", None) is not None and not self._plugins_reported:
             self._plugins_reported = True
             from cynthia.views.plugins import report_plugins
@@ -636,12 +604,7 @@ class _DisabledDMan:
         """Initialize empty daemon state for test-mode operation."""
         self.running_daemons = {}
         self.loaded_daemons = {}
-        self.uns = SimpleNamespace(
-            nxbt_daemon_stop=False,
-            nxbt_connection_lost=False,
-            controller_notice="",
-            controller_error="",
-        )
+        self.uns = SimpleNamespace()
 
     async def stop_daemons(self):
         """Match the daemon manager shutdown API without starting daemons."""

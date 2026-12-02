@@ -6,9 +6,9 @@ import pytest
 
 from cynthia.utils.log import (
     NOISY_LOGGERS,
-    QUIET_OCR_LOGGERS,
     VERBOSE_ENV,
     log_to_file,
+    register_verbose_loggers,
     setup_logging,
 )
 
@@ -22,7 +22,7 @@ def test_discord_logs_start_at_info(monkeypatch, name):
     logger = logging.getLogger(name)
     root_level = root.level
     root_handlers = root.handlers[:]
-    logger_names = set(NOISY_LOGGERS) | set(QUIET_OCR_LOGGERS) | {name}
+    logger_names = set(NOISY_LOGGERS) | {name}
     logger_levels = {n: logging.getLogger(n).level for n in logger_names}
     logger_filters = {n: logging.getLogger(n).filters[:] for n in logger_names}
 
@@ -51,17 +51,7 @@ def test_discord_logs_start_at_info(monkeypatch, name):
 
 
 @pytest.mark.parametrize("verbose, shown", [("", False), ("1", True)])
-@pytest.mark.parametrize(
-    "name",
-    [
-        "cynthia.daemons.nxbt.steps",
-        "cynthia.daemons.nxbt.encounters",
-        "cynthia.daemons.cv.encounters",
-        "cynx.nxbt.steps",
-        "cynx.nxbt.encounters",
-        "cycv.cv.encounters",
-    ],
-)
+@pytest.mark.parametrize("name", ["example.verbose"])
 def test_routine_activity_reaches_the_console_only_when_verbose(
     monkeypatch, verbose, shown, name
 ):
@@ -69,6 +59,7 @@ def test_routine_activity_reaches_the_console_only_when_verbose(
     saved = root.level, root.handlers[:]
     monkeypatch.setenv(VERBOSE_ENV, verbose)
     try:
+        register_verbose_loggers(name)
         setup_logging()
         console = next(h for h in root.handlers if getattr(h, "_cynthia", False))
         step = logging.LogRecord(

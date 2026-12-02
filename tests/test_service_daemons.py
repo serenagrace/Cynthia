@@ -10,6 +10,7 @@ import pytest
 from cynthia.daemons.daemon import Daemon
 from cynthia.daemons.dman import DMan
 from cynthia.daemons.service import ServiceDaemon
+from cynthia.utils.config import Config
 from cynthia.utils.ipc import Client, DaemonTimeout, DaemonUnavailable
 from cynthia.utils.namespace import Namespace
 
@@ -19,7 +20,10 @@ class EchoDaemon(ServiceDaemon):
 
     @property
     def operations(self):
-        return {"echo": self.echo}
+        return {"echo": self.echo, "setting": self.setting}
+
+    async def setting(self, key):
+        return self.context.config.get(key)
 
     async def echo(self, value):
         return {"value": value, "pid": os.getpid()}
@@ -56,7 +60,15 @@ class WorkerEchoDaemon(Daemon):
 
     @property
     def operations(self):
-        return {"echo": self.echo, "relay": self.relay, "notify": self.notify}
+        return {
+            "echo": self.echo,
+            "relay": self.relay,
+            "notify": self.notify,
+            "setting": self.setting,
+        }
+
+    async def setting(self, key):
+        return self.context.config.get(key)
 
     async def echo(self, value):
         return {"value": value, "pid": os.getpid(), "thread": threading.get_ident()}
@@ -67,6 +79,52 @@ class WorkerEchoDaemon(Daemon):
     async def notify(self, text):
         await self.context.notify(text, alert=True)
         return {"accepted": True}
+
+
+class ResourceWorker(Daemon):
+    IPC_SERVICE = WORKER_IPC = True
+
+    def __init__(self, dman):
+        super().__init__(dman, "argument", resources=("second", "absent", "first"))
+        self.start()
+
+    def loop(self, ns, uns, second, absent, first, argument):
+        ns.received = (second, absent, first, argument)
+        while ns.run:
+            time.sleep(0.01)
+
+    @property
+    def operations(self):
+        return {"resources": self.read_resources}
+
+    async def read_resources(self):
+        return {"worker": self.ns.received, "context": self.context.resources}
+
+
+def test_worker_receives_selected_resources_and_context_snapshot(tmp_path):
+    async def run():
+        with multiprocessing.Manager() as manager:
+            dman = _worker_manager(manager, tmp_path)
+            dman.resources = {"first": 1, "second": 2, "other": 3}
+            dman.endpoints["ResourceWorker"] = str(tmp_path / "resource.sock")
+            daemon = ResourceWorker(dman)
+            client = Client(dman.endpoints)
+            try:
+                await _wait_worker(client, "ResourceWorker")
+                result = await client.request("ResourceWorker", "resources")
+                assert result == {
+                    "worker": [2, None, 1, "argument"],
+                    "context": {"first": 1, "second": 2, "other": 3},
+                }
+            finally:
+                daemon.ns.run = False
+                daemon.process.join(5)
+                if daemon.process.is_alive():
+                    daemon.process.terminate()
+                    daemon.process.join(5)
+                daemon.close()
+
+    asyncio.run(run())
 
 
 async def _wait_worker(client, name="WorkerEchoDaemon"):
@@ -83,7 +141,10 @@ async def _wait_worker(client, name="WorkerEchoDaemon"):
 def _worker_manager(manager, tmp_path):
     return SimpleNamespace(
         context=SimpleNamespace(
-            config=Namespace({"uvc": {"unused": 1}}),
+            config=Config(
+                {"uvc": {"unused": 1}},
+                registry={"prefixes": {"sample_": "uvc."}, "sections": ["uvc"]},
+            ),
             env=Namespace({}),
             args=Namespace({}),
             drive_path=None,
@@ -91,9 +152,7 @@ def _worker_manager(manager, tmp_path):
         uns=manager.Namespace(),
         namespaces=manager.dict(),
         pending_state={},
-        ring=None,
-        native_ring=None,
-        audio_ring=None,
+        resources={},
         endpoints={
             "WorkerEchoDaemon": str(tmp_path / "worker.sock"),
             "EchoDaemon": str(tmp_path / "echo.sock"),
@@ -120,6 +179,9 @@ def test_worker_ipc_is_child_owned_direct_and_configuration_is_truthful(tmp_path
         async def run():
             client = Client(dman.endpoints, backoff=0)
             await _wait_worker(client)
+            for peer in ("EchoDaemon", "WorkerEchoDaemon"):
+                await _wait_worker(client, peer)
+                assert await client.request(peer, "setting", key="sample_unused") == 1
             result = await client.request("WorkerEchoDaemon", "echo", value="local")
             assert result["pid"] == worker.process.pid != os.getpid()
             assert result["thread"] != worker.ns.worker_thread
@@ -296,9 +358,7 @@ def test_real_daemons_communicate_without_bot_and_shutdown(tmp_path):
             uns=manager.Namespace(),
             namespaces=manager.dict(),
             pending_state={},
-            ring=None,
-            native_ring=None,
-            audio_ring=None,
+            resources={},
             endpoints={
                 "EchoDaemon": str(tmp_path / "echo.sock"),
                 "RelayDaemon": str(tmp_path / "relay.sock"),
@@ -381,27 +441,34 @@ def test_discovery_registers_package_and_nested_definition_once(monkeypatch):
     assert dman.loaded_daemons["ExampleDaemon"] is worker
 
 
-def test_failed_configuration_is_resynced_and_media_flags_are_preserved():
+def test_failed_configuration_is_resynced_and_declared_boot_settings_reported():
     from unittest.mock import AsyncMock
 
     from cynthia.utils.config import Config
 
     async def run():
-        old = Config({"obsfeed": {"fps": 30, "height": 720, "delay_ms": 1000}})
-        new = Config({"obsfeed": {"fps": 60, "height": 720, "delay_ms": 2000}})
+        old = Config({"worker": {"rate": 30, "delay": 1000}})
+        new = Config({"worker": {"rate": 60, "delay": 2000}})
         dman = DMan.__new__(DMan)
-        dman.uns = SimpleNamespace(obs_active=True, web_viewers=3)
         dman._config_revision = 0
         dman._pending_configuration = {}
-        dman._applied_settings = {"OBSFeedDaemon": old.dict(), "CYStream": old.dict()}
-        dman.endpoints = {"Bot": "unused", "OBSDaemon": "unused"}
+        dman._applied_settings = {"Worker": old.dict(), "Consumer": old.dict()}
+        dman._DMan__loaded_daemons = {
+            "Worker": type(
+                "Worker", (), {"CONFIG_SECTION": "worker", "HOT_CONFIG_KEYS": ("rate",)}
+            ),
+            "Consumer": type(
+                "Consumer",
+                (),
+                {"CONFIG_SECTION": "consumer", "BOOT_CONFIG_PATHS": ("worker.delay",)},
+            ),
+        }
+        dman.endpoints = {"Bot": "unused", "Service": "unused"}
         dman.request = AsyncMock(side_effect=DaemonUnavailable("not ready"))
         failures = await dman.configure(new.dict())
-        assert "OBSDaemon" in failures
-        assert failures["OBSFeedDaemon"].startswith("restart required")
-        assert failures["CYStream"].startswith("restart required")
-        assert dman.uns.obs_fps == 60
-        assert dman.uns.obs_active is True and dman.uns.web_viewers == 3
+        assert "Service" in failures
+        assert failures["Worker"].startswith("restart required")
+        assert failures["Consumer"].startswith("restart required")
         dman.request.side_effect = None
         dman.request.return_value = {"revision": 1}
         await dman.retry_configuration()

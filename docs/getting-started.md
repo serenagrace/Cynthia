@@ -78,10 +78,9 @@ install Python packages, not operating-system programs or model weights.
 
 | Extra | Packages added | Install |
 | --- | --- | --- |
-| `dev` | Black, isort, pytest, build, HTTP and OBS test dependencies | `python -m pip install -e ".[dev]"` |
+| `dev` | Black, isort, pytest, build and HTTP test dependencies | `python -m pip install -e ".[dev]"` |
 
-The `cpu` and `gpu` core extras remain available for compatibility, but are
-not needed without CyCV.
+The `cpu` and `gpu` extras belong to CyCV, not Cynthia core.
 
 CyClient now ships with [CyAPI](https://github.com/serenagrace/cyapi) and
 runs on the machine with Discord desktop, which may differ from the bot host.
@@ -206,8 +205,8 @@ Common settings include:
 
 See the [configuration reference](configuration.md) for media, Twitch, and
 health-monitor settings, and [local chat](local-chat.md) for the model. The
-example hierarchy is in [`config.example.yaml`](../examples/config.example.yaml);
-the complete defaults are in `cynthia/context/defaults.py`. Restart Cynthia after
+core example is in [`config.example.yaml`](../examples/config.example.yaml);
+plugin defaults and examples live in their repositories. Restart Cynthia after
 changing settings that are read during startup.
 
 Permission lists are defined per permission context in `perms.yaml`. Entry
@@ -217,8 +216,8 @@ a `g:<guild-id>` context is combined with it for that server. A deny overrides
 an allow at the matching level. The configured owner is added to each
 permission list except `allowed_commands`.
 
-The permission keys in `examples/perms.example.yaml` include `admins`, `allowed_commands`,
-`drive`, `nxbt`, `owners`, and `privileged`. `allowed_commands` controls which
+Core permission keys in `examples/perms.example.yaml` include `admins`, `allowed_commands`,
+`drive`, `owners`, and `privileged`; plugins may declare more. `allowed_commands` controls which
 slash commands are available in guild contexts. Some commands additionally
 require Discord permissions, a command-specific check, or owner access.
 
