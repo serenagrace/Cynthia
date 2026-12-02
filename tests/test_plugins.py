@@ -277,6 +277,7 @@ def test_root_prepare_delegates_to_non_root_owner(tmp_path, monkeypatch):
         return real_run(*args, **kwargs)
 
     monkeypatch.setenv("TEST_PLUGIN_SECRET", "must-not-be-inherited")
+    monkeypatch.setattr("cynthia.plugins.sys.prefix", str(tmp_path))
     monkeypatch.setattr("cynthia.plugins.os.geteuid", lambda: 0)
     monkeypatch.setattr("cynthia.plugins.subprocess.run", run)
     manager.prepare()
@@ -291,6 +292,7 @@ def test_root_helper_failure_does_not_abort_prepare(tmp_path, monkeypatch):
     config = tmp_path / "plugins.toml"
     config.write_text("plugins = []\n")
     manager = PluginManager(config)
+    monkeypatch.setattr("cynthia.plugins.sys.prefix", str(tmp_path))
     monkeypatch.setattr("cynthia.plugins.os.geteuid", lambda: 0)
     monkeypatch.setattr(
         "cynthia.plugins.subprocess.run",
