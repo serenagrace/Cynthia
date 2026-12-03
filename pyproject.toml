@@ -21,7 +21,7 @@ dependencies = [
     "pyotp",
     "packaging>=24",
     "uvicorn",
-    "wsproto>=1",
+    "wsproto>=1.3.2",
     "fastapi",
     "aiohttp",
 ]
