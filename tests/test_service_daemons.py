@@ -235,7 +235,9 @@ def test_worker_hang_does_not_block_ipc_and_cancelled_recovery_fails_closed(tmp_
             with pytest.raises(DaemonTimeout):
                 await client.request("WorkerEchoDaemon", "restart", timeout=0.02)
             async with asyncio.timeout(1):
-                while not getattr(worker.ns, "restart_required", False):
+                while (
+                    not getattr(worker.ns, "restart_required", False) or worker.ns.run
+                ):
                     await asyncio.sleep(0.01)
             assert not worker.ns.run
             assert worker.ns.generation == 1
@@ -342,6 +344,92 @@ def test_service_readiness_checks_do_not_serialize_independent_peers(tmp_path):
             await asyncio.gather(task, return_exceptions=True)
             if dman._event_server is not None:
                 await dman._event_server.close()
+
+    asyncio.run(run())
+
+
+def test_unready_service_with_startup_report_notifies_owner(tmp_path):
+    from unittest.mock import AsyncMock
+
+    class ReportingDaemon(ServiceDaemon):
+        STARTUP_REPORT_OPERATION = "startup_report"
+
+    async def run():
+        dman = DMan.__new__(DMan)
+        dman.SERVICE_READY_TIMEOUT = 0.01
+        dman._DMan__loaded_daemons = Namespace({"ReportingDaemon": ReportingDaemon})
+        dman.endpoints = {
+            "Bot": str(tmp_path / "bot.sock"),
+            "ReportingDaemon": "unused",
+        }
+        dman.context = SimpleNamespace(config=Namespace({}))
+        dman.request = AsyncMock(side_effect=DaemonUnavailable("unavailable"))
+        dman.configure = AsyncMock()
+        try:
+            await dman.start_services()
+            event = dman._events.get_nowait()
+            assert event["source"] == "ReportingDaemon"
+            assert "services are unavailable" in event["text"]
+        finally:
+            await dman._event_server.close()
+
+    asyncio.run(run())
+
+
+def test_daemon_submits_resolved_status_through_bot_ipc(tmp_path):
+    import discord
+
+    from cynthia.daemons.service import ServiceContext
+    from cynthia.utils.drive import Drive
+    from cynthia.utils.ipc import Client, Server
+    from cynthia.utils.status import StatusAuthority
+
+    async def run():
+        path = str(tmp_path / "bot.sock")
+        dman = DMan.__new__(DMan)
+        dman.endpoints = {"Bot": path, "ExampleDaemon": "unused"}
+        dman.plugin_daemons = {"example": ["ExampleDaemon"]}
+        dman.status_authority = StatusAuthority(Drive(tmp_path))
+        server = Server(
+            path,
+            {
+                "status.update": dman._status_event,
+                "status.declare": dman._status_declare,
+                "status.activities": dman._status_activities,
+                "status.persist": dman._status_persist,
+                "status.restore": dman._status_restore,
+            },
+        )
+        await server.start()
+        client = Client({"Bot": path})
+        context = SimpleNamespace(name="ExampleDaemon", request=client.request)
+        try:
+            await ServiceContext.declare_status(
+                context, {"game": {"description": "Detected game"}}
+            )
+            result = await ServiceContext.update_status(context, {"game": "Example"})
+            assert result == {"applied": True}
+            assert await dman.status_authority.snapshot() == {"game": "Example"}
+            assert dman.status_authority.fields() == {
+                "game": {"description": "Detected game"}
+            }
+            await ServiceContext.set_status_activities(
+                context, ["Hunting", lambda: discord.Game(name="Example")]
+            )
+            activities = await dman.status_authority.activities()
+            assert activities[0] == "Hunting"
+            assert isinstance(activities[1], discord.Game)
+            assert activities[1].name == "Example"
+            assert await ServiceContext.persist_status(context) == {"saved": True}
+            dman.status_authority.remove("example")
+            assert await ServiceContext.restore_status(context) == {"restored": True}
+            assert await dman.status_authority.snapshot() == {"game": "Example"}
+            with pytest.raises(ValueError, match="JSON-compatible"):
+                await dman._status_event("ExampleDaemon", {"game": object()})
+            with pytest.raises(ValueError, match="Invalid daemon"):
+                await dman._status_event("unknown", {"game": "Example"})
+        finally:
+            await server.close()
 
     asyncio.run(run())
 

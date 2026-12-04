@@ -2,10 +2,12 @@
 
 import asyncio
 import itertools
-import json
+import logging
 
 import discord
 from discord.ext import commands, tasks
+
+logger = logging.getLogger(__name__)
 
 
 class StatusCog(commands.Cog):
@@ -31,22 +33,28 @@ class StatusCog(commands.Cog):
     @tasks.loop(seconds=3.0)
     async def update_status(self):
         bot_activity, self.user_activity = await self.get_status()
+        snapshot = await self.bot.status_authority.snapshot()
+        self.user_activity = snapshot.get("user_status")
+        self._activity_stats = snapshot.get("activity_stats", {})
+        snapshot["user_status"] = self.user_activity or {}
+        snapshot["activity_stats"] = self.get_activity_stats()
+        uns = getattr(self.bot.dman, "uns", None)
+        if uns is not None:
+            uns.status_snapshot = snapshot
+            uns.status_fields = self.bot.status_authority.fields()
         if bot_activity != self.bot_activity:
             self.bot_activity = bot_activity
             if isinstance(self.bot_activity, list):
                 self.status_cycle = itertools.cycle(self.bot_activity)
             else:
                 self.status_cycle = None
-        if self.bot.drive.enabled:
-            with self.bot.drive.open("user_status.json", "w") as f:
-                json.dump(self.user_activity, f, indent=4)
-            with self.bot.drive.open("activity_stats.json", "w") as f:
-                json.dump(self.get_activity_stats(), f, indent=4)
 
     def get_activity_stats(self):
         stats = {"bot_started": self.bot.started_at_ms}
-        if self.bot.vars.status.text is not None:
-            stats["status"] = self.bot.vars.status.text
+        stats.update(getattr(self, "_activity_stats", {}))
+        manual = self.bot.status_authority.manual()
+        if manual["text"] is not None:
+            stats["status"] = manual["text"]
         return stats
 
     @tasks.loop(seconds=15.0)
@@ -57,7 +65,28 @@ class StatusCog(commands.Cog):
         await self.bot.change_presence(activity=activity)
 
     async def get_status(self):
-        text = self.bot.vars.status.text
+        entries = await self.bot.status_authority.activities()
+        activities = []
+        for entry in entries:
+            if isinstance(entry, str):
+                entry = discord.CustomActivity(name=entry)
+            if isinstance(entry, discord.BaseActivity):
+                fields = entry.to_dict()
+                if any(
+                    isinstance(fields.get(name), str) and len(fields[name]) > 128
+                    for name in ("name", "state", "details")
+                ):
+                    logger.warning("Ignoring an overlong Discord activity.")
+                else:
+                    activities.append(entry)
+            else:
+                logger.warning("Ignoring an invalid Discord activity.")
+        if activities:
+            return activities, None
+        text = self.bot.status_authority.manual()["text"]
+        if text is not None and len(text) > 128:
+            logger.warning("Ignoring an overlong Discord activity.")
+            return None, None
         return (discord.CustomActivity(name=text) if text is not None else None), None
 
     @set_status.before_loop

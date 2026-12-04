@@ -1,5 +1,4 @@
 import asyncio
-import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -13,6 +12,7 @@ from cynthia.daemons.dman import DMan
 from cynthia.utils.drive import Drive
 from cynthia.utils.embeds import error_embed
 from cynthia.utils.namespace import Namespace
+from cynthia.utils.status import StatusAuthority
 
 
 def make_vars(text=None, start=None):
@@ -46,6 +46,8 @@ def make_status_cog(
         change_presence=AsyncMock(),
         messenger=SimpleNamespace(msg_owner=AsyncMock()),
     )
+    bot.status_authority = StatusAuthority()
+    bot.status_authority.set_manual(bot.vars.status.text, bot.vars.status.start)
     return StatusCog(bot), None
 
 
@@ -154,18 +156,27 @@ def test_controller_status_is_safe_with_the_disabled_test_daemon_manager(tmp_pat
 def test_manual_status_without_computer_vision(tmp_path):
     cog, _ = make_status_cog(tmp_path, hunt=None)
     cog.bot.dman.running_daemons = {}
-    cog.bot.vars.status.text = "Taking a break"
+    cog.bot.status_authority.set_manual("Taking a break")
 
     activity, user_activity = asyncio.run(cog.get_status())
     assert isinstance(activity, discord.CustomActivity)
     assert activity.name == "Taking a break"
     assert user_activity is None
 
-    cog.bot.vars.status.text = None
+    cog.bot.status_authority.set_manual(None)
     assert asyncio.run(cog.get_status()) == (None, None)
 
 
-def test_core_status_writes_manual_data_without_using_cv(tmp_path):
+def test_overlong_activities_do_not_block_other_entries(tmp_path):
+    cog, _ = make_status_cog(tmp_path, hunt=None)
+    cog.bot.status_authority.set_activities(
+        "plugin", ["x" * 129, discord.Game(name="x" * 129), "valid"]
+    )
+    activities, _ = asyncio.run(cog.get_status())
+    assert [activity.name for activity in activities] == ["valid"]
+
+
+def test_core_status_publishes_manual_data_without_persisting(tmp_path):
     cog, _ = make_status_cog(tmp_path, hunt=None, vars=make_vars("Taking a break"))
     cog.bot.started_at_ms = 123
     asyncio.run(cog.update_status.coro(cog))
@@ -173,10 +184,31 @@ def test_core_status_writes_manual_data_without_using_cv(tmp_path):
 
     assert cog.bot_activity.name == "Taking a break"
     cog.bot.change_presence.assert_awaited_once_with(activity=cog.bot_activity)
-    assert json.loads((tmp_path / "user_status.json").read_text()) is None
-    assert json.loads((tmp_path / "activity_stats.json").read_text()) == {
+    assert not (tmp_path / "user_status.json").exists()
+    assert not (tmp_path / "activity_stats.json").exists()
+    assert cog.bot.dman.uns.status_snapshot["activity_stats"] == {
         "bot_started": 123,
         "status": "Taking a break",
+    }
+
+
+def test_core_status_publishes_plugin_values_without_drive(tmp_path):
+    cog, _ = make_status_cog(tmp_path, hunt=None)
+    cog.bot.started_at_ms = 123
+    cog.bot.drive = Drive(None)
+    cog.bot.status_authority.update(
+        "example",
+        {
+            "user_status": {"name": "Example"},
+            "activity_stats": {"hunt": "Example"},
+        },
+    )
+    cog.bot.status_authority.set_activities("example", ["Hunting"])
+    asyncio.run(cog.update_status.coro(cog))
+    assert cog.bot_activity[0].name == "Hunting"
+    assert cog.bot.dman.uns.status_snapshot == {
+        "user_status": {"name": "Example"},
+        "activity_stats": {"bot_started": 123, "hunt": "Example"},
     }
 
 
@@ -203,40 +235,42 @@ def test_unloading_status_waits_for_background_readers_to_stop(tmp_path):
     asyncio.run(run())
 
 
-def _interaction(vars):
+def _interaction(authority):
     return SimpleNamespace(
-        client=SimpleNamespace(vars=vars),
+        client=SimpleNamespace(status_authority=authority),
         response=SimpleNamespace(send_message=AsyncMock()),
     )
 
 
-def test_set_status_command_updates_vars():
-    vars = make_vars()
-    interaction = _interaction(vars)
+def test_set_status_command_updates_authority():
+    authority = StatusAuthority()
+    interaction = _interaction(authority)
 
     asyncio.run(set_status.callback(interaction, "Shiny hunting"))
 
-    assert vars.status.text == "Shiny hunting"
-    assert vars.status.start is not None
+    assert authority.manual()["text"] == "Shiny hunting"
+    assert authority.manual()["start"] is not None
     interaction.response.send_message.assert_awaited_once()
 
 
 def test_set_status_command_without_time():
-    vars = make_vars(start=datetime.now(timezone.utc))
-    interaction = _interaction(vars)
+    authority = StatusAuthority()
+    authority.set_manual(None, datetime.now(timezone.utc))
+    interaction = _interaction(authority)
 
     asyncio.run(set_status.callback(interaction, "Shiny hunting", False))
 
-    assert vars.status.text == "Shiny hunting"
-    assert vars.status.start is None
+    assert authority.manual()["text"] == "Shiny hunting"
+    assert authority.manual()["start"] is None
 
 
 def test_clear_status_command_resets_vars():
-    vars = make_vars("Shiny hunting", datetime.now(timezone.utc))
-    interaction = _interaction(vars)
+    authority = StatusAuthority()
+    authority.set_manual("Shiny hunting", datetime.now(timezone.utc))
+    interaction = _interaction(authority)
 
     asyncio.run(clear_status.callback(interaction))
 
-    assert vars.status.text is None
-    assert vars.status.start is None
+    assert authority.manual()["text"] is None
+    assert authority.manual()["start"] is None
     interaction.response.send_message.assert_awaited_once()

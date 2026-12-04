@@ -8,6 +8,15 @@ and compatible plugin dependencies of at least 1.0.1. The Rowan-enabled OBS
 release requires Cynthia 2.0.4 or newer compatible core. Check each release's
 declared minimum; do not mix incompatible host/plugin generations.
 
+## Upgrading to Cynthia 2.1
+
+Cynthia 2.1 removes the core web host. Stage CyAPI 2 and compatible releases of
+web-dependent plugins alongside the core upgrade. Older web plugin releases
+will not serve routes on Cynthia 2.1. Back up the environment, plugin state,
+configuration, and permissions before switching a stopped deployment; rollback
+requires restoring the matching previous set. Review legacy `web.plugins`
+ports before configuring the shared `cyapi.ports` listeners.
+
 ## Upgrading to Cynthia 2.0.1
 
 Despite the patch version numbers, this upgrade removes old core subsystem
@@ -78,7 +87,7 @@ matter. Older hosts still require every dependency to be configured explicitly.
 | --- | --- | --- | --- |
 | CyNX | `https://github.com/serenagrace/cynx.git` | None | Switch controller, macros, and optional CyCV integration |
 | CyCapture | `https://github.com/serenagrace/cycapture.git` | None | Capture video/audio and shared rings |
-| CyStream | `https://github.com/serenagrace/cystream.git` | CyCapture | Browser streaming and WebRTC |
+| CyStream | `https://github.com/serenagrace/cystream.git` | CyCapture, CyAPI | Browser streaming and WebRTC |
 | cynthia-obs | `https://github.com/serenagrace/cynthia-obs.git` | CyCapture | OBS and its capture feed |
 | CyCV | `https://github.com/serenagrace/cycv.git` | CyCapture | Computer vision, hunts, and automatic status |
 | cynthia-twitch | `https://github.com/serenagrace/cynthia-twitch.git` | CyCapture, cynthia-obs | Twitch integration and chat |
@@ -506,18 +515,54 @@ clients and background subsystem work in daemons rather than importing them into
 the bot process. Plugins run in the same interpreter environment and must avoid
 import-time side effects.
 
-Web exports are `module:factory` references returning FastAPI routers. The
-shared host listens on localhost only when an active plugin registers routes.
-It uses `web.port` (default 8000), or
-`web.plugins.<plugin-name>.port` for a plugin-specific listener. Plugins may
-share a port, but conflicting routes on that port are rejected along with the
-later plugin and its dependents. Restart Cynthia after changing listener
-configuration. CyStream explicitly imports the optional status, SSIM, and
-controller-input GET routes onto its own listener under `/__cynthia/`, so its
-pages work even when their providers use different ports. Only explicitly
-imported GET routes are exposed there; the prefix is reserved by the host.
-Routers may declare `cynthia_web_config_paths` as an iterable of canonical
-configuration paths; changes to these values restart the host.
+Bot-process plugins can submit status fields through
+`bot.status_authority.update(source, values)` and contribute Discord activities
+through `set_activities(source, entries)`. Field updates are independent and
+last-writer-wins; use the plugin name as the source. If different sources update
+the same field within 30 seconds,
+Cynthia logs a warning naming the sources and fields without rejecting either
+update. Values and callbacks are resolved into snapshots; do not put secrets in
+status.
+Currently published common fields include `bot_started` (epoch milliseconds),
+`bot_uptime_ms`,
+`manual_status`, and, when CyCV submits them, `game`, `status_details`,
+`status_description`, `hunt`, `hunt_started`, `hunt_stopped_at`,
+`hunt_correction_ms`, `hunt_total_ms`, `hunt_active_ms`, and `last_encounter`.
+Total hunt time is wall time since the first logged encounter; active time
+excludes logged pauses and stops while the hunt is paused. Plugins may also submit custom
+fields. The legacy `user_status` and `activity_stats` shapes remain available.
+Consumers can use `map_status_fields` with their supported names, suggested
+default mappings, and user overrides. CyClient's `cyapi.cyclient_fields`
+configuration is one example; it does not change the viewer's status.
+Producers can supply descriptions and suggestions with
+`bot.status_authority.declare(source, fields)`; CyAPI publishes those
+descriptions at `/api/status_fields`.
+Other common field names are `status_title`, `description`, `countdowns`,
+`links`, `event`, `charity`, `submission`, `thumbnail`, `image`,
+`business_contact`, and `social_links`. Producers submit these only when they
+have values; consumers decide which fields and value shapes they support.
+Daemon plugins can submit already-resolved JSON values using
+`await context.update_status(values)` and descriptions using
+`await context.declare_status(fields)`; callbacks remain in their owning
+process and are never sent over IPC. `await context.set_status_activities(entries)`
+resolves strings, Discord activity objects, and callbacks locally before sending
+the results. Call it again when callback results change.
+Persistence is opt-in: bot-process plugins call `await
+bot.status_authority.persist(source)` to save their currently owned resolved
+fields, and `bot.status_authority.restore(source)` to restore them explicitly.
+An enabled drive is required. Existing hunt logs are unaffected.
+Daemon plugins can request the same operations with
+`await context.persist_status()` and `await context.restore_status()`.
+
+Web exports are `module:factory` references returning FastAPI routers. CyAPI
+2 hosts those routes on every configured `cyapi.ports` localhost listener.
+Without that setting it uses the old `web.port`, or 8000. Conflicting old
+per-plugin port settings require manual resolution; they are not added to the
+listener list. A route collision rejects the later plugin's web routes without
+disabling the plugin or its dependents. Routers may declare
+`cynthia_web_config_paths` as an iterable of canonical configuration paths;
+changes to these values restart the host. See the CyAPI README for migration,
+proxy setup, and route registration.
 
 The official plugin CI workflows use the `CYNTHIA_RELEASE_TAG` repository
 variable to select the Cynthia release used at publication. Until a compatible

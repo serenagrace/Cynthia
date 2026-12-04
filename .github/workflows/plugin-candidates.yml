@@ -47,11 +47,9 @@ jobs:
             python -m cynthia.plugin_conformance ".candidate/$name"
           done
       - name: Test candidate set
-        env:
-          PYTHONPATH: ${{ github.workspace }}/.candidate/cynthia-obs/tests
         run: |
-          python -m pytest -q -m "not discord_live" --import-mode=importlib \
-            tests .candidate/cycapture/tests .candidate/cystream/tests \
-            .candidate/cynthia-obs/tests .candidate/cynthia-twitch/tests \
-            .candidate/cycv/tests .candidate/cynx/tests .candidate/cyapi/tests \
-            .candidate/cyllm/tests .candidate/cymod/tests .candidate/cydj/tests
+          python -m pytest -q -m "not discord_live" --import-mode=importlib tests
+          for name in cycapture cystream cynthia-obs cynthia-twitch cycv cynx cyapi cyllm cymod cydj; do
+            PYTHONPATH="$GITHUB_WORKSPACE/.candidate/$name/tests" \
+              python -m pytest -q -m "not discord_live" --import-mode=importlib ".candidate/$name/tests"
+          done

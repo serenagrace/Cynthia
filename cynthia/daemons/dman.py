@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib
+import json
 import logging
 import pkgutil
 import sys
@@ -51,6 +52,7 @@ class DMan:
     """Manage daemon discovery, shared resources, and process lifecycle."""
 
     STALL_TIMEOUT = 30
+    SERVICE_READY_TIMEOUT = 30
     RESTART_BACKOFF = 10
     RECOVERY_LIMIT = 3
     RECOVERY_WINDOW = 300
@@ -91,6 +93,7 @@ class DMan:
         self._applied_settings = {}
         self._pending_configuration = {}
         self.resources = {}
+        self.status_authority = None
         self._resource_owners = {}
         try:
             self.load_daemons()
@@ -213,12 +216,6 @@ class DMan:
                 added = []
                 replaced = {}
                 try:
-                    for export in plugin.web:
-                        module, symbol = export.split(":")
-                        if not callable(
-                            getattr(importlib.import_module(module), symbol)
-                        ):
-                            raise ValueError(f"Not a web router factory: {export}")
                     for export in plugin.daemons:
                         module, symbol = export.split(":")
                         daemon = getattr(importlib.import_module(module), symbol)
@@ -260,10 +257,6 @@ class DMan:
                         name, "Plugin exports failed validation; check the logs."
                     )
                     errors.append(f"Plugin {name}: export loading failed.")
-            if any(plugin.web for plugin in plugins.active.values()):
-                from cynthia.web_service import WebHostDaemon
-
-                self.__loaded_daemons["WebHostDaemon"] = WebHostDaemon
         self._dependency_order()
         return len(self.loaded_daemons), errors
 
@@ -374,53 +367,64 @@ class DMan:
         path.unlink(missing_ok=True)
         self._event_server = Server(
             str(path),
-            {"notify": self._notify_event, "config.patch": self._config_event},
+            {
+                "notify": self._notify_event,
+                "config.patch": self._config_event,
+                "status.update": self._status_event,
+                "status.declare": self._status_declare,
+                "status.activities": self._status_activities,
+                "status.persist": self._status_persist,
+                "status.restore": self._status_restore,
+            },
         )
         await self._event_server.start()
 
         async def wait_ready(name):
             try:
-                async with asyncio.timeout(30):
+                async with asyncio.timeout(self.SERVICE_READY_TIMEOUT):
                     while True:
                         try:
                             ready = await self.request(name, "ready", timeout=2)
                             if ready.get("ready", False):
-                                break
+                                return True
                             await asyncio.sleep(0.25)
                         except (DaemonUnavailable, TimeoutError):
                             await asyncio.sleep(0.25)
             except TimeoutError:
                 logger.error("Daemon %s did not become ready.", name)
+                return False
 
-        await asyncio.gather(
-            *(
-                wait_ready(name)
-                for name in self._dependency_order()
-                if name in self.endpoints
-                and name not in getattr(self, "_intentional_stops", set())
+        service_names = [
+            name
+            for name in self._dependency_order()
+            if name in self.endpoints
+            and name not in getattr(self, "_intentional_stops", set())
+        ]
+        readiness = dict(
+            zip(
+                service_names,
+                await asyncio.gather(*(wait_ready(name) for name in service_names)),
             )
         )
-        plugins = getattr(self.context, "plugins", None)
-        if plugins is not None and "WebHostDaemon" in self.endpoints:
+        for name, daemon in self.loaded_daemons.items():
+            operation = getattr(daemon, "STARTUP_REPORT_OPERATION", None)
+            if not operation or name not in self.endpoints:
+                continue
+            if not readiness.get(name, False):
+                await self._notify_event(
+                    name, f"{name} did not become ready; its services are unavailable."
+                )
+                continue
             try:
-                status = await self.request("WebHostDaemon", "status", timeout=5)
-                for name, error in status["errors"].items():
-                    if name in plugins.active:
-                        plugins.block(name, f"Web route registration failed: {error}")
-                active = [name for name in status["plugins"] if name in plugins.active]
-                if active != status["plugins"]:
-                    await self.request(
-                        "WebHostDaemon",
-                        "set_plugins",
-                        timeout=20,
-                        names=list(plugins.active),
-                    )
+                report = await self.request(name, operation, timeout=5)
+                for warning in report.get("warnings", []):
+                    logger.warning("%s: %s", name, warning)
+                    await self._notify_event(name, warning)
             except Exception:
-                logger.exception("Could not verify plugin web routes.")
-                for name, plugin in list(plugins.active.items()):
-                    if name in plugins.active and plugin.web:
-                        plugins.block(name, "Shared web host is unavailable.")
-                await self.stop_daemons(daemons=["WebHostDaemon"])
+                logger.exception("Could not obtain startup report from %s.", name)
+                await self._notify_event(
+                    name, f"Could not obtain the startup report from {name}."
+                )
         await self.configure(self.context.config.dict())
 
     async def _notify_event(self, source, text, alert=False):
@@ -469,6 +473,66 @@ class DMan:
             raise ValueError("Daemon may only change its own configuration section.")
         self.context.config.update(changes)
         return {"applied": True}
+
+    def _status_owner(self, source):
+        if source not in self.endpoints or source == "Bot":
+            raise ValueError("Invalid daemon status source.")
+        if self.status_authority is None:
+            raise ValueError("Status authority is unavailable.")
+        return next(
+            (
+                plugin
+                for plugin, names in self.plugin_daemons.items()
+                if source in names
+            ),
+            source,
+        )
+
+    async def _status_event(self, source, values):
+        owner = self._status_owner(source)
+        if not isinstance(values, dict):
+            raise ValueError("Invalid daemon status update.")
+        try:
+            json.dumps(values, allow_nan=False)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Daemon status values must be JSON-compatible.") from error
+        self.status_authority.update(owner, values)
+        return {"applied": True}
+
+    async def _status_declare(self, source, fields):
+        owner = self._status_owner(source)
+        self.status_authority.declare(owner, fields)
+        return {"applied": True}
+
+    async def _status_activities(self, source, entries):
+        import discord
+        from discord.activity import create_activity
+
+        owner = self._status_owner(source)
+        if not isinstance(entries, list):
+            raise ValueError("Status activities must be a list.")
+        activities = []
+        for entry in entries:
+            if isinstance(entry, str):
+                activities.append(entry)
+            elif isinstance(entry, dict):
+                activity = create_activity(entry, None)
+                if not isinstance(activity, discord.BaseActivity):
+                    raise ValueError("Invalid Discord activity.")
+                activities.append(activity)
+            else:
+                raise ValueError("Invalid Discord activity.")
+        self.status_authority.set_activities(owner, activities)
+        return {"applied": True}
+
+    async def _status_persist(self, source):
+        owner = self._status_owner(source)
+        await self.status_authority.persist(owner)
+        return {"saved": True}
+
+    async def _status_restore(self, source):
+        owner = self._status_owner(source)
+        return {"restored": self.status_authority.restore(owner)}
 
     async def events(self):
         while True:
