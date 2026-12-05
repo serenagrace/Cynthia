@@ -22,6 +22,7 @@ from cynthia.utils.logger import Logger
 from cynthia.utils.onmessage import OnMessage, load_onmessage, save_onmessage
 from cynthia.utils.plugin_events import NoticeHandlers
 from cynthia.utils.rowan import Rowan, publish_heartbeats
+from cynthia.utils.status import StatusAuthority
 
 from .applications import CommandTree
 from .messenger import Messenger
@@ -64,6 +65,24 @@ class Bot(commands.Bot):
         self.vars = context.vars
         self.messenger = Messenger(self)
         self.drive = Drive(context.drive_path)
+        self.status_authority = StatusAuthority(self.drive)
+        self.status_authority.declare(
+            "cynthia",
+            {
+                "bot_started": {"description": "Bot start time in epoch milliseconds."},
+                "bot_uptime_ms": {"description": "Elapsed bot uptime in milliseconds."},
+                "manual_status": {"description": "Owner-provided manual status."},
+            },
+        )
+        self.status_authority.update(
+            "cynthia",
+            {
+                "bot_started": self.started_at_ms,
+                "bot_uptime_ms": lambda: max(
+                    0, int(time.time() * 1000) - self.started_at_ms
+                ),
+            },
+        )
         self.sync_guild_id = context.env.get("SYNC_GUILD_ID", None) or None
         hosts = context.env.get("STATUS_HOSTS", None) or ""
         self.status_hosts = [h.strip() for h in hosts.split(",") if h.strip()]
@@ -72,6 +91,7 @@ class Bot(commands.Bot):
             self.dman = _DisabledDMan()
         else:
             self.dman = DMan(context)
+            self.dman.status_authority = self.status_authority
         self._dman_monitor_task = None
         self._daemon_events_task = None
         self._config_task = None
@@ -433,7 +453,7 @@ class Bot(commands.Bot):
                 self,
                 {
                     "started_at_ms": self.started_at_ms,
-                    "status": self.vars.status.text,
+                    "status": self.status_authority.manual()["text"],
                 },
             )
             await asyncio.sleep(3)

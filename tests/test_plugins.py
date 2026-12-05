@@ -1505,7 +1505,7 @@ def test_manifest_validates_web_route_factory(tmp_path):
         read_manifest(tmp_path, Plugin("sample", "https://github.com/example/sample"))
 
 
-def test_unconnected_web_exports_fail_closed(monkeypatch, tmp_path):
+def test_unconnected_web_exports_do_not_disable_plugins(monkeypatch, tmp_path):
     from cynthia.daemons import dman as dman_module
 
     monkeypatch.setattr(dman_module, "_core_modules", lambda *a, **k: [])
@@ -1518,8 +1518,9 @@ def test_unconnected_web_exports_fail_closed(monkeypatch, tmp_path):
     manager.context = SimpleNamespace(plugins=plugins)
 
     _, errors = manager.load_daemons()
-    assert errors and not plugins.active
-    assert set(plugins.disabled) == {"web", "dependent"}
+    assert not errors
+    assert set(plugins.active) == {"web", "dependent"}
+    assert not plugins.disabled
 
 
 def test_plugin_replaces_only_declared_bundled_daemons(monkeypatch, tmp_path):

@@ -71,9 +71,13 @@ def test_state_callbacks_preserve_host_and_other_plugin_state(monkeypatch, tmp_p
 
 
 def test_bot_publishes_only_host_state_without_plugins(monkeypatch):
+    from cynthia.utils.status import StatusAuthority
+
+    authority = StatusAuthority()
+    authority.set_manual("online")
     client = SimpleNamespace(
         started_at_ms=123,
-        vars=SimpleNamespace(status=SimpleNamespace(text="online")),
+        status_authority=authority,
         args={"hunt": "unused"},
         plugins=None,
         dman=SimpleNamespace(uns=SimpleNamespace()),

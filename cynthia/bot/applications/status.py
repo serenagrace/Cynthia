@@ -374,11 +374,13 @@ async def loaded_commands(interaction: discord.Interaction):
 @app_commands.dm_only()
 @is_owner()
 async def set_status(
-    interaction: discord.Interaction, description: str, time: bool = True
+    interaction: discord.Interaction,
+    description: app_commands.Range[str, 1, 128],
+    time: bool = True,
 ):
     """Set the bot's Discord status."""
-    interaction.client.vars.status.text = description
-    interaction.client.vars.status.start = discord.utils.utcnow() if time else None
+    start = discord.utils.utcnow() if time else None
+    interaction.client.status_authority.set_manual(description, start)
     await interaction.response.send_message("Bot status updated.", ephemeral=True)
 
 
@@ -387,8 +389,7 @@ async def set_status(
 @is_owner()
 async def clear_status(interaction: discord.Interaction):
     """Clear the bot's Discord status."""
-    interaction.client.vars.status.text = None
-    interaction.client.vars.status.start = None
+    interaction.client.status_authority.set_manual(None)
     await interaction.response.send_message("Bot status cleared.", ephemeral=True)
 
 

@@ -1,6 +1,7 @@
 """Daemon process lifecycle for asynchronous, operation-based subsystems."""
 
 import asyncio
+import inspect
 import logging
 import threading
 import time
@@ -94,6 +95,48 @@ class ServiceContext:
         )
         self.config.update(changes)
         return result
+
+    async def update_status(self, values):
+        """Submit resolved JSON-compatible status fields to the bot."""
+        return await self.request(
+            "Bot", "status.update", timeout=5, source=self.name, values=values
+        )
+
+    async def declare_status(self, fields):
+        """Declare JSON-compatible status field descriptions to the bot."""
+        return await self.request(
+            "Bot", "status.declare", timeout=5, source=self.name, fields=fields
+        )
+
+    async def set_status_activities(self, entries):
+        """Resolve local Discord activities and submit them to the bot."""
+        import discord
+
+        if not isinstance(entries, (list, tuple)):
+            raise ValueError("Status activities must be a list.")
+        resolved = []
+        for entry in entries:
+            if callable(entry):
+                entry = entry()
+            if inspect.isawaitable(entry):
+                async with asyncio.timeout(2):
+                    entry = await entry
+            if isinstance(entry, discord.BaseActivity):
+                entry = entry.to_dict()
+            elif not isinstance(entry, str):
+                raise ValueError("Invalid Discord activity.")
+            resolved.append(entry)
+        return await self.request(
+            "Bot", "status.activities", timeout=5, source=self.name, entries=resolved
+        )
+
+    async def persist_status(self):
+        """Explicitly save this plugin's status fields."""
+        return await self.request("Bot", "status.persist", timeout=5, source=self.name)
+
+    async def restore_status(self):
+        """Explicitly restore this plugin's saved status fields."""
+        return await self.request("Bot", "status.restore", timeout=5, source=self.name)
 
     def bot_state(self):
         """Return the latest shared bot-state snapshot."""
