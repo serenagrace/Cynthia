@@ -483,6 +483,45 @@ def test_failed_delivery_does_not_consume_offer():
     asyncio.run(run())
 
 
+def test_startup_config_failure_is_reported_without_sensitive_details():
+    async def run():
+        bot, owner = runtime()
+        bot.plugins.updates = {}
+        bot.plugins.errors = {"broken": "secret plugin error"}
+        bot.dman = SimpleNamespace(
+            _startup_configuration_failures={"ExampleDaemon": "secret configuration"}
+        )
+        await ui.report_plugins(bot)
+        embeds = [call.kwargs["embed"] for call in owner.send.await_args_list]
+        assert any(embed.title == "Plugin loading errors" for embed in embeds)
+        assert all("secret plugin error" not in embed.description for embed in embeds)
+        alert = next(
+            embed for embed in embeds if embed.title == "Configuration failures"
+        )
+        assert "ExampleDaemon" in alert.description
+        assert "secret configuration" not in alert.description
+        count = owner.send.await_count
+        await ui.report_plugins(bot, startup=False)
+        assert owner.send.await_count == count
+
+    asyncio.run(run())
+
+
+def test_failed_config_alert_is_retried():
+    async def run():
+        bot, owner = runtime()
+        bot.plugins.updates = {}
+        bot.dman = SimpleNamespace(_startup_configuration_failures={"Worker": "failed"})
+        owner.send.side_effect = RuntimeError("offline")
+        await ui.report_plugins(bot)
+        assert not bot._startup_config_errors_reported
+        owner.send.side_effect = None
+        await ui.report_plugins(bot, startup=False)
+        assert bot._startup_config_errors_reported == {"Worker"}
+
+    asyncio.run(run())
+
+
 def test_new_installs_are_offered_and_paginated_stage_all_handles_failure():
     async def run():
         bot, owner = runtime()

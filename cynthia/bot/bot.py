@@ -403,6 +403,23 @@ class Bot(commands.Bot):
             self._config_failures = failures
             if failures:
                 _logger.warning("Configuration not applied to daemons: %s", failures)
+                pending = getattr(self.dman, "_startup_configuration_failures", None)
+                if pending is None:
+                    pending = self.dman._startup_configuration_failures = {}
+                pending.update(failures)
+                getattr(
+                    self, "_startup_config_errors_reported", set()
+                ).difference_update(failures)
+                if self.is_ready() and self.plugins is not None:
+                    from cynthia.views.plugins import report_plugins
+
+                    try:
+                        async with asyncio.timeout(5):
+                            await report_plugins(self, startup=False)
+                    except TimeoutError:
+                        _logger.warning(
+                            "Could not deliver configuration failure report."
+                        )
 
     async def config_update_result(self):
         """Report whether the latest desired settings reached running daemons."""
