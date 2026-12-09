@@ -18,7 +18,7 @@ from pathlib import Path
 from discord import app_commands
 
 from cynthia.utils.drive import Drive
-from cynthia.utils.ipc import Client, DaemonUnavailable, Server
+from cynthia.utils.ipc import Client, DaemonOperationError, DaemonUnavailable, Server
 from cynthia.utils.namespace import Namespace
 
 from .daemon import Daemon
@@ -53,6 +53,8 @@ class DMan:
 
     STALL_TIMEOUT = 30
     SERVICE_READY_TIMEOUT = 30
+    CONFIG_RETRY_TIMEOUT = 30
+    CONFIG_RETRY_INTERVAL = 0.25
     RESTART_BACKOFF = 10
     RECOVERY_LIMIT = 3
     RECOVERY_WINDOW = 300
@@ -595,11 +597,32 @@ class DMan:
 
         async def apply(name):
             try:
-                result = await self.request(
-                    name, "configure", settings=settings, revision=revision, timeout=10
-                )
+                deadline = time.monotonic() + self.CONFIG_RETRY_TIMEOUT
+                while True:
+                    try:
+                        result = await self.request(
+                            name,
+                            "configure",
+                            settings=settings,
+                            revision=revision,
+                            timeout=10,
+                        )
+                        break
+                    except (DaemonUnavailable, DaemonOperationError) as exc:
+                        if isinstance(exc, DaemonOperationError) and (
+                            exc.code != "unavailable"
+                        ):
+                            raise
+                        if revision < self._config_revision:
+                            return
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise
+                        await asyncio.sleep(min(self.CONFIG_RETRY_INTERVAL, remaining))
                 if getattr(self, "_applied_revisions", {}).get(name, 0) > revision:
                     return
+                if not isinstance(result, dict) or result.get("revision") != revision:
+                    raise ValueError("Daemon did not acknowledge the configuration.")
                 if (result or {}).get("restart_required"):
                     failures[name] = "restart required to apply boot-time settings."
                 else:
@@ -607,6 +630,10 @@ class DMan:
                 pending = self._pending_configuration.get(name)
                 if pending is None or pending[1] <= revision:
                     self._pending_configuration.pop(name, None)
+                    if name not in failures:
+                        getattr(self, "_startup_configuration_failures", {}).pop(
+                            name, None
+                        )
             except Exception as exc:
                 if getattr(self, "_applied_revisions", {}).get(name, 0) > revision:
                     return
@@ -647,6 +674,8 @@ class DMan:
             except Exception:
                 continue
             if self._pending_configuration.get(name, (None, None))[1] == revision:
+                if not isinstance(result, dict) or result.get("revision") != revision:
+                    continue
                 self._pending_configuration.pop(name, None)
                 if (result or {}).get("restart_required"):
                     failures = getattr(self, "_startup_configuration_failures", None)
@@ -655,6 +684,8 @@ class DMan:
                     failures[name] = "restart required to apply boot-time settings."
                 else:
                     self._record_configuration(name, settings, revision, result)
+                    getattr(self, "_startup_configuration_failures", {}).pop(name, None)
+                    logger.info("Configuration applied to %s after retry.", name)
 
     def clear_daemons(self):
         """Reset discovered daemon classes while retaining modules for reload."""

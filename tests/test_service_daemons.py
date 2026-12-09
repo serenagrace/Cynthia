@@ -11,7 +11,12 @@ from cynthia.daemons.daemon import Daemon
 from cynthia.daemons.dman import DMan
 from cynthia.daemons.service import ServiceDaemon
 from cynthia.utils.config import Config
-from cynthia.utils.ipc import Client, DaemonTimeout, DaemonUnavailable
+from cynthia.utils.ipc import (
+    Client,
+    DaemonOperationError,
+    DaemonTimeout,
+    DaemonUnavailable,
+)
 from cynthia.utils.namespace import Namespace
 
 
@@ -594,6 +599,7 @@ def test_failed_configuration_is_resynced_and_declared_boot_settings_reported():
         old = Config({"worker": {"rate": 30, "delay": 1000}})
         new = Config({"worker": {"rate": 60, "delay": 2000}})
         dman = DMan.__new__(DMan)
+        dman.CONFIG_RETRY_TIMEOUT = 0
         dman._config_revision = 0
         dman._pending_configuration = {}
         dman._applied_settings = {"Worker": old.dict(), "Consumer": old.dict()}
@@ -649,11 +655,100 @@ def test_manager_does_not_record_an_older_configuration_after_a_newer_one():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        DaemonUnavailable("not ready"),
+        DaemonOperationError("not ready", code="unavailable"),
+    ],
+)
+def test_configuration_waits_for_temporarily_unavailable_daemon(error):
+    from unittest.mock import AsyncMock
+
+    async def run():
+        dman = DMan.__new__(DMan)
+        dman.CONFIG_RETRY_TIMEOUT = 1
+        dman.CONFIG_RETRY_INTERVAL = 0.001
+        dman._config_revision = 0
+        dman._pending_configuration = {}
+        dman._applied_settings = {}
+        dman.endpoints = {"Bot": "unused", "Service": "unused"}
+        dman.request = AsyncMock(side_effect=[error, {"revision": 1}])
+        settings = {"worker": {"value": 2}}
+        assert await dman.configure(settings) == {}
+        assert dman._applied_settings["Service"] == settings
+        assert not dman._pending_configuration
+        assert dman.request.await_count == 2
+
+    asyncio.run(run())
+
+
+def test_retry_retains_unacknowledged_configuration_and_clears_resolved_failure():
+    from unittest.mock import AsyncMock
+
+    async def run():
+        dman = DMan.__new__(DMan)
+        settings = {"worker": {"value": 2}}
+        dman._pending_configuration = {"Service": (settings, 2)}
+        dman._startup_configuration_failures = {"Service": "unavailable"}
+        dman._applied_settings = {}
+        dman.request = AsyncMock(return_value={"revision": 1})
+        await dman.retry_configuration()
+        assert "Service" in dman._pending_configuration
+        assert "Service" in dman._startup_configuration_failures
+        dman.request.return_value = {"revision": 2}
+        await dman.retry_configuration()
+        assert not dman._pending_configuration
+        assert not dman._startup_configuration_failures
+        assert dman._applied_settings["Service"] == settings
+
+    asyncio.run(run())
+
+
+def test_configuration_rejects_unacknowledged_revision():
+    from unittest.mock import AsyncMock
+
+    async def run():
+        dman = DMan.__new__(DMan)
+        dman._config_revision = 0
+        dman._pending_configuration = {}
+        dman._applied_settings = {}
+        dman.endpoints = {"Bot": "unused", "Service": "unused"}
+        dman.request = AsyncMock(return_value={"revision": 0})
+        settings = {"worker": {"value": 2}}
+        failures = await dman.configure(settings)
+        assert "Service" in failures
+        assert dman._pending_configuration["Service"] == (settings, 1)
+        assert "Service" not in dman._applied_settings
+
+    asyncio.run(run())
+
+
+def test_unavailable_configuration_is_reported_and_remains_pending():
+    from unittest.mock import AsyncMock
+
+    async def run():
+        dman = DMan.__new__(DMan)
+        dman.CONFIG_RETRY_TIMEOUT = 0
+        dman._config_revision = 0
+        dman._pending_configuration = {}
+        dman._applied_settings = {}
+        dman.endpoints = {"Bot": "unused", "Service": "unused"}
+        dman.request = AsyncMock(side_effect=DaemonUnavailable("not ready"))
+        settings = {"worker": {"value": 2}}
+        failures = await dman.configure(settings)
+        assert failures == {"Service": "not ready"}
+        assert dman._pending_configuration["Service"] == (settings, 1)
+
+    asyncio.run(run())
+
+
 def test_manager_does_not_write_owned_media_controls_before_ipc():
     from unittest.mock import AsyncMock
 
     async def run():
         dman = DMan.__new__(DMan)
+        dman.CONFIG_RETRY_TIMEOUT = 0
         dman.uns = SimpleNamespace(
             web_fps=20, web_height=480, obs_fps=30, obs_height=720
         )
