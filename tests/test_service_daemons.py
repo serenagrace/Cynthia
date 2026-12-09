@@ -376,6 +376,62 @@ def test_unready_service_with_startup_report_notifies_owner(tmp_path):
     asyncio.run(run())
 
 
+def test_unready_service_without_startup_report_notifies_owner(tmp_path):
+    from unittest.mock import AsyncMock
+
+    async def run():
+        dman = DMan.__new__(DMan)
+        dman.SERVICE_READY_TIMEOUT = 0.01
+        dman._DMan__loaded_daemons = Namespace({"EchoDaemon": EchoDaemon})
+        dman.endpoints = {"Bot": str(tmp_path / "bot.sock"), "EchoDaemon": "unused"}
+        dman.context = SimpleNamespace(config=Namespace({}))
+        dman.request = AsyncMock(side_effect=DaemonUnavailable("unavailable"))
+        dman.configure = AsyncMock(return_value={"EchoDaemon": "sensitive details"})
+        try:
+            await dman.start_services()
+            event = dman._events.get_nowait()
+            assert event["source"] == "EchoDaemon"
+            assert "services are unavailable" in event["text"]
+            assert dman._startup_configuration_failures == {
+                "EchoDaemon": "sensitive details"
+            }
+        finally:
+            await dman._event_server.close()
+
+    asyncio.run(run())
+
+
+def test_service_configuration_serializes_revisions():
+    from cynthia.daemons.service import ServiceDaemon
+    from cynthia.utils.config import Config
+
+    async def run():
+        daemon = ServiceDaemon.__new__(ServiceDaemon)
+        daemon.ns = SimpleNamespace(config_revision=0)
+        daemon.context = SimpleNamespace(config=Config({"worker": {"value": 0}}))
+        entered, release = asyncio.Event(), asyncio.Event()
+        observed = []
+
+        async def configured():
+            if daemon.context.config.get("worker.value") == 1:
+                entered.set()
+                await release.wait()
+            observed.append(daemon.context.config.get("worker.value"))
+
+        daemon.configured = configured
+        first = asyncio.create_task(daemon.configure({"worker": {"value": 1}}, 1))
+        await entered.wait()
+        second = asyncio.create_task(daemon.configure({"worker": {"value": 2}}, 2))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(first, second)
+        assert observed == [1, 2]
+        assert daemon.context.config.get("worker.value") == 2
+        assert daemon.ns.config_revision == 2
+
+    asyncio.run(run())
+
+
 def test_daemon_submits_resolved_status_through_bot_ipc(tmp_path):
     import discord
 
@@ -562,6 +618,33 @@ def test_failed_configuration_is_resynced_and_declared_boot_settings_reported():
         await dman.retry_configuration()
         assert not dman._pending_configuration
         assert dman.request.await_args.kwargs["settings"] == new.dict()
+        assert dman._applied_settings["Service"] == new.dict()
+
+    asyncio.run(run())
+
+
+def test_manager_does_not_record_an_older_configuration_after_a_newer_one():
+    async def run():
+        dman = DMan.__new__(DMan)
+        dman._config_revision = 0
+        dman._pending_configuration = {}
+        dman._applied_settings = {}
+        dman.endpoints = {"Bot": "unused", "Service": "unused"}
+        first_entered, release = asyncio.Event(), asyncio.Event()
+
+        async def request(name, operation, *, revision, **kwargs):
+            if revision == 1:
+                first_entered.set()
+                await release.wait()
+            return {"revision": 2}
+
+        dman.request = request
+        first = asyncio.create_task(dman.configure({"worker": {"value": 1}}))
+        await first_entered.wait()
+        await dman.configure({"worker": {"value": 2}})
+        release.set()
+        await first
+        assert dman._applied_settings["Service"]["worker"]["value"] == 2
 
     asyncio.run(run())
 

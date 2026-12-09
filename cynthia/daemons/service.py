@@ -271,12 +271,15 @@ class ServiceDaemon(Daemon):
 
     async def configure(self, settings, revision=0):
         """Apply a complete configuration snapshot unless its revision is stale."""
-        if revision < getattr(self.ns, "config_revision", 0):
-            return {"revision": self.ns.config_revision}
-        self.context.config.replace(settings)
-        await self.configured()
-        self.ns.config_revision = revision
-        return {"revision": revision}
+        if not hasattr(self, "_service_config_lock"):
+            self._service_config_lock = asyncio.Lock()
+        async with self._service_config_lock:
+            if revision < getattr(self.ns, "config_revision", 0):
+                return {"revision": self.ns.config_revision}
+            self.context.config.replace(settings)
+            await self.configured()
+            self.ns.config_revision = revision
+            return {"revision": revision}
 
     async def configured(self):
         """Apply subclass-specific updates after a configuration replacement."""

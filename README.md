@@ -79,7 +79,11 @@ Owner-only `/plugin` commands add, list, inspect, enable, disable, check and sta
 plugins. Release checks run every 15 minutes; the same release is announced once
 per session. Only compatible stable release tags are offered, never untagged
 branch changes. Installation progress appears in the console, and startup reports
-new installations and loaded versions. Core releases have a separate staging
+new installations and loaded versions. The owner also receives alerts for
+plugin loading failures, services that do not become ready, and configuration
+that failed to apply or requires a restart. Configuration alerts name affected
+services without sending their configuration values; failed delivery is retried
+with the next plugin check. Core releases have a separate staging
 button. Staged installs/upgrades take effect on restart, not in the live bot.
 See [Plugins](docs/plugins.md) for commands, trust, pins and cleanup.
 

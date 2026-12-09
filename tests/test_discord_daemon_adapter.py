@@ -128,3 +128,30 @@ def test_configuration_result_reports_runtime_failure():
         assert await Bot.config_update_result(bot) == {"OBSDaemon": "unavailable"}
 
     asyncio.run(run())
+
+
+def test_config_failure_after_ready_triggers_owner_report(monkeypatch):
+    from unittest.mock import Mock
+
+    from cynthia.views import plugins
+
+    async def run():
+        report = AsyncMock()
+        monkeypatch.setattr(plugins, "report_plugins", report)
+        bot = SimpleNamespace(
+            _config_pending={"worker": {}},
+            dman=SimpleNamespace(
+                configure=AsyncMock(return_value={"Worker": "sensitive details"})
+            ),
+            plugins=object(),
+            is_ready=Mock(return_value=True),
+            _startup_config_errors_reported={"Worker"},
+        )
+        await Bot.apply_daemon_config(bot)
+        assert bot.dman._startup_configuration_failures == {
+            "Worker": "sensitive details"
+        }
+        assert bot._startup_config_errors_reported == set()
+        report.assert_awaited_once_with(bot, startup=False)
+
+    asyncio.run(run())

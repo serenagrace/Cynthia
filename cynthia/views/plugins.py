@@ -254,6 +254,15 @@ async def report_plugins(bot, *, startup=True, force=False, interaction=None):
         for name, reason in manager.errors.items()
         if force or (name, reason) not in seen_errors
     }
+    seen_config = getattr(bot, "_startup_config_errors_reported", None)
+    if seen_config is None:
+        seen_config = bot._startup_config_errors_reported = set()
+    startup_config = (
+        getattr(getattr(bot, "dman", None), "_startup_configuration_failures", {}) or {}
+    )
+    config_errors = [
+        name for name in startup_config if force or name not in seen_config
+    ]
     installed = [
         (name, manager.active[name].version)
         for name in getattr(manager, "installed", ())
@@ -261,6 +270,7 @@ async def report_plugins(bot, *, startup=True, force=False, interaction=None):
     ]
     if (
         not errors
+        and not config_errors
         and not offers
         and not installed
         and not core_offer
@@ -302,7 +312,9 @@ async def report_plugins(bot, *, startup=True, force=False, interaction=None):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         if errors:
-            lines = [f"**{name}**: {reason}" for name, reason in errors.items()]
+            lines = [
+                f"**{name}**: Failed to load; check the bot logs." for name in errors
+            ]
             for offset in range(0, len(lines), 10):
                 await send(
                     embed=error_embed(
@@ -312,6 +324,18 @@ async def report_plugins(bot, *, startup=True, force=False, interaction=None):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 seen_errors.update(list(errors.items())[offset : offset + 10])
+        for offset in range(0, len(config_errors), 20):
+            batch = config_errors[offset : offset + 20]
+            await send(
+                embed=error_embed(
+                    "Configuration failed to apply or requires a restart for: "
+                    + ", ".join(batch)
+                    + ". Check the bot logs for the current state.",
+                    title="Configuration failures",
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            seen_config.update(batch)
         if warnings:
             lines = [f"**{name}**: {reason}" for name, reason in warnings.items()]
             for offset in range(0, len(lines), 10):

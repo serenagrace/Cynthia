@@ -362,6 +362,8 @@ class DMan:
 
     async def start_services(self):
         """Open the Discord event endpoint and wait for service readiness."""
+        if not hasattr(self, "_startup_configuration_failures"):
+            self._startup_configuration_failures = {}
         self._events = asyncio.Queue(maxsize=100)
         path = Path(self.endpoints["Bot"])
         path.unlink(missing_ok=True)
@@ -406,14 +408,18 @@ class DMan:
                 await asyncio.gather(*(wait_ready(name) for name in service_names)),
             )
         )
+        for name, ready in readiness.items():
+            if not ready:
+                await self._notify_event(
+                    name,
+                    f"{name} did not become ready; its services are unavailable.",
+                    alert=True,
+                )
         for name, daemon in self.loaded_daemons.items():
             operation = getattr(daemon, "STARTUP_REPORT_OPERATION", None)
             if not operation or name not in self.endpoints:
                 continue
             if not readiness.get(name, False):
-                await self._notify_event(
-                    name, f"{name} did not become ready; its services are unavailable."
-                )
                 continue
             try:
                 report = await self.request(name, operation, timeout=5)
@@ -425,7 +431,9 @@ class DMan:
                 await self._notify_event(
                     name, f"Could not obtain the startup report from {name}."
                 )
-        await self.configure(self.context.config.dict())
+        failures = await self.configure(self.context.config.dict())
+        if isinstance(failures, dict):
+            self._startup_configuration_failures.update(failures)
 
     async def _notify_event(self, source, text, alert=False):
         if (
@@ -590,14 +598,18 @@ class DMan:
                 result = await self.request(
                     name, "configure", settings=settings, revision=revision, timeout=10
                 )
+                if getattr(self, "_applied_revisions", {}).get(name, 0) > revision:
+                    return
                 if (result or {}).get("restart_required"):
                     failures[name] = "restart required to apply boot-time settings."
                 else:
-                    self._applied_settings[name] = settings
+                    self._record_configuration(name, settings, revision, result)
                 pending = self._pending_configuration.get(name)
                 if pending is None or pending[1] <= revision:
                     self._pending_configuration.pop(name, None)
             except Exception as exc:
+                if getattr(self, "_applied_revisions", {}).get(name, 0) > revision:
+                    return
                 failures[name] = str(exc)
                 pending = self._pending_configuration.get(name)
                 if pending is None or pending[1] <= revision:
@@ -613,19 +625,36 @@ class DMan:
         )
         return failures
 
+    def _record_configuration(self, name, settings, revision, result):
+        acknowledged = (result or {}).get("revision", revision)
+        if acknowledged != revision:
+            return
+        if not hasattr(self, "_applied_revisions"):
+            self._applied_revisions = {}
+        if revision >= self._applied_revisions.get(name, 0):
+            self._applied_settings[name] = settings
+            self._applied_revisions[name] = revision
+
     async def retry_configuration(self):
         """Resync startup or failed snapshots after a peer becomes available."""
         for name, (settings, revision) in list(self._pending_configuration.items()):
             if name in getattr(self, "_intentional_stops", set()):
                 continue
             try:
-                await self.request(
+                result = await self.request(
                     name, "configure", settings=settings, revision=revision, timeout=10
                 )
             except Exception:
                 continue
             if self._pending_configuration.get(name, (None, None))[1] == revision:
                 self._pending_configuration.pop(name, None)
+                if (result or {}).get("restart_required"):
+                    failures = getattr(self, "_startup_configuration_failures", None)
+                    if failures is None:
+                        failures = self._startup_configuration_failures = {}
+                    failures[name] = "restart required to apply boot-time settings."
+                else:
+                    self._record_configuration(name, settings, revision, result)
 
     def clear_daemons(self):
         """Reset discovered daemon classes while retaining modules for reload."""
