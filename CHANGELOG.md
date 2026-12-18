@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.2.0
+
+### Fixed
+- Keep background plugin update-check failures separate from loading errors.
+  Background failures no longer alert the owner; explicit update commands
+  report failures without implying that running plugins stopped.
+
 ## 2.0.0
 
 ### Changed

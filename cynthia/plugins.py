@@ -1201,12 +1201,6 @@ class PluginManager:
             self.releases = scan.releases
             self.release_times = scan.release_times
             self._release_commits = scan._release_commits
-            self.errors = {
-                name: reason
-                for name, reason in self.errors.items()
-                if self._poll_errors.get(name) != reason
-            }
-            self.errors.update(scan.errors)
             self._poll_errors = scan.errors
             self.incompatible = scan.incompatible
             from cynthia.core_updates import poll_core

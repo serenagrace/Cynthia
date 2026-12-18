@@ -177,7 +177,11 @@ async def plugin_refresh(interaction: discord.Interaction):
     """Check release candidates and offer staging controls without installing."""
     if await _plugin_action(interaction, interaction.client.plugins.poll):
         await report_plugins(
-            interaction.client, startup=False, force=True, interaction=interaction
+            interaction.client,
+            startup=False,
+            force=True,
+            interaction=interaction,
+            include_update_errors=True,
         )
 
 
@@ -207,6 +211,11 @@ async def plugin_update(interaction: discord.Interaction, plugin: str):
     def stage():
         commit = manager.updates.get(plugin)
         if commit is None:
+            if plugin in getattr(manager, "_poll_errors", {}):
+                raise PluginError(
+                    "The update check failed for this plugin. "
+                    "Running plugins are unchanged. Retry /plugin updates."
+                )
             raise PluginError("No available release. Run /plugin updates first.")
         manager.stage_update(plugin, commit)
 
