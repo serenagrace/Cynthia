@@ -620,6 +620,62 @@ def test_update_missing_offer_and_poll_failure_are_reported():
     asyncio.run(run())
 
 
+def test_background_fetch_failures_are_silent_but_manual_updates_report_them():
+    async def run():
+        bot, owner = runtime()
+        bot.plugins.updates = {}
+        bot.plugins._poll_errors = {"new": "git failed (exit status 128)."}
+        await ui.report_plugins(bot)
+        await ui.report_plugins(bot, startup=False)
+        await ui.report_plugins(
+            bot, startup=False, force=True, include_update_errors=True
+        )
+        owner.send.assert_not_awaited()
+
+        unrelated = interaction(bot)
+        await ui.report_plugins(bot, startup=False, interaction=unrelated)
+        assert all(
+            call.kwargs["embed"].title != "Plugin update check failures"
+            for call in unrelated.followup.send.await_args_list
+        )
+
+        ctx = interaction(bot)
+        await status.plugin_refresh.callback(ctx)
+        embeds = [call.kwargs["embed"] for call in ctx.followup.send.await_args_list]
+        assert any(embed.title == "Plugin update check failures" for embed in embeds)
+        assert all(embed.title != "Plugin loading errors" for embed in embeds)
+        failure = next(
+            embed for embed in embeds if embed.title == "Plugin update check failures"
+        )
+        assert "new" in failure.description
+        assert "running plugins are unchanged" in failure.description.lower()
+        owner.send.assert_not_awaited()
+
+        ctx = interaction(bot)
+        await status.plugin_update.callback(ctx, "new")
+        text = ctx.followup.send.await_args.kwargs["embed"].description
+        assert "update check failed" in text.lower()
+        bot.plugins.stage_update.assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_background_load_errors_still_report_without_fetch_failures():
+    async def run():
+        bot, owner = runtime()
+        bot.plugins.updates = {}
+        bot.plugins.errors = {"broken": "Could not load plugin."}
+        bot.plugins._poll_errors = {"new": "git failed (exit status 128)."}
+        await ui.report_plugins(bot, startup=False)
+        owner.send.assert_awaited_once()
+        embed = owner.send.await_args.kwargs["embed"]
+        assert embed.title == "Plugin loading errors"
+        assert "broken" in embed.description
+        assert "**new**" not in embed.description
+
+    asyncio.run(run())
+
+
 def test_info_and_list_show_inactive_pending_install_and_settings():
     async def run():
         bot, _ = runtime()

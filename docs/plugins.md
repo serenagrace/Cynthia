@@ -220,6 +220,12 @@ files beneath running plugin code. Normal later starts reuse that installed
 commit, even if a newer upstream commit exists. An offline update check leaves
 an installed plugin usable.
 
+Failed background update checks do not send owner alerts and are kept separate
+from plugin loading errors. Explicit `/plugin updates` checks report failures
+in the command response; `/plugin update <plugin>` also reports if a failed check
+prevented an offer. Running plugins remain unchanged, and the next check retries.
+Actual startup and loading failures still generate owner alerts.
+
 Checks repeat every 15 minutes after Discord is ready. Plugin checks query remote
 release tags and fetch Git objects only when the selected release is not already
 cached; compatibility validation still runs on cached candidates. An automatic

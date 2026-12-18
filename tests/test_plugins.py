@@ -496,7 +496,8 @@ def test_poll_refuses_dependency_repository_conflicts(repositories):
     repositories.create("sample", requires=("other-owner/base",))
     manager = repositories.manager([("sample", None), ("base", None)])
     manager.poll()
-    assert "Conflicting repositories" in manager.errors["base"]
+    assert "Conflicting repositories" in manager._poll_errors["base"]
+    assert not manager.errors
     assert not manager.updates
     assert not repositories.installs
 
@@ -509,13 +510,45 @@ def test_live_poll_preserves_active_code_when_candidate_manifest_fails(repositor
     commit(remote, manifest().replace("api = 1", "api = 9"))
     manager.poll()
     assert "sample" in manager.active
-    assert "sample" in manager.errors
+    assert "sample" in manager._poll_errors
+    assert not manager.errors
     assert not manager.updates
     assert git(manager.root / "sample", "rev-parse", "HEAD") == current
     commit(remote, manifest() + "# repaired\n")
     manager.poll()
     assert not manager.errors
+    assert not manager._poll_errors
     assert "sample" in manager.updates
+
+
+def test_failed_fetch_preserves_load_errors_and_recovers(repositories):
+    repositories.create("sample")
+    manager = repositories.manager([("sample", None)])
+    manager.prepare()
+    active = dict(manager.active)
+    manager.errors["broken"] = "Could not load plugin."
+    run = manager._run
+
+    def failed_fetch(*args, **kwargs):
+        if "ls-remote" in args:
+            raise PluginError("git failed (exit status 128).")
+        return run(*args, **kwargs)
+
+    manager._run = failed_fetch
+    manager.poll()
+    assert manager.active == active
+    assert manager.errors == {"broken": "Could not load plugin."}
+    assert manager._poll_errors == {"sample": "git failed (exit status 128)."}
+    snapshot = manager._snapshot()
+    restored = PluginManager(manager.filename)
+    restored._restore(snapshot)
+    assert restored.errors == manager.errors
+    assert restored._poll_errors == manager._poll_errors
+    manager._run = run
+    manager.poll()
+    assert not manager._poll_errors
+    assert manager.errors == {"broken": "Could not load plugin."}
+    assert manager.active == active
 
 
 def test_initial_install_requires_a_tagged_release(repositories):

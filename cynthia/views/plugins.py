@@ -223,7 +223,9 @@ async def poll_plugins(bot):
             logger.exception("Could not check for plugin updates.")
 
 
-async def report_plugins(bot, *, startup=True, force=False, interaction=None):
+async def report_plugins(
+    bot, *, startup=True, force=False, interaction=None, include_update_errors=False
+):
     """Report startup results or current offers; automatic offers are session-unique."""
     manager = bot.plugins
     seen = getattr(bot, "_plugin_offers_reported", None)
@@ -254,6 +256,11 @@ async def report_plugins(bot, *, startup=True, force=False, interaction=None):
         for name, reason in manager.errors.items()
         if force or (name, reason) not in seen_errors
     }
+    update_errors = (
+        getattr(manager, "_poll_errors", {})
+        if interaction is not None and include_update_errors
+        else {}
+    )
     seen_config = getattr(bot, "_startup_config_errors_reported", None)
     if seen_config is None:
         seen_config = bot._startup_config_errors_reported = set()
@@ -306,7 +313,12 @@ async def report_plugins(bot, *, startup=True, force=False, interaction=None):
                     "Plugin refresh",
                     f"{len(manager.configured)} configured; "
                     f"{len(offers)} available; {pending} staged; {len(errors)} errors."
-                    "\nChecks only fetch candidates. Restart to apply staged changes."
+                    + (
+                        f"\n{len(update_errors)} update checks failed."
+                        if update_errors
+                        else ""
+                    )
+                    + "\nChecks only fetch candidates. Restart to apply staged changes."
                     + core_summary,
                 ),
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -324,6 +336,19 @@ async def report_plugins(bot, *, startup=True, force=False, interaction=None):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 seen_errors.update(list(errors.items())[offset : offset + 10])
+        if update_errors:
+            lines = [
+                f"**{name}**: Could not check for updates." for name in update_errors
+            ]
+            for offset in range(0, len(lines), 10):
+                await send(
+                    embed=error_embed(
+                        "\n".join(lines[offset : offset + 10])[:3800]
+                        + "\nRunning plugins are unchanged. Retry /plugin updates.",
+                        title="Plugin update check failures",
+                    ),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
         for offset in range(0, len(config_errors), 20):
             batch = config_errors[offset : offset + 20]
             await send(
