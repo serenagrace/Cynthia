@@ -483,6 +483,7 @@ on subsystem names in core:
 | --- | --- |
 | `AUTO_RESTART` | Opt in to bounded automatic process recovery; defaults off |
 | `RELOADABLE` | Opt in to explicit code reload; defaults off |
+| `DISPLAY_NAME` | Optional label for daemon status, dependency trees, and reload choices; IPC identifiers remain unchanged |
 | `MONITOR_HEARTBEAT` | Check the shared `heartbeat` timestamp for stalls |
 | `STOP_BEFORE` | Names of optional peers that must remain alive until this worker stops |
 | `HOT_CONFIG_KEYS` | Own-section keys that do not require a non-IPC worker restart |

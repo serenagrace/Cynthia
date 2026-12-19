@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.1
+
+### Fixed
+- Honor plugin-defined daemon display labels without changing IPC identifiers.
+
 ## 2.2.0
 
 ### Fixed

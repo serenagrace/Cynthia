@@ -9,6 +9,7 @@ from cynthia.bot.applications.daemons import (
     daemon_status,
     dependency_lines,
     loaded_daemons,
+    reload_daemon_choices,
 )
 from cynthia.utils.ipc import DaemonUnavailable
 
@@ -109,6 +110,29 @@ def test_status_displays_plugin_defined_flags_and_declared_text_only():
     assert "Custom flag: Yes" in field.value
     assert "Implementation: example" in field.value
     assert "private" not in field.value
+
+
+def test_plugin_display_label_preserves_daemon_identity():
+    cls = SimpleNamespace(
+        DISPLAY_NAME="Friendly worker", IPC_SERVICE=True, RELOADABLE=True
+    )
+    instance = SimpleNamespace(process=SimpleNamespace(is_alive=lambda: True, pid=1))
+    interaction = _interaction({"WorkerID": cls}, {"WorkerID": instance})
+
+    async def run():
+        await daemon_status.callback(interaction)
+        field = interaction.followup.send.await_args.kwargs["embeds"][0].fields[0]
+        assert field.name == "Friendly worker"
+        interaction.client.dman.request.assert_awaited_once_with(
+            "WorkerID", "status", timeout=2
+        )
+        choices = await reload_daemon_choices(interaction, "friendly")
+        assert [(choice.name, choice.value) for choice in choices] == [
+            ("Friendly worker", "WorkerID")
+        ]
+        assert dependency_lines({"WorkerID": cls}) == ["Friendly worker"]
+
+    asyncio.run(run())
 
 
 def test_dependency_tree_preserves_shared_and_missing_edges_and_handles_cycles():
