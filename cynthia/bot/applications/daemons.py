@@ -27,6 +27,12 @@ def embed_pages(embeds):
     return pages
 
 
+def daemon_label(name, cls):
+    """Use a plugin's display label without changing its daemon identifier."""
+    label = getattr(cls, "DISPLAY_NAME", None)
+    return label if isinstance(label, str) and label else name
+
+
 def dependency_lines(loaded):
     """Show dependencies once, retaining shared edges and malformed-graph hints."""
     required = {
@@ -38,7 +44,7 @@ def dependency_lines(loaded):
     lines, expanded = [], set()
 
     def visit(name, prefix="", branch="", ancestors=(), optional=False):
-        label = name
+        label = daemon_label(name, loaded.get(name))
         if name not in loaded:
             lines.append(f"{prefix}{branch}{label} [missing]")
             return
@@ -160,7 +166,12 @@ async def daemon_status(interaction: discord.Interaction):
             "Daemon Status",
             f"**{len(loaded)} loaded** - **{len(running)} managed**",
             fields=[
-                (name[:100], detail, False) for name, detail in rows[index : index + 15]
+                (
+                    daemon_label(name, loaded.get(name, type(running.get(name))))[:100],
+                    detail,
+                    False,
+                )
+                for name, detail in rows[index : index + 15]
             ],
         )
         embed.set_footer(
@@ -191,9 +202,13 @@ async def reload_daemon(interaction: discord.Interaction, daemon: str):
 @reload_daemon.autocomplete("daemon")
 async def reload_daemon_choices(interaction: discord.Interaction, current: str):
     return [
-        app_commands.Choice(name=name, value=name)
+        app_commands.Choice(name=daemon_label(name, cls)[:100], value=name)
         for name, cls in interaction.client.dman.loaded_daemons.items()
-        if getattr(cls, "RELOADABLE", False) and current.casefold() in name.casefold()
+        if getattr(cls, "RELOADABLE", False)
+        and (
+            current.casefold() in name.casefold()
+            or current.casefold() in daemon_label(name, cls).casefold()
+        )
     ][:25]
 
 
