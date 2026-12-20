@@ -1,26 +1,20 @@
 # Discord cogs
 
-Cogs are event-driven Discord extensions in `cynthia/bot/cogs/`. `Bot` walks
-this tree recursively, imports each module except package/underscore files,
-and calls its `async def setup(bot)` function. A cog's `cog_load`/`cog_unload`
-hooks own its background tasks and listeners; unload should cancel and await
-tasks so reload and bot shutdown do not leave duplicate workers.
+Cogs are event-driven extensions. Core discovers its cog modules recursively;
+plugins declare their own extensions. Each exposes `async setup(bot)`.
 
-The discovered core cog modules are listed below. Command registration is
-separate: slash-command modules live in
-[`applications/`](../applications/README.md). Shared command and cog
-conventions are in the [development guide](../../development.md).
+## Lifecycle
 
-| Module / cog | Responsibility |
-| --- | --- |
-| [`status.py` — `StatusCog`](status.md) | Presence, drive status files, and owner alerts. |
+Use `cog_load`/`cog_unload` to own listeners/tasks and cancel/await them on unload.
+Keep Discord adaptation here and subsystem clients in their owning service.
+Reuse bot configuration, permissions, storage, and status services.
 
-OBS, Twitch and LLM work is owned by [daemon packages](../daemons/README.md).
-The bot retains Discord authorization, interaction formatting, owner-message
-delivery and a bounded owner-conversation adapter. It does not execute those
-subsystems or sample the capture ring in bot-owned workers.
+## Related interfaces
 
-When adding a cog, keep one owner for each long-running task, cancel it during
-unload, and use `interaction.client`/`bot` services instead of constructing
-parallel database, stream, or controller clients. Add behavior-level tests in
-`tests/` rather than importing a cog solely to assert its class exists.
+[Applications](../applications/README.md) register slash commands separately.
+[Daemons](../daemons/README.md) own heavy work.
+[CyCV](../../plugins/cycv.md) supplies automatic hunt status;
+core retains manual status and generic Discord hosting.
+
+See [plugin development](../../plugin-development.md) and the
+[status reference](status.md). Test behavior and cleanup, not class existence.

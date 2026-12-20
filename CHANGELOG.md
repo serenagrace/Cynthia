@@ -34,7 +34,7 @@
 
 ### Upgrade
 - Back up the current environment and configuration. Configure and install
-  the required plugins before restarting. See [Plugins](docs/plugins.md) and
+  the required plugins before restarting. See [Plugins](docs/plugins/README.md) and
   [Operations](docs/operations.md) for plugin and service migration.
 
 ## 1.8.2–1.10.2
