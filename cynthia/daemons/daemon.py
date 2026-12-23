@@ -59,6 +59,8 @@ class Daemon:
     PERSISTED_STATE = ()
     IPC_SERVICE = False
     WORKER_IPC = False
+    WORKLOAD_NAME = None
+    SUSPENDABLE_WORKER = False
     CONFIG_SECTION = None
     REQUIRES = ()
     # Seconds the IPC supervisor waits for worker cleanup; keep below DMan's grace
@@ -70,6 +72,12 @@ class Daemon:
         self._manager = Manager()
         self.ns = self._manager.Namespace()
         self.ns.run = True
+        process_state = getattr(dman, "process_state", None)
+        self.ns.workload_suspended = bool(
+            self.WORKLOAD_NAME
+            and process_state is not None
+            and self.WORKLOAD_NAME in process_state.stopped
+        )
         self.uns = dman.uns
         self._pending_state = getattr(dman, "pending_state", {}).pop(
             type(self).__name__, {}
@@ -147,7 +155,8 @@ class Daemon:
                         pass
                     await asyncio.sleep(0.25)
         await self.initialize_control()
-        self._start_worker()
+        if not (self.SUSPENDABLE_WORKER and self.ns.workload_suspended):
+            self._start_worker()
         path = Path(self._endpoints[type(self).__name__])
         path.unlink(missing_ok=True)
         from functools import partial
@@ -165,23 +174,42 @@ class Daemon:
                 "shutdown": self.request_shutdown,
             }
         )
+        if self.SUSPENDABLE_WORKER:
+            operations.update(
+                {
+                    "workload_status": self.workload_status,
+                    "suspend_workload": self.suspend_workload,
+                    "resume_workload": self.resume_workload,
+                }
+            )
         server = Server(str(path), operations)
         await server.start()
         self.ns.ipc_ready = True
         try:
             while self.ns.run:
                 self.ns.ipc_heartbeat = time.time()
-                if not self._worker_restarting and self._worker.done():
+                if (
+                    not self._worker_restarting
+                    and not (self.SUSPENDABLE_WORKER and self.ns.workload_suspended)
+                    and self._worker is not None
+                    and self._worker.done()
+                ):
                     await self._worker
                     raise RuntimeError("Daemon worker exited unexpectedly.")
                 await asyncio.sleep(0.1)
         finally:
             self.ns.ipc_ready = False
-            self._worker_stop.set()
+            if self._worker is not None:
+                self._worker_stop.set()
+                try:
+                    await self.worker_stopping()
+                except Exception:
+                    logging.getLogger(__name__).exception("Worker cleanup failed.")
             await server.close()
             try:
-                async with asyncio.timeout(self.WORKER_STOP_SECONDS):
-                    await asyncio.shield(self._worker)
+                if self._worker is not None:
+                    async with asyncio.timeout(self.WORKER_STOP_SECONDS):
+                        await asyncio.shield(self._worker)
             except TimeoutError:
                 logging.getLogger(__name__).error(
                     "%s worker did not finish within %ss; manager must reap it.",
@@ -196,12 +224,17 @@ class Daemon:
                 notices.cancel()
                 await asyncio.gather(notices, return_exceptions=True)
                 path.unlink(missing_ok=True)
-                self.ns.done = self._worker.done()
+                self.ns.done = self._worker is None or self._worker.done()
 
     async def _dispatch_worker(self, handler, **arguments):
         from cynthia.utils.ipc import DaemonUnavailable
 
-        if self._worker_restarting or self._worker.done() or not self.ns.run:
+        if (
+            self._worker_restarting
+            or self._worker is None
+            or self._worker.done()
+            or not self.ns.run
+        ):
             raise DaemonUnavailable("Daemon worker is not accepting operations.")
         return await handler(**arguments)
 
@@ -254,10 +287,20 @@ class Daemon:
     async def shutdown_control(self):
         """Close any child-owned command resources."""
 
+    async def worker_stopping(self):
+        """Release worker-owned resources after its stop signal is set."""
+
     async def worker_ready(self):
         return {
             "ready": bool(
-                self.ns.run and not self._worker_restarting and not self._worker.done()
+                self.ns.run
+                and not self._worker_restarting
+                and (
+                    self.SUSPENDABLE_WORKER
+                    and self.ns.workload_suspended
+                    or self._worker is not None
+                    and not self._worker.done()
+                )
             ),
             "daemon": type(self).__name__,
         }
@@ -268,7 +311,7 @@ class Daemon:
 
     async def worker_status(self):
         return {
-            "worker_running": not self._worker.done(),
+            "worker_running": self._worker is not None and not self._worker.done(),
             "restarting": self._worker_restarting,
             "configuration_pending": bool(
                 getattr(self.ns, "configuration_pending", False)
@@ -306,9 +349,12 @@ class Daemon:
         from cynthia.utils.ipc import DaemonUnavailable
 
         async with self._restart_lock:
+            if self.SUSPENDABLE_WORKER and self.ns.workload_suspended:
+                return {"restarted": False}
             self._worker_restarting = True
             self._worker_stop.set()
             try:
+                await self.worker_stopping()
                 async with asyncio.timeout(5):
                     await asyncio.shield(self._worker)
                 self._start_worker()
@@ -324,6 +370,49 @@ class Daemon:
                 ) from exc
             finally:
                 self._worker_restarting = False
+
+    async def workload_status(self):
+        return {
+            "suspended": bool(self.ns.workload_suspended),
+            "running": self._worker is not None and not self._worker.done(),
+        }
+
+    async def suspend_workload(self):
+        from cynthia.utils.ipc import DaemonUnavailable
+
+        async with self._restart_lock:
+            if self.ns.workload_suspended and (
+                self._worker is None or self._worker.done()
+            ):
+                return {"suspended": True}
+            self._worker_restarting = True
+            self.ns.workload_suspended = True
+            try:
+                if self._worker is not None:
+                    self._worker_stop.set()
+                    await self.worker_stopping()
+                    async with asyncio.timeout(self.WORKER_STOP_SECONDS):
+                        await asyncio.shield(self._worker)
+                    self._worker = None
+                return {"suspended": True}
+            except BaseException as exc:
+                self.ns.restart_required = True
+                self.ns.run = False
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise DaemonUnavailable(
+                    "Worker suspension failed; its outcome is uncertain."
+                ) from exc
+            finally:
+                self._worker_restarting = False
+
+    async def resume_workload(self):
+        async with self._restart_lock:
+            if not self.ns.workload_suspended:
+                return {"suspended": False}
+            self._start_worker()
+            self.ns.workload_suspended = False
+            return {"suspended": False}
 
     def snapshot_state(self):
         """Return the persisted namespace attributes of a running daemon."""

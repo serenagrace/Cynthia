@@ -48,7 +48,7 @@ and clips, and [OBS](plugins/cynthia-obs.md) for output safeguards.
 
 ## Editing and persistence
 
-Owner `/cget`, `/cset`, and `/cappend` use dotted keys and safe YAML values.
+Owner `/config get`, `/config set`, and `/config append` use dotted keys and safe YAML values.
 Quote strings that resemble booleans or numbers. `force:true` permits new keys.
 Permission rules combine global/guild contexts; matching denies override allows.
 The owner is not automatically included in `allowed_commands`.

@@ -5,6 +5,8 @@ from discord import app_commands
 
 from cynthia.utils.auth import is_owner
 
+app = app_commands.Group(name="app", description="Manage application commands.")
+
 
 @app_commands.command()
 @is_owner()
@@ -24,13 +26,14 @@ async def application_autocomplete(interaction: discord.Interaction, current: st
     ][:25]
 
 
-@app_commands.command()
+@app.command(name="reload")
 @app_commands.describe(module="Application module to reload")
 @app_commands.autocomplete(module=application_autocomplete)
-@app_commands.dm_only()
 @is_owner()
 async def reload_app(interaction: discord.Interaction, module: str):
     """Reload one application module and sync its commands."""
+    if interaction.guild is not None:
+        raise app_commands.CheckFailure("Use this command in a direct message.")
     await interaction.response.defer(thinking=True, ephemeral=True)
     errors = await interaction.client.reload_application(module)
     if errors:
@@ -41,4 +44,4 @@ async def reload_app(interaction: discord.Interaction, module: str):
     await interaction.followup.send(f"✅ Reloaded `{module}` and synced commands.")
 
 
-__application__ = [reload, reload_app]
+__application__ = [reload, app]

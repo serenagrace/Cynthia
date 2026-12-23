@@ -5,6 +5,8 @@ from discord import app_commands
 
 from cynthia.utils.auth import is_owner
 
+cog_group = app_commands.Group(name="cog", description="Manage bot cogs.")
+
 
 async def cog_autocomplete(interaction: discord.Interaction, current: str):
     """Suggest discovered cogs matching the user's query."""
@@ -16,13 +18,14 @@ async def cog_autocomplete(interaction: discord.Interaction, current: str):
     ][:25]
 
 
-@app_commands.command()
+@cog_group.command(name="reload")
 @app_commands.describe(cog="Cog to reload")
 @app_commands.autocomplete(cog=cog_autocomplete)
-@app_commands.dm_only()
 @is_owner()
 async def reload_cog(interaction: discord.Interaction, cog: str):
     """Reload one discovered cog and report the result privately."""
+    if interaction.guild is not None:
+        raise app_commands.CheckFailure("Use this command in a direct message.")
     await interaction.response.defer(thinking=True, ephemeral=True)
     error = await interaction.client.reload_cog(cog)
     if error:
@@ -33,4 +36,4 @@ async def reload_cog(interaction: discord.Interaction, cog: str):
     await interaction.followup.send(f"✅ Reloaded `{cog}`.")
 
 
-__application__ = [reload_cog]
+__application__ = [cog_group]

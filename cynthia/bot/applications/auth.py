@@ -20,6 +20,8 @@ SCOPE_CHOICES = [
 
 NO_PINGS = discord.AllowedMentions.none()
 
+perms = app_commands.Group(name="perms", description="View and edit permission rules.")
+
 
 async def reply(interaction: discord.Interaction, content=None, **kwargs):
     """Send an ephemeral reply without allowing mention notifications."""
@@ -100,7 +102,7 @@ def target_parts(target):
     return "u", target.id
 
 
-@app_commands.command()
+@perms.command(name="view")
 @app_commands.describe(scope="Which permissions to show (global is bot owner only)")
 @app_commands.choices(scope=SCOPE_CHOICES)
 async def perms_view(
@@ -143,7 +145,7 @@ async def perms_view(
     await reply(interaction, embed=embed)
 
 
-@app_commands.command()
+@perms.command(name="grant")
 @app_commands.describe(
     perm="Permission to grant",
     target="User or role to grant it to",
@@ -164,7 +166,7 @@ async def perms_grant(
     )
 
 
-@app_commands.command()
+@perms.command(name="revoke")
 @app_commands.describe(
     perm="Permission to remove",
     target="User or role to remove it from",
@@ -247,7 +249,37 @@ perms_revoke.autocomplete("perm")(permission_autocomplete)
 
 def command_names(interaction: discord.Interaction) -> list[str]:
     """Return sorted names of commands registered in the bot's tree."""
-    return sorted(c.name for c in interaction.client.tree.get_commands())
+    names = []
+
+    def collect(command):
+        names.append(getattr(command, "qualified_name", command.name))
+        if isinstance(command, app_commands.Group):
+            for child in command.commands:
+                collect(child)
+
+    for command in interaction.client.tree.get_commands():
+        collect(command)
+    return sorted(names)
+
+
+def command_legacy_name(interaction, name):
+    """Return a grouped command's previous permission name, when declared."""
+    parts = name.split()
+    if not parts:
+        return None
+    command = interaction.client.tree.get_command(parts[0])
+    for part in parts[1:]:
+        if not isinstance(command, app_commands.Group):
+            return None
+        command = command.get_command(part)
+    return getattr(getattr(command, "callback", None), "__legacy_command_name__", None)
+
+
+def command_legacy_names(interaction, name):
+    legacy = command_legacy_name(interaction, name)
+    if isinstance(legacy, str):
+        return (legacy,)
+    return legacy or ()
 
 
 async def allow_autocomplete(interaction: discord.Interaction, current: str):
@@ -260,7 +292,11 @@ async def allow_autocomplete(interaction: discord.Interaction, current: str):
     return [
         app_commands.Choice(name=n, value=n)
         for n in command_names(interaction)
-        if current.lower().lstrip("/") in n and n not in current_list
+        if current.lower().lstrip("/") in n
+        and n not in current_list
+        and not any(
+            legacy in current_list for legacy in command_legacy_names(interaction, n)
+        )
     ][:25]
 
 
@@ -270,14 +306,23 @@ async def disallow_autocomplete(interaction: discord.Interaction, current: str):
     if scope == "guild" and interaction.guild_id is None:
         return []
     key = "global" if scope == "global" else resolve_context(interaction, scope)
+    current_list = interaction.client.perms[key]["allowed_commands"]
+    names = set(current_list)
+    names.update(
+        name
+        for name in command_names(interaction)
+        if any(
+            legacy in current_list for legacy in command_legacy_names(interaction, name)
+        )
+    )
     return [
         app_commands.Choice(name=n, value=n)
-        for n in interaction.client.perms[key]["allowed_commands"]
+        for n in sorted(names)
         if current.lower().lstrip("/") in n
     ][:25]
 
 
-@app_commands.command()
+@perms.command(name="allow")
 @app_commands.describe(
     command="Command to allow",
     scope="Server (default) or global (bot owner only)",
@@ -292,7 +337,7 @@ async def command_allow(
     await edit_command(interaction, command, scope, allow=True)
 
 
-@app_commands.command()
+@perms.command(name="disallow")
 @app_commands.describe(
     command="Command to disallow",
     scope="Server (default) or global (bot owner only)",
@@ -326,7 +371,15 @@ async def edit_command(interaction, command, scope, *, allow):
         return await reply(
             interaction, "Use this in a server, or choose scope `global`."
         )
-    if allow and interaction.client.tree.get_command(command) is None:
+    parts = command.split()
+    registered = interaction.client.tree.get_command(parts[0]) if parts else None
+    for part in parts[1:]:
+        registered = (
+            registered.get_command(part)
+            if isinstance(registered, app_commands.Group)
+            else None
+        )
+    if allow and registered is None:
         return await reply(interaction, f"No command named `/{command}` exists.")
 
     loader = interaction.client.permsloader
@@ -340,6 +393,8 @@ async def edit_command(interaction, command, scope, *, allow):
         )
     else:
         changed = loader.disallow_command(context, command)
+        for legacy in command_legacy_names(interaction, command):
+            changed = loader.disallow_command(context, legacy) or changed
         message = (
             f"`/{command}` is no longer allowed {where}."
             if changed
@@ -352,10 +407,4 @@ async def edit_command(interaction, command, scope, *, allow):
     await reply(interaction, message)
 
 
-__application__ = [
-    perms_view,
-    perms_grant,
-    perms_revoke,
-    command_allow,
-    command_disallow,
-]
+__application__ = [perms]

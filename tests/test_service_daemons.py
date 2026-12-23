@@ -106,6 +106,52 @@ class ResourceWorker(Daemon):
         return {"worker": self.ns.received, "context": self.context.resources}
 
 
+class SuspendableWorker(WorkerEchoDaemon):
+    SUSPENDABLE_WORKER = True
+    WORKLOAD_NAME = "example"
+
+
+def test_suspended_worker_keeps_ipc_alive_and_resumes(tmp_path):
+    async def run():
+        with multiprocessing.Manager() as manager:
+            dman = _worker_manager(manager, tmp_path)
+            dman.process_state = SimpleNamespace(stopped={"example"})
+            dman.endpoints["SuspendableWorker"] = str(tmp_path / "suspend.sock")
+            daemon = SuspendableWorker(dman)
+            client = Client(dman.endpoints)
+            try:
+                await _wait_worker(client, "SuspendableWorker")
+                assert await client.request("SuspendableWorker", "workload_status") == {
+                    "suspended": True,
+                    "running": False,
+                }
+                assert await client.request("SuspendableWorker", "resume_workload") == {
+                    "suspended": False
+                }
+                async with asyncio.timeout(5):
+                    while getattr(daemon.ns, "generation", 0) < 1:
+                        await asyncio.sleep(0.01)
+                assert (await client.request("SuspendableWorker", "echo", value=7))[
+                    "value"
+                ] == 7
+                assert await client.request(
+                    "SuspendableWorker", "suspend_workload"
+                ) == {"suspended": True}
+                assert daemon.process.is_alive()
+                assert await client.request(
+                    "SuspendableWorker", "suspend_workload"
+                ) == {"suspended": True}
+            finally:
+                daemon.ns.run = False
+                daemon.process.join(5)
+                if daemon.process.is_alive():
+                    daemon.process.terminate()
+                    daemon.process.join(5)
+                daemon.close()
+
+    asyncio.run(run())
+
+
 def test_worker_receives_selected_resources_and_context_snapshot(tmp_path):
     async def run():
         with multiprocessing.Manager() as manager:

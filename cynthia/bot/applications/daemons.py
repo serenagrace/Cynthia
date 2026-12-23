@@ -184,12 +184,13 @@ async def daemon_status(interaction: discord.Interaction):
         await interaction.followup.send(embeds=page, ephemeral=True)
 
 
-@app_commands.command()
+@daemon.command(name="reload")
 @app_commands.describe(daemon="Daemon to reload")
-@app_commands.dm_only()
 @is_owner()
 async def reload_daemon(interaction: discord.Interaction, daemon: str):
     """Reload a selected daemon and report errors to the owner."""
+    if interaction.guild is not None:
+        raise app_commands.CheckFailure("Use this command in a direct message.")
     await interaction.response.defer(thinking=True, ephemeral=True)
     try:
         await interaction.client.dman.reload_daemon(daemon)
@@ -212,4 +213,4 @@ async def reload_daemon_choices(interaction: discord.Interaction, current: str):
     ][:25]
 
 
-__application__ = [daemon, reload_daemon]
+__application__ = [daemon]

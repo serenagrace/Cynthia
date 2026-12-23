@@ -7,10 +7,15 @@ from discord import app_commands
 
 from cynthia.utils.auth import drive_permission
 
+drive = app_commands.Group(
+    name="drive",
+    description="Upload and download drive files.",
+    default_permissions=discord.Permissions(administrator=True),
+)
 
-@app_commands.command()
+
+@drive.command(name="upload")
 @drive_permission()
-@app_commands.default_permissions(administrator=True)
 async def upload(
     interaction: discord.Interaction,
     filename: Optional[str],
@@ -61,9 +66,8 @@ async def upload_context_menu(
     await interaction.followup.send(f"Attachment saved to {save_path.name}.")
 
 
-@app_commands.command()
+@drive.command(name="download")
 @drive_permission()
-@app_commands.default_permissions(administrator=True)
 async def download(interaction: discord.Interaction, filename: str):
     """Send a file from the configured drive to the interaction."""
     await interaction.response.defer()
@@ -80,4 +84,4 @@ async def download(interaction: discord.Interaction, filename: str):
         await interaction.followup.send(f"Failed to download file: {e}")
 
 
-__application__ = [upload, download, upload_context_menu]
+__application__ = [drive, upload_context_menu]

@@ -44,6 +44,10 @@ host access; `bin/run.sh` adds `sudo` and a restart loop.
 **When do updates apply?** Approved stable plugin/core updates are staged for
 startup, not loaded into the running bot. Plugins are trusted code, not sandboxed.
 
+**How do I control managed processes?** Owners can use `/process status`,
+`/process start`, and `/process stop`. Intentional stops persist across restarts.
+See [process controls](docs/discord-features.md) for safety limits.
+
 **Where does data go?** Persistent state uses the configured drive. Keep tokens,
 cookies, and passphrases in the working directory, gitignored and private.
 

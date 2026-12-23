@@ -10,6 +10,12 @@ from discord import app_commands
 from cynthia.utils.auth import is_owner
 from cynthia.utils.config import Config, canonical_key
 
+config = app_commands.Group(
+    name="config",
+    description="Manage runtime configuration.",
+    default_permissions=discord.Permissions(administrator=True),
+)
+
 
 def _redact(value, key="", sensitive=()):
     name = key.lower().split(".")[-1]
@@ -95,8 +101,7 @@ async def _confirm_update(interaction):
     )
 
 
-@app_commands.command()
-@app_commands.default_permissions(administrator=True)
+@config.command(name="get")
 @is_owner()
 async def cget(interaction: discord.Interaction, key: str):
     """Show the current value for a configuration key."""
@@ -117,9 +122,8 @@ async def cget(interaction: discord.Interaction, key: str):
         )
 
 
-@app_commands.command()
+@config.command(name="set")
 @app_commands.rename(val="value")
-@app_commands.default_permissions(administrator=True)
 @is_owner()
 async def cset(
     interaction: discord.Interaction,
@@ -144,8 +148,7 @@ async def cset(
     await _confirm_update(interaction)
 
 
-@app_commands.command()
-@app_commands.default_permissions(administrator=True)
+@config.command(name="append")
 @is_owner()
 async def cappend(interaction: discord.Interaction, key: str, val: str):
     """Append a value to a configuration list."""
@@ -170,4 +173,4 @@ async def cappend(interaction: discord.Interaction, key: str, val: str):
         await _confirm_update(interaction)
 
 
-__application__ = [cset, cget, cappend]
+__application__ = [config]
