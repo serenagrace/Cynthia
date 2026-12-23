@@ -16,6 +16,8 @@ from cynthia.views.plugins import report_plugins
 DEFAULT_HOSTS = ["discord.com", "github.com", "google.com"]
 logger = logging.getLogger(__name__)
 plugin = OwnerGroup(name="plugin", description="Manage plugins for the next restart.")
+status_group = OwnerGroup(name="status", description="View and set bot status.")
+loaded = app_commands.Group(name="loaded", description="List loaded components.")
 
 
 @app_commands.command()
@@ -337,9 +339,8 @@ async def gather_results(client):
     return results
 
 
-@app_commands.command()
+@status_group.command(name="show")
 @is_owner()
-@app_commands.dm_only()
 async def status(interaction: discord.Interaction):
     """Show service health results to the bot owner."""
     await interaction.response.defer()
@@ -355,9 +356,9 @@ async def status(interaction: discord.Interaction):
     await interaction.followup.send(embed=embed)
 
 
-@app_commands.command()
-@nonglobal_command()
-@app_commands.default_permissions(administrator=True)
+@loaded.command(name="modules")
+@nonglobal_command("loaded_modules")
+@app_commands.checks.has_permissions(administrator=True)
 async def loaded_modules(interaction: discord.Interaction):
     """List application modules loaded by the command tree."""
     await interaction.client.messenger.send_list(
@@ -367,9 +368,9 @@ async def loaded_modules(interaction: discord.Interaction):
     )
 
 
-@app_commands.command()
-@nonglobal_command()
-@app_commands.default_permissions(administrator=True)
+@loaded.command(name="commands")
+@nonglobal_command("loaded_commands")
+@app_commands.checks.has_permissions(administrator=True)
 async def loaded_commands(interaction: discord.Interaction):
     """List application commands loaded by the command tree."""
     await interaction.client.messenger.send_list(
@@ -379,8 +380,7 @@ async def loaded_commands(interaction: discord.Interaction):
     )
 
 
-@app_commands.command()
-@app_commands.dm_only()
+@status_group.command(name="set")
 @is_owner()
 async def set_status(
     interaction: discord.Interaction,
@@ -393,8 +393,7 @@ async def set_status(
     await interaction.response.send_message("Bot status updated.", ephemeral=True)
 
 
-@app_commands.command()
-@app_commands.dm_only()
+@status_group.command(name="clear")
 @is_owner()
 async def clear_status(interaction: discord.Interaction):
     """Clear the bot's Discord status."""
@@ -402,12 +401,38 @@ async def clear_status(interaction: discord.Interaction):
     await interaction.response.send_message("Bot status cleared.", ephemeral=True)
 
 
+@loaded.command(name="plugins")
+@is_owner()
+async def loaded_plugins(interaction: discord.Interaction):
+    """List active plugins."""
+    names = sorted(getattr(interaction.client.plugins, "active", {}))
+    await interaction.client.messenger.send_list(
+        interaction, f"Loaded {len(names)} Plugins:", names
+    )
+
+
+@loaded.command(name="cogs")
+@is_owner()
+async def loaded_cogs(interaction: discord.Interaction):
+    """List loaded cogs."""
+    names = sorted(interaction.client.cogs)
+    await interaction.client.messenger.send_list(
+        interaction, f"Loaded {len(names)} Cogs:", names
+    )
+
+
+@loaded.command(name="daemons")
+@is_owner()
+async def loaded_daemons(interaction: discord.Interaction):
+    """Show loaded daemons and their dependency tree."""
+    from .daemons import loaded_daemons as daemon_command
+
+    await daemon_command.callback(interaction)
+
+
 __application__ = [
     about,
     plugin,
-    status,
-    loaded_modules,
-    loaded_commands,
-    set_status,
-    clear_status,
+    status_group,
+    loaded,
 ]

@@ -129,6 +129,47 @@ def test_stalled_daemons_monitors_opted_in_plugin_heartbeat():
     assert dman.stalled_daemons(1000.0) == ["PluginWorker"]
 
 
+def test_suspended_worker_skips_worker_heartbeat_but_not_ipc_heartbeat():
+    dman = DMan.__new__(DMan)
+    dman.resources = {}
+    process = Mock()
+    process.is_alive.return_value = True
+    plugin = type(
+        "PluginWorker",
+        (),
+        {"MONITOR_HEARTBEAT": True, "WORKER_IPC": True, "SUSPENDABLE_WORKER": True},
+    )()
+    plugin.process = process
+    plugin.ns = SimpleNamespace(
+        run=True, heartbeat=900.0, ipc_heartbeat=1000.0, workload_suspended=True
+    )
+    plugin.started_at = 0.0
+    dman._DMan__running_daemons = {"PluginWorker": plugin}
+    assert dman.stalled_daemons(1000.0) == []
+    plugin.ns.ipc_heartbeat = 900.0
+    assert dman.stalled_daemons(1000.0) == ["PluginWorker"]
+
+
+def test_initializing_worker_has_bounded_heartbeat_grace():
+    dman = DMan.__new__(DMan)
+    dman.resources = {}
+    process = Mock()
+    process.is_alive.return_value = True
+    plugin = type(
+        "PluginWorker", (), {"MONITOR_HEARTBEAT": True, "WORKER_STARTUP_SECONDS": 120}
+    )()
+    plugin.process = process
+    plugin.ns = SimpleNamespace(
+        run=True, heartbeat=900.0, worker_starting=True, worker_started_at=970.0
+    )
+    plugin.started_at = 0.0
+    dman._DMan__running_daemons = {"PluginWorker": plugin}
+    assert dman.stalled_daemons(1000.0) == []
+    assert dman.stalled_daemons(1100.0) == ["PluginWorker"]
+    plugin.ns.worker_starting = False
+    assert dman.stalled_daemons(1000.0) == ["PluginWorker"]
+
+
 def test_restart_daemon_carries_state_and_closes_manager():
     import asyncio
 

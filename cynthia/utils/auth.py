@@ -82,14 +82,29 @@ def require_command_allowed(interaction: discord.Interaction, command: str) -> b
     )
 
 
-def nonglobal_command():
+def nonglobal_command(legacy_name=None):
     """Restrict a command to servers where it is allowed."""
 
     async def predicate(interaction: discord.Interaction) -> bool:
         """Allow DMs or check the command's server-specific allowance."""
-        return require_command_allowed(interaction, interaction.command.name)
+        if legacy_name is None:
+            return require_command_allowed(interaction, interaction.command.name)
+        command = interaction.command.qualified_name
+        if interaction.guild is None or any(
+            interaction.client.perms_check(
+                interaction, perm="allowed_commands", command=name
+            )
+            for name in (command, legacy_name)
+        ):
+            return True
+        return _require(False, f"`/{command}` is not allowed in this server.")
 
-    return app_commands.check(predicate)
+    def decorate(func):
+        if legacy_name is not None:
+            func.__legacy_command_name__ = legacy_name
+        return app_commands.check(predicate)(func)
+
+    return decorate
 
 
 def button_requires_role(role_name):

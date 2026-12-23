@@ -1,92 +1,51 @@
 # Discord features
 
-This guide summarizes the non-streaming Discord features and their important
-prerequisites. Slash commands may be hidden unless they are allowed by
-`perms.yaml`; Discord application permissions and bot role permissions also
-apply.
+Commands require their provider, Cynthia's permission rules, and any Discord
+permissions. Use [configuration](configuration.md) when a command is missing.
 
 ## Music
 
-The optional [CyDJ plugin](https://github.com/serenagrace/cydj) provides
-`/music` for YouTube audio in the invoking user's voice channel. Install it
-through [Plugins](plugins.md) and add `music` to `allowed_commands` in the
-global or relevant guild context before using the group. Music is unavailable
-without CyDJ.
-
-| Command | Purpose |
-| --- | --- |
-| `/music play <query>` | Play or queue a search, video, playlist, or album. No query resumes paused playback. |
-| `/music search <query>` | Search and queue a match. |
-| `/music pause`, `/skip` | Pause or skip the current song. |
-| `/music stop` | Stop and clear the queue; remain in the voice channel. |
-| `/music queue` | Show the current item and next ten. |
-| `/music clear` | Clear upcoming items without stopping the current song. |
-| `/music pin <link> [query]` | Prefer a fixed link for matching searches. |
-| `/music pins`, `/unpin <number>` | List or remove this server's saved pins. |
-| `/music join`, `/leave` | Join the caller's channel or stop and leave. |
-
-Queues are per server and hold up to 100 songs. Playlists/albums are capped at
-50 items. Search ranking favors exact title/artist, YouTube Music results, and
-song-like lengths; it downranks covers, remixes, lives, and long mixes unless
-the query asks for them. Direct links load one video; live streams cannot be
-queued. Playback runs in the bot process because Discord voice connections
-cannot be shared with a daemon.
-
-Public videos need no login. Restricted videos and private playlists can use a
-Premium session's exported Netscape `cookies.txt` via `YTDL_COOKIES_FILE`.
-Do not commit cookies, and never enter a site password into the bot.
-Install FFmpeg and Opus for voice playback.
+[CyDJ](plugins/cydj.md) supplies `/music`. It needs FFmpeg/Opus, voice
+Connect/Speak, and `music` in the relevant `allowed_commands`.
+Queues are per guild and temporary; drive-backed pins persist.
 
 ## Permissions and server administration
 
-The permission loader merges global and per-guild rules. The configured owner
-is added to each permission list except `allowed_commands`; a guild context can
-allow or deny users, roles, or guilds. See
-[permission configuration](getting-started.md#configuration-and-permissions).
+Core supplies authorization/configuration tools, guild identity changes, and
+privileged lifecycle controls. Global and guild rules combine; the owner is not
+automatically in `allowed_commands`.
+Restrict host shell, reload, restart, and reboot controls to trusted administrators.
 
-The `/auth` commands inspect and update these permission lists. `/cset` and
-`/cget` inspect/change configuration; config-changing commands require
-appropriate admin access. `/set_server_nickname` and `/set_server_avatar`
-require Manage Server access and apply to the current server.
-
-`/shell` is a privileged host-side command, not a sandbox. Only grant its
-required access to trusted administrators. `/restart`, `/shutdown`, and
-`/reboot` are lifecycle controls; do not make them generally available.
-Commands for reloading application modules, cogs, and daemons are administrative
-maintenance controls. Daemon reload is restricted to the reloadable daemons
-supported by the manager.
+`/process status [target]`, `/process start target`, and `/process stop target`
+manage workloads declared by plugins. Only the owner can use them; some targets
+also require a DM. Stops are refused while a stream is live. An unknown stream
+state requires owner confirmation and another check. Intentional stops persist
+across restarts unless a fresh startup is requested; disabled configuration
+remains disabled. If a stop fails, attempted processes retain their stop intent;
+running processes not yet attempted retain their previous intent. Check status before retrying.
+Starting a process also checks its transitive dependencies and their stop intent.
+Managed OBS starts are blocked during a stop and output state is rechecked between
+stops. External OBS clients and service managers do not share that lock: they can
+still start output between checks. Do not start OBS output externally during
+process changes. Status reports a process running despite its stop intent; it is
+not automatically shut down.
 
 ## Member screening and moderation
 
-Member screening is provided by the optional CyMod plugin, not bundled with
-Cynthia. See [Plugins](plugins.md) for installation. Without CyMod, Cynthia
-does not screen or moderate joining members.
-
-With CyMod installed, when the bot has a role named `Bouncer`, its cog inspects
-new members, can post an interactive insight view in `user-insights`, and greets
-members that pass screening in `general-chat`. The cog may automatically kick
-or ban based on its fixed suspicion rules (including flagged spammer status,
-account age, digit-heavy names, default avatars, and whether the member
-rejoined). Confirm that this behavior and its role permissions fit the server
-before assigning `Bouncer`.
-
-The interactive insight view supports moderator review and actions. Its
-screens and automatic actions need the bot to have the necessary server and
-channel permissions. Not assigning a `Bouncer` role disables the screening
-listener's actions.
+[CyMod](plugins/cymod.md) screens members only with its `Bouncer` role.
+It can automatically kick/ban; review policy and role/channel permissions before
+enabling it. [CyLLM's](plugins/cyllm.md) reply filter is separate.
 
 ## Status, logs, and messaging
 
-- `/about` shows version/startup information.
-- Owner `/status` checks configured systemd services, network hosts, and drive
-  availability. Hostnames come from `STATUS_HOSTS`; see
-  [operations](operations.md#health-and-logs).
-- `/loaded_modules` and `/loaded_commands` report command registration state.
-- Owner `/set_status` and `/clear_status` manage the bot's custom status.
-- `allowed_commands` and the `privileged` permission gate selected message
-  responses and non-global commands.
-- Drive-backed Discord logs and `OnMessage` rules use `cynthia.db`; saved rules
-  load after the bot is ready and persist during cleanup.
+`/about`, `/status`, and module/command listings help diagnose startup and
+availability. Manual `/status set` remains in core; CyCV supplies automatic hunt
+status. Drive-backed logs can contain sensitive content.
 
-The CyCV plugin includes game-reference commands. `/pokemon` and
-`/ev` require a `pokemonDB_dataset.csv` dataset on the drive to return results.
+## Optional commands
+
+[CyCV](plugins/cycv.md) supplies `/show`, hunts, and game lookups;
+[Canalave](plugins/cylibrarian.md) supplies archive/review controls;
+[WireGuard](plugins/cynthia-wireguard.md) and [CyShock](plugins/cyshock.md)
+have their own access and safety requirements.
+See the [complete catalog](plugins/README.md), not an exhaustive command list here.

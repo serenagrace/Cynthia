@@ -4,10 +4,15 @@ import aiohttp
 import discord
 from discord import app_commands
 
+server = app_commands.Group(
+    name="server",
+    description="Manage the bot's server profile.",
+    guild_only=True,
+    default_permissions=discord.Permissions(manage_guild=True),
+)
 
-@app_commands.command()
-@app_commands.guild_only()
-@app_commands.default_permissions(manage_guild=True)
+
+@server.command(name="avatar")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def set_server_avatar(
     interaction: discord.Interaction, file: discord.Attachment = None, url: str = None
@@ -60,9 +65,7 @@ async def set_server_avatar(
         await interaction.followup.send(f"An unexpected error occurred: {e}")
 
 
-@app_commands.command()
-@app_commands.guild_only()
-@app_commands.default_permissions(manage_guild=True)
+@server.command(name="nickname")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def set_server_nickname(interaction: discord.Interaction, nickname: str = None):
     """Set the bot's nickname in the current server."""
@@ -74,4 +77,4 @@ async def set_server_nickname(interaction: discord.Interaction, nickname: str = 
     )
 
 
-__application__ = [set_server_avatar, set_server_nickname]
+__application__ = [server]

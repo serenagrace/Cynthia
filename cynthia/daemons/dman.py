@@ -22,6 +22,8 @@ from cynthia.utils.ipc import Client, DaemonOperationError, DaemonUnavailable, S
 from cynthia.utils.namespace import Namespace
 
 from .daemon import Daemon
+from .process_control import ProcessControl
+from .process_state import ProcessState
 from .service import ServiceDaemon
 
 logger = logging.getLogger(__name__)
@@ -30,7 +32,7 @@ logger.setLevel(logging.DEBUG)
 
 def _core_modules(directory):
     """Discover daemon modules, excluding the manager and base classes."""
-    excluded = {"dman", "daemon", "service"}
+    excluded = {"dman", "daemon", "service", "process_state", "process_control"}
     prefix = "cynthia.daemons."
     modules = []
     for info in pkgutil.iter_modules([str(directory)], prefix=prefix):
@@ -63,6 +65,7 @@ class DMan:
         """Create shared state, discover daemons, and start loaded daemons."""
         self.context = context
         self.drive = Drive(self.context.drive_path)
+        self.process_state = ProcessState(Path.cwd() / ".cynthia-process-state.json")
         self.__modules = list()
         self.__loaded_modules = list()
         self.__loaded_daemons = Namespace()
@@ -134,6 +137,7 @@ class DMan:
             if getattr(cls, "IPC_SERVICE", False):
                 self.endpoints[name] = str(Path(self._runtime.name) / f"{name}.sock")
         self._client = Client(self.endpoints)
+        self.process_control = ProcessControl(self)
         self.run_daemons()
 
     @property
@@ -355,6 +359,15 @@ class DMan:
         """Start all loaded daemons or only the named daemons."""
         for name in self._dependency_order(daemons):
             daemon = self.loaded_daemons[name]
+            policy = self.manager_policies.get(name)
+            if (
+                daemons is None
+                and getattr(policy, "PROCESS_STOP_DAEMON", False)
+                and getattr(policy, "PROCESS_TARGET", None)
+                in self.process_state.stopped
+            ):
+                self._intentional_stops.add(name)
+                continue
             if name not in self.__running_daemons:
                 self.__running_daemons[name] = daemon(self)
                 self.namespaces[name] = self.__running_daemons[name].ns
@@ -879,6 +892,15 @@ class DMan:
                 getattr(type(daemon), "MONITOR_HEARTBEAT", False)
                 and daemon.process.is_alive()
                 and daemon.ns.run
+                and not (
+                    getattr(type(daemon), "SUSPENDABLE_WORKER", False)
+                    and getattr(daemon.ns, "workload_suspended", False)
+                )
+                and not (
+                    getattr(daemon.ns, "worker_starting", False)
+                    and now - getattr(daemon.ns, "worker_started_at", 0)
+                    < getattr(type(daemon), "WORKER_STARTUP_SECONDS", 0)
+                )
             ):
                 beat = getattr(
                     daemon.ns, "heartbeat", getattr(daemon, "started_at", now)

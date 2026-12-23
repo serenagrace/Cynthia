@@ -28,6 +28,33 @@ def interaction(rowan=None):
 
 
 @pytest.mark.parametrize(
+    "action,fresh,clears",
+    [
+        ("restart", None, False),
+        ("restart", True, True),
+        ("shutdown", None, True),
+        ("shutdown", False, False),
+    ],
+)
+def test_lifecycle_fresh_resets_only_when_requested(monkeypatch, action, fresh, clears):
+    async def run():
+        ctx = interaction()
+        state = SimpleNamespace(reset=Mock())
+        ctx.client.dman = SimpleNamespace(process_state=state)
+        monkeypatch.setattr(control, "prepare_shutdown", AsyncMock())
+        monkeypatch.setattr(control, "prepare_restart", AsyncMock())
+        callback = getattr(control, action).callback
+        if fresh is None:
+            await callback(ctx)
+        else:
+            await callback(ctx, fresh=fresh)
+        assert state.reset.call_count == int(clears)
+        ctx.client.__aexit__.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
     "action,force", [("restart", False), ("reboot", False), ("reboot", True)]
 )
 @pytest.mark.parametrize("ack", [True, False])

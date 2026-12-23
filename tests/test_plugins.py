@@ -2004,7 +2004,7 @@ def test_plugin_command_collision_preserves_core_and_rolls_back_plugin(monkeypat
         async def first(interaction: discord.Interaction):
             pass
 
-        @app_commands.command(name="set_status")
+        @app_commands.command(name="status")
         async def duplicate(interaction: discord.Interaction):
             pass
 
@@ -2027,7 +2027,7 @@ def test_plugin_command_collision_preserves_core_and_rolls_back_plugin(monkeypat
         try:
             _, errors = await tree.load_commands()
             assert errors
-            assert tree.get_command("set_status") is not duplicate
+            assert tree.get_command("status") is not duplicate
             assert tree.get_command("plugin_before_collision") is None
             assert not any(
                 item.startswith(module.__name__) for item in tree.loaded_commands
