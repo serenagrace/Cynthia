@@ -72,6 +72,11 @@ boundaries, packaged assets, failures, and shutdown; mock hardware/external
 services, not Cynthia's APIs.
 
 Set CI's `CYNTHIA_RELEASE_TAG` to a compatible published host release.
+For coordinated candidates, plugin branches under `candidate/` use the full
+core commit in `CYNTHIA_CANDIDATE_CORE_SHA` and the same branch in dependent
+plugins. Core's candidate-set workflow accepts a common plugin ref through
+`CYNTHIA_PLUGIN_CANDIDATE_REF` or its manual-dispatch input. Clear the variable
+after the candidate rollout; normal plugin CI still checks a published release.
 Use `bin/bump_version.py`, verify the exact commit, and publish immutable
 `vX.Y.Z` tags. Installs and approved upgrades apply at startup, not by replacing
 live modules. See [plugin installation](plugins/README.md).
