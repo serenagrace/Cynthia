@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import weakref
 
 import discord
 
@@ -15,14 +16,28 @@ PLUGIN_POLL_SECONDS = 15 * 60
 class PluginUpdates(discord.ui.View):
     """Offer bounded, nonpersistent buttons that never install code in-process."""
 
-    def __init__(self, manager, owner, offers, *, all_offers=(), busy=None, views=None):
+    def __init__(
+        self,
+        manager,
+        owner,
+        offers,
+        *,
+        all_offers=(),
+        busy=None,
+        views=None,
+        registry=None,
+    ):
         super().__init__(timeout=900)
         self.manager = manager
         self.owner = str(owner)
         self.busy = busy if busy is not None else set()
         self.views = views if views is not None else [self]
+        self.registry = registry
+        self.offers = dict(offers)
+        self.all_offers = dict(all_offers)
         self.message = None
         self.buttons = {}
+        self.all_button = None
         for name, commit in offers:
             button = discord.ui.Button(label=f"Stage {name}"[:80])
 
@@ -42,6 +57,7 @@ class PluginUpdates(discord.ui.View):
 
             button.callback = clicked_all
             self.add_item(button)
+            self.all_button = button
 
     async def interaction_check(self, interaction):
         if str(interaction.user.id) == self.owner:
@@ -82,17 +98,17 @@ class PluginUpdates(discord.ui.View):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         else:
-            button.disabled = True
+            await clear_plugin_notices(
+                self.registry if self.registry is not None else self.views,
+                [(name, commit)],
+                interaction=interaction,
+                source=self,
+            )
             await interaction.followup.send(
                 f"Update for {name} staged. Restart Cynthia to install and activate it.",
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-            if interaction.message is not None:
-                try:
-                    await interaction.message.edit(view=self)
-                except discord.HTTPException:
-                    logger.warning("Could not refresh plugin update buttons.")
         finally:
             self.busy.discard(name)
 
@@ -123,15 +139,14 @@ class PluginUpdates(discord.ui.View):
                     failed.append(f"{name}: unexpected error; check the bot logs")
                 else:
                     staged.append(name)
-                    for view in self.views:
-                        if name in view.buttons:
-                            view.buttons[name].disabled = True
         finally:
             self.busy.difference_update(name for name, _ in available)
-        remaining = any(
-            self.manager.updates.get(name) == commit for name, commit in offers
+        await clear_plugin_notices(
+            self.registry if self.registry is not None else self.views,
+            [(name, commit) for name, commit in available if name in staged],
+            interaction=interaction,
+            source=self,
         )
-        button.disabled = not remaining
         parts = []
         if staged:
             parts.append("Staged: " + ", ".join(staged) + ". Restart to install.")
@@ -144,20 +159,64 @@ class PluginUpdates(discord.ui.View):
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
-        for view in self.views:
-            message = view.message or (interaction.message if view is self else None)
-            if message is not None:
-                try:
-                    await message.edit(view=view)
-                except discord.HTTPException:
-                    logger.warning("Could not refresh plugin update buttons.")
+
+
+async def clear_plugin_notices(views, staged, *, interaction=None, source=None):
+    for view in list(views):
+        if isinstance(view, CoreUpdate):
+            continue
+        changed = False
+        for name, commit in staged:
+            if view.offers.get(name) == commit:
+                del view.offers[name]
+                button = view.buttons[name]
+                button.disabled = True
+                view.remove_item(button)
+                changed = True
+            if view.all_offers.get(name) == commit:
+                del view.all_offers[name]
+                changed = True
+        if not changed:
+            continue
+        if view.all_button is not None and not view.all_offers:
+            view.all_button.disabled = True
+            view.remove_item(view.all_button)
+        message = view.message or (
+            interaction.message if interaction is not None and view is source else None
+        )
+        if message is None:
+            continue
+        try:
+            if not view.offers and not view.all_offers:
+                await message.delete()
+                view.stop()
+            else:
+                description = (
+                    "\n".join(
+                        f"**{name}**: `{commit[:12]}`"
+                        for name, commit in view.offers.items()
+                    )
+                    or "Additional updates are listed in other notices."
+                )
+                await message.edit(
+                    embed=make_embed(
+                        "Plugin updates available",
+                        description
+                        + "\n\nApproval stages the update only. Restart to install it.",
+                    ),
+                    view=view,
+                )
+        except discord.NotFound:
+            view.stop()
+        except discord.HTTPException:
+            logger.warning("Could not clear a plugin update notice.")
 
 
 class CoreUpdate(PluginUpdates):
     """Stage core independently of the plugin Stage all action."""
 
-    def __init__(self, manager, owner, commit):
-        super().__init__(manager, owner, ())
+    def __init__(self, manager, owner, commit, *, registry=None):
+        super().__init__(manager, owner, (), registry=registry)
         self.commit = commit
         self.staging = False
         button = discord.ui.Button(
@@ -196,18 +255,29 @@ class CoreUpdate(PluginUpdates):
             )
         else:
             button.disabled = True
+            for view in list(
+                self.registry if self.registry is not None else self.views
+            ):
+                if not isinstance(view, CoreUpdate) or view.commit != self.commit:
+                    continue
+                view.children[0].disabled = True
+                message = view.message or (
+                    interaction.message if view is self else None
+                )
+                if message is not None:
+                    try:
+                        await message.delete()
+                        view.stop()
+                    except discord.NotFound:
+                        view.stop()
+                    except discord.HTTPException:
+                        logger.warning("Could not clear a core update notice.")
             await interaction.followup.send(
                 "Cynthia core update staged. Restart Cynthia to install it. "
                 "The running process is unchanged.",
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-            message = interaction.message or self.message
-            if message is not None:
-                try:
-                    await message.edit(view=self)
-                except discord.HTTPException:
-                    logger.warning("Could not refresh the core update button.")
         finally:
             self.staging = False
 
@@ -228,6 +298,9 @@ async def report_plugins(
 ):
     """Report startup results or current offers; automatic offers are session-unique."""
     manager = bot.plugins
+    registry = getattr(bot, "_update_notice_views", None)
+    if registry is None:
+        registry = bot._update_notice_views = weakref.WeakSet()
     seen = getattr(bot, "_plugin_offers_reported", None)
     if seen is None:
         seen = bot._plugin_offers_reported = set()
@@ -390,7 +463,7 @@ async def report_plugins(
             release = f"[{tag}]({url})" if url else tag
             released_at = core_offer.get("released_at")
             released = f"<t:{int(released_at)}:R>" if released_at else "unavailable"
-            view = CoreUpdate(manager, bot.owner, commit)
+            view = CoreUpdate(manager, bot.owner, commit, registry=registry)
             view.message = await send(
                 embed=make_embed(
                     "Cynthia core update available",
@@ -402,6 +475,7 @@ async def report_plugins(
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
+            registry.add(view)
             seen_core.add(commit)
         views, busy = [], set()
         for offset in range(0, len(offers), 20):
@@ -416,6 +490,7 @@ async def report_plugins(
                 all_offers=offers if offset == 0 else (),
                 busy=busy,
                 views=views,
+                registry=registry,
             )
             views.append(view)
             view.message = await send(
@@ -427,6 +502,7 @@ async def report_plugins(
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
+            registry.add(view)
             seen.update(batch)
     except Exception:
         logger.exception("Could not deliver the plugin report.")

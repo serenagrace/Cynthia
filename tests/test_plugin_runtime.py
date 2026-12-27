@@ -333,6 +333,95 @@ def test_core_only_offer_is_deduplicated_but_manual_refresh_stays_fresh():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("stage_from", ["button", "command"])
+def test_staging_clears_automatic_and_manual_notices(stage_from):
+    async def run():
+        bot, owner = runtime()
+        bot.plugins.updates["other"] = "b" * 40
+        bot.plugins.stage_update.side_effect = lambda name, commit: (
+            bot.plugins.updates.pop(name)
+        )
+        automatic = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock())
+        manual = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock())
+        owner.send.return_value = automatic
+        await ui.report_plugins(bot)
+        automatic_view = owner.send.await_args.kwargs["view"]
+        refresh = interaction(bot)
+        refresh.followup.send.side_effect = [None, manual]
+        await ui.report_plugins(bot, force=True, interaction=refresh)
+        manual_view = refresh.followup.send.await_args.kwargs["view"]
+
+        ctx = interaction(bot)
+        ctx.message = manual
+        if stage_from == "button":
+            await manual_view.buttons["new"].callback(ctx)
+        else:
+            await status.plugin_update.callback(ctx, "new")
+        for notice in (automatic, manual):
+            notice.delete.assert_not_awaited()
+            description = notice.edit.await_args.kwargs["embed"].description
+            assert "**new**" not in description and "**other**" in description
+        await automatic_view.buttons["other"].callback(interaction(bot))
+        automatic.delete.assert_awaited_once()
+        manual.delete.assert_awaited_once()
+        stop_views(owner.send)
+        stop_views(refresh.followup.send)
+
+    asyncio.run(run())
+
+
+def test_staging_core_clears_all_matching_notices():
+    async def run():
+        bot, owner = runtime()
+        bot.plugins.updates = {}
+        bot.plugins.core = {"offer": core_offer()}
+        bot.plugins.stage_core_update = Mock()
+        automatic = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock())
+        manual = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock())
+        owner.send.return_value = automatic
+        await ui.report_plugins(bot)
+        refresh = interaction(bot)
+        refresh.followup.send.side_effect = [None, manual]
+        await ui.report_plugins(bot, force=True, interaction=refresh)
+        view = refresh.followup.send.await_args.kwargs["view"]
+        ctx = interaction(bot)
+        ctx.message = manual
+        await view.children[0].callback(ctx)
+        automatic.delete.assert_awaited_once()
+        manual.delete.assert_awaited_once()
+        stop_views(owner.send)
+        stop_views(refresh.followup.send)
+
+    asyncio.run(run())
+
+
+def test_stage_all_keeps_failed_offers_and_deletes_empty_pages():
+    async def run():
+        bot, owner = runtime()
+        bot.plugins.updates = {f"new-{i}": f"{i:040x}" for i in range(25)}
+
+        def stage(name, commit):
+            if name == "new-3":
+                raise PluginError("release changed")
+            bot.plugins.updates.pop(name)
+
+        bot.plugins.stage_update.side_effect = stage
+        first = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock())
+        second = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock())
+        owner.send.side_effect = [first, second]
+        await ui.report_plugins(bot)
+        view = owner.send.await_args_list[0].kwargs["view"]
+        await view.all_button.callback(interaction(bot))
+        first.delete.assert_not_awaited()
+        description = first.edit.await_args.kwargs["embed"].description
+        assert "**new-3**" in description and "**new-4**" not in description
+        second.delete.assert_awaited_once()
+        assert set(bot.plugins.updates) == {"new-3"}
+        stop_views(owner.send)
+
+    asyncio.run(run())
+
+
 def test_core_stage_is_owner_only_deferred_off_thread_and_does_not_install():
     async def run():
         bot, _ = runtime()
@@ -354,13 +443,13 @@ def test_core_stage_is_owner_only_deferred_off_thread_and_does_not_install():
         manager.stage_core_update.assert_not_called()
         ctx.response.defer.assert_not_awaited()
         ctx.user.id = 42
-        ctx.message = SimpleNamespace(edit=AsyncMock())
+        ctx.message = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock())
         await button.callback(ctx)
         manager.stage_core_update.assert_called_once_with("c" * 40)
         assert button.disabled
         assert "Restart Cynthia" in ctx.followup.send.await_args.args[0]
         assert "running process is unchanged" in ctx.followup.send.await_args.args[0]
-        ctx.message.edit.assert_awaited_once_with(view=view)
+        ctx.message.delete.assert_awaited_once()
         manager.stage_update.assert_not_called()
         assert not manager.active
         await button.callback(ctx)
