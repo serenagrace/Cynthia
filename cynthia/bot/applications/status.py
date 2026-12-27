@@ -10,7 +10,7 @@ from cynthia.plugins import PluginError
 from cynthia.utils.about import build_about_embed
 from cynthia.utils.auth import OwnerGroup, is_owner, nonglobal_command
 from cynthia.utils.embeds import error_embed, make_embed
-from cynthia.views.plugins import report_plugins
+from cynthia.views.plugins import clear_plugin_notices, report_plugins
 
 # Pinged when STATUS_HOSTS is not set in .env
 DEFAULT_HOSTS = ["discord.com", "github.com", "google.com"]
@@ -220,8 +220,13 @@ async def plugin_update(interaction: discord.Interaction, plugin: str):
                 )
             raise PluginError("No available release. Run /plugin updates first.")
         manager.stage_update(plugin, commit)
+        return commit
 
-    if await _plugin_action(interaction, stage):
+    commit = await _plugin_action(interaction, stage)
+    if commit:
+        await clear_plugin_notices(
+            getattr(interaction.client, "_update_notice_views", ()), [(plugin, commit)]
+        )
         await interaction.followup.send(
             f"{plugin} staged. Restart Cynthia to install and activate it.",
             ephemeral=True,
