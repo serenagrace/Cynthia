@@ -3,7 +3,7 @@ requires = ["setuptools >= 84.2.1"]
 build-backend = "setuptools.build_meta"
 [project]
 name="cynthia"
-version="2.3.0"
+version="2.4.0"
 description="Plugin-extensible Discord bot and daemon host"
 readme="README.md"
 license="GPL-3.0-or-later"
@@ -39,6 +39,7 @@ Issues="https://github.com/serenagrace/cynthia/issues"
 
 [project.scripts]
 cynthia="cynthia.__main__:main"
+cynthia-owner="cynthia.owner_cli:main"
 
 [tool.setuptools]
 include-package-data = false

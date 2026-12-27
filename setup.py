@@ -4,5 +4,5 @@ from setuptools import setup
 
 setup(
     name="cynthia",
-    version="2.2.1",
+    version="2.4.0",
 )

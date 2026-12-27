@@ -13,6 +13,7 @@ import discord
 from discord.ext import commands
 
 from cynthia.daemons import DMan
+from cynthia.owner_cli import OwnerServer
 from cynthia.plugins import PluginError, collect_plugin_state, run_plugin_hooks
 from cynthia.utils import Namespace
 from cynthia.utils.about import build_about_embed
@@ -57,6 +58,7 @@ class Bot(commands.Bot):
         self._rowan_signal_task = None
         self._rowan_signal_previous = None
         self._cleanup_task = None
+        self._owner_server = None
         self.command_guild_id = test_guild_id
         self.config = context.config
         self.env = context.env
@@ -376,6 +378,14 @@ class Bot(commands.Bot):
         await self.load_cogs()
         await self.reload_tree()
         if not self.test_mode:
+            self._owner_server = OwnerServer(self)
+            try:
+                await self._owner_server.start()
+            except OSError:
+                self._owner_server = None
+                _logger.warning(
+                    "Owner command socket could not be started.", exc_info=True
+                )
             self._daemon_events_task = asyncio.create_task(self.deliver_daemon_events())
             self._state_task = asyncio.create_task(self.publish_bot_state())
             self.start_daemon_monitor()
@@ -568,6 +578,10 @@ class Bot(commands.Bot):
 
     async def _close_once(self):
         """Run registered cleanup tasks before closing the Discord client."""
+        owner_server = getattr(self, "_owner_server", None)
+        if owner_server is not None:
+            await owner_server.close()
+            self._owner_server = None
         if (
             getattr(self, "rowan", None) is not None
             and not self.test_mode

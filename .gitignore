@@ -33,3 +33,4 @@ obs_layout.yaml
 /plugins.toml
 /.cynthia-plugins/
 /.cynthia-process-state.json
+/.cynthia-owner/
