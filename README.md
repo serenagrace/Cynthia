@@ -36,6 +36,30 @@ Plugin installation uses the virtual environment's non-root owner. See the
 and [shiny hunting](https://serenegrace.io/docs/cynthia/shiny-hunting/) for a
 controller/capture setup.
 
+## Local owner commands
+
+With Cynthia running, send a JSON request on standard input from the same
+working directory:
+
+```bash
+printf '%s\n' '{"command":"drive download","arguments":{"filename":"example.txt"}}' | env/bin/cynthia-owner
+```
+
+Slash commands are resolved from the currently loaded core and plugin command
+tree. Responses go to the configured owner's DMs, including responses normally
+marked ephemeral. Use `--directory` to specify Cynthia's working directory.
+For a guild command, include both `"guild_id"` and `"channel_id"` in the JSON;
+the owner's membership, channel permissions, and command checks still apply.
+Discord user, role, and channel arguments use their numeric IDs. An attachment
+argument uses `{"file":"/path/to/file"}` and is first uploaded to the owner's
+DM. Do not submit credentials as command arguments or attachments.
+
+The socket is restricted to the operating-system user running Cynthia. Any
+process running as that user, including trusted plugins, has owner-equivalent
+access. Commands depending on a real Discord interaction or on guild-only
+components in a DM may not work through this bridge; context-menu commands are
+not supported. Forms are opened using a button sent to the owner.
+
 ## FAQ
 
 **Does the bot need root?** Not generally. NXBT Bluetooth control needs elevated
