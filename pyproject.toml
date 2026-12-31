@@ -16,7 +16,7 @@ classifiers=[
 requires-python=">=3.11,<3.12"
 dependencies = [
     "discord-py",
-    "python-dotenv==1.2.4",
+    "python-dotenv==1.2.5",
     "pyyaml==6.0.2",
     "pyotp",
     "packaging>=24",
